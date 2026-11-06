@@ -33,3 +33,15 @@ internal object MissingCatalogTable {
         return if (expectedTable == null) name.startsWith("ducklake_") else name == expectedTable
     }
 }
+
+/** The first [SQLException] in [throwable]'s cause chain, if any. */
+internal fun findSqlException(throwable: Throwable): SQLException? {
+    var current: Throwable? = throwable
+    while (current != null) {
+        if (current is SQLException) {
+            return current
+        }
+        current = current.cause
+    }
+    return null
+}

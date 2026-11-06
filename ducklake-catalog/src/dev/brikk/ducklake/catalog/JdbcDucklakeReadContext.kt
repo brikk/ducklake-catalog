@@ -1,0 +1,195 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package dev.brikk.ducklake.catalog
+
+import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_METADATA
+import org.jooq.DSLContext
+import org.jooq.SQLDialect
+import org.jooq.exception.DataAccessException
+import org.jooq.impl.DSL
+import java.util.Locale
+
+/**
+ * Chooses the [DSLContext] reads run on and checks the stored catalog format for it. Shared by the
+ * catalog and its query collaborators so every read on a thread uses that thread's read session.
+ *
+ * [spec11ReadRoute] is non-null exactly when `enableFinal11Reads` is set.
+ */
+internal class JdbcDucklakeReadContext(
+    val dialect: SQLDialect,
+    val metadata: MetadataQuery,
+    private val pooledDsl: DSLContext,
+    private val formatAdmission: DucklakeFormatAdmission,
+    val spec11ReadRoute: Spec11ReadRoute?,
+    private val snapshotVisible: (Long) -> Boolean,
+) {
+    /**
+     * `enableFinal11Reads`: the opt-in reader admits spec 1.1 catalogs and, on every stored version,
+     * refuses to substitute zero/false for NULL required metadata.
+     */
+    val strictReads: Boolean = spec11ReadRoute != null
+
+    private val sessionDsl: ThreadLocal<DSLContext?> = ThreadLocal()
+    private val validatedSession: ThreadLocal<DSLContext?> = ThreadLocal()
+    private val validatedPlanning: ThreadLocal<DSLContext?> = ThreadLocal()
+
+    /** The thread's open read session, if any. */
+    val session: DSLContext? get() = sessionDsl.get()
+
+    /** The context reads use: the thread's read session if one is open, else the pool. */
+    val dsl: DSLContext
+        get() {
+            val session = sessionDsl.get()
+            if (strictReads && session == null) {
+                throw DucklakeInvalidOperationException(
+                    "enableFinal11Reads requires readSession for validation and reads on one snapshot",
+                )
+            }
+            val ctx = session ?: pooledDsl
+            if (validatedSession.get() !== ctx) {
+                // Reads the stored version in the same view the reads use: once per read session, on every
+                // access outside one, so a later native migration is never cached away.
+                val version = globalMetadataValue("version", ctx)
+                // MySQL's narrower policy refuses first; then the general admission.
+                if (dialect == SQLDialect.MYSQL) DucklakeReadBackendPolicy.requireMySqlFormat(version, strictReads)
+                formatAdmission.requireReadable(version)
+                if (strictReads) Spec11ReadCompatibility.requireReadableLayout(ctx, version)
+                if (session != null) validatedSession.set(ctx)
+            }
+            return ctx
+        }
+
+    fun enterSession(ctx: DSLContext) {
+        sessionDsl.set(ctx)
+    }
+
+    fun exitSession() {
+        validatedSession.remove()
+        validatedPlanning.remove()
+        sessionDsl.remove()
+    }
+
+    /** A catalog-scoped `ducklake_metadata` value (`scope IS NULL`; table/schema-scoped rows are settings). */
+    fun globalMetadataValue(key: String, ctx: DSLContext = dsl): String? {
+        val meta = DUCKLAKE_METADATA.`as`("meta")
+        return ctx.select(meta.VALUE)
+            .from(meta)
+            .where(meta.KEY.eq(key))
+            .and(meta.SCOPE.isNull)
+            .fetchOne(meta.VALUE)
+    }
+
+    /**
+     * The opt-in reader is reading a stored 1.1 catalog: legacy APIs withhold statistics bounds and
+     * length-check metadata text.
+     */
+    fun readsSpec11Catalog(ctx: DSLContext): Boolean =
+        strictReads && globalMetadataValue("version", ctx) == "1.1"
+
+    fun requirePlanningLayout(ctx: DSLContext) {
+        if (validatedPlanning.get() !== ctx) {
+            Spec11ReadMetadataQueries.requirePlanningLayout(ctx, requireNotNull(spec11ReadRoute))
+            validatedPlanning.set(ctx)
+        }
+    }
+
+    fun requireReadPage(tableId: Long, snapshotId: Long, limit: Int) {
+        require(limit in 1..MAX_PAGE && tableId >= 0 && snapshotId >= 0) {
+            "Read page requires limit in 1..$MAX_PAGE and nonnegative table/snapshot IDs"
+        }
+        if (!readsSpec11Catalog(dsl)) {
+            invalidRichMetadata("SQL-paged reads require an owned opt-in final-1.1 session")
+        }
+        requirePlanningLayout(dsl)
+        if (!snapshotVisible(snapshotId)) invalidRichMetadata("Read-page snapshot is not visible in this owned view")
+    }
+
+    fun requireReadDescriptor(values: List<Any?>) {
+        if (!strictReads) return
+        if (values.any { it == null }) {
+            throw DucklakeCatalogCorruptionException(
+                "NULL required opt-in file descriptor value; cannot fabricate zero/false",
+            )
+        }
+        if (values.filterIsInstance<Long>().any { it < 0 }) {
+            throw DucklakeCatalogCorruptionException("Negative opt-in file descriptor count/identity")
+        }
+    }
+
+    fun dynamicTableExists(ctx: DSLContext, tableName: String): Boolean {
+        if (dialect == SQLDialect.MYSQL && strictReads) return Spec11MySqlLayout.dynamicTableExists(ctx, tableName)
+        if (dialect == SQLDialect.POSTGRES) {
+            // Resolve exactly as the subsequent unqualified query does, across the search_path.
+            val visible = DSL.condition("to_regclass({0}) IS NOT NULL", DSL.`val`(tableName))
+            return ctx.fetchExists(ctx.selectOne().where(visible))
+        }
+        // Raw qualified names: this catalog's jOOQ settings strip generated schema qualifiers,
+        // which must not turn `information_schema.tables` into plain `tables` here.
+        val tables = DSL.table(DSL.sql("information_schema.tables"))
+        val name = DSL.field(DSL.sql("table_name"), String::class.java)
+        val schema = DSL.field(DSL.sql("table_schema"), String::class.java)
+        val namespace = if (dialect == SQLDialect.MYSQL) {
+            schema.eq(DSL.field("DATABASE()", String::class.java))
+        }
+        else {
+            val catalog = DSL.field(DSL.sql("table_catalog"), String::class.java)
+            schema.eq(DSL.field("CURRENT_SCHEMA()", String::class.java))
+                .and(catalog.eq(DSL.field("CURRENT_CATALOG()", String::class.java)))
+        }
+        return metadata.fetchOne(
+            ctx,
+            ctx.selectOne().from(tables)
+                .where(DSL.lower(name).eq(tableName.lowercase(Locale.ENGLISH)))
+                .and(namespace)
+                .limit(1),
+        ) != null
+    }
+
+    /**
+     * Rethrows [e] unless it is the backend's "table does not exist" error. The per-table inlined
+     * data / inlined delete tables (`ducklake_inlined_data_<t>_<sv>`, `ducklake_inlined_delete_<t>`)
+     * are created lazily by DuckDB and dropped on flush / expire, so their absence is the common
+     * case and callers treat it as "no rows". Any other failure (connection loss, timeout,
+     * permission, a mis-rendered identifier) must propagate: swallowing it would silently drop rows
+     * from query results (upstream throws for inlined-data query errors,
+     * `ducklake_metadata_manager.cpp` ReadInlinedData).
+     */
+    fun rethrowUnlessMissingTable(e: DataAccessException, tableName: String, what: String) {
+        val sqlException = findSqlException(e)
+        if (sqlException == null || !MissingCatalogTable.matches(sqlException, tableName)) {
+            throw e
+        }
+        // A missing-table error has already aborted a read session's transaction, so expected absence
+        // is probed without failing SQL beforehand and a race must escape. The opt-in reader also
+        // fails after a successful existence probe: a binder diagnostic naming a ducklake_* column
+        // must never read as an empty result.
+        if (sessionDsl.get() != null || strictReads) throw e
+        log.log(System.Logger.Level.DEBUG, "{0}: {1} does not exist ({2})", what, tableName, sqlException.message)
+    }
+
+    fun inlinedDataTable(ctx: DSLContext, tableId: Long, schemaVersion: Long): InlinedDataTable {
+        val version = globalMetadataValue("version", ctx)
+        val columns = InlinedDataTables.readMetadataColumns(version, strictReads)
+        val table = InlinedDataTable.of(tableId, schemaVersion, columns)
+        if (strictReads && version == "1.1") Spec11ReadCompatibility.requireInlineLayout(ctx, table.name)
+        return table
+    }
+
+    private companion object {
+        val log: System.Logger = System.getLogger(JdbcDucklakeCatalog::class.java.name)
+        const val MAX_PAGE = 1024
+    }
+}
+
+internal fun invalidRichMetadata(message: String): Nothing = throw DucklakeInvalidOperationException(message)
