@@ -101,9 +101,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
 
     /** Pool-backed context: each statement checks out a connection and autocommits. */
     private val pooledDsl: DSLContext
-    private val final11ReadsEnabled: Boolean
+    private val spec11ReadsEnabled: Boolean
     private val formatAdmission: DucklakeFormatAdmission
-    private val final11ReadRoute: Final11ReadRoute?
+    private val spec11ReadRoute: Spec11ReadRoute?
 
     /** Set on a thread for the duration of [readSession]: every read on that thread uses it. */
     private val readSessionDsl: ThreadLocal<DSLContext?> = ThreadLocal()
@@ -115,7 +115,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     private val dsl: DSLContext
         get() {
             val session = readSessionDsl.get()
-            if (final11ReadsEnabled && session == null) {
+            if (spec11ReadsEnabled && session == null) {
                 throw DucklakeInvalidOperationException("enableFinal11Reads requires readSession for validation and reads on one snapshot")
             }
             val ctx = session ?: pooledDsl
@@ -124,9 +124,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                 // read session, per access outside one (a later native migration is never cached away).
                 val version = globalMetadataValue("version", ctx)
                 // MySQL's narrower policy keeps its established refusal first; then the general admission/lock.
-                if (dialect == SQLDialect.MYSQL) DucklakeReadBackendPolicy.requireMySqlFormat(version, final11ReadsEnabled)
+                if (dialect == SQLDialect.MYSQL) DucklakeReadBackendPolicy.requireMySqlFormat(version, spec11ReadsEnabled)
                 formatAdmission.requireReadable(version)
-                if (final11ReadsEnabled) Final11ReadCompatibility.requireReadableLayout(ctx, version)
+                if (spec11ReadsEnabled) Spec11ReadCompatibility.requireReadableLayout(ctx, version)
                 // Never cache this across read sessions or autocommit calls. It must describe the
                 // owned transaction's view, not stale instance-level migration/hierarchy metadata.
                 if (session != null) validatedReadSession.set(ctx)
@@ -142,19 +142,19 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         @Suppress("SENSELESS_COMPARISON")
         if (config == null) throw NullPointerException("config is null")
 
-        this.final11ReadsEnabled = config.enableFinal11Reads
+        this.spec11ReadsEnabled = config.enableFinal11Reads
         this.formatAdmission = DucklakeFormatAdmission(catalogDatabaseUrl, config.requiredCatalogFormat, config.enableFinal11Reads)
 
         val hikariConfig = HikariConfig()
         val configuredUrl: String = requireNotNull(config.catalogDatabaseUrl) {
             "DucklakeCatalogConfig.catalogDatabaseUrl is required (jdbc:postgresql://…, jdbc:duckdb:…)"
         }
-        final11ReadRoute = if (final11ReadsEnabled) Final11ReadRoute.forUrl(configuredUrl) else null
-        if (final11ReadRoute == Final11ReadRoute.LOCAL_DUCKDB) {
+        spec11ReadRoute = if (spec11ReadsEnabled) Spec11ReadRoute.forUrl(configuredUrl) else null
+        if (spec11ReadRoute == Spec11ReadRoute.LOCAL_DUCKDB) {
             hikariConfig.addDataSourceProperty("duckdb.read_only", "true")
             hikariConfig.isReadOnly = true // Hikari must not try to flip the driver's database-level access mode.
         }
-        if (final11ReadRoute == Final11ReadRoute.MYSQL) {
+        if (spec11ReadRoute == Spec11ReadRoute.MYSQL) {
             hikariConfig.addDataSourceProperty("connectionTimeZone", "UTC")
             hikariConfig.addDataSourceProperty("forceConnectionTimeZoneToSession", "true")
             hikariConfig.addDataSourceProperty("preserveInstants", "true")
@@ -170,10 +170,10 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             // METADATA_CATALOG name, and USEs that catalog's main schema. After init,
             // bare references to `ducklake_*` tables resolve directly to the remote
             // metadata storage — JdbcDucklakeCatalog's jOOQ DSL stays unchanged.
-            val quack = if (final11ReadsEnabled) QuackBackedDuckDbCatalogUrl.parseRead(configuredUrl, config.catalogDatabasePassword) else
+            val quack = if (spec11ReadsEnabled) QuackBackedDuckDbCatalogUrl.parseRead(configuredUrl, config.catalogDatabasePassword) else
                 QuackBackedDuckDbCatalogUrl.parse(configuredUrl, config.catalogDatabasePassword, config.dataPath)
             hikariConfig.jdbcUrl = QuackBackedDuckDbCatalogUrl.UNDERLYING_JDBC_URL
-            hikariConfig.connectionInitSql = if (final11ReadsEnabled) quack.readConnectionInitSql() else quack.connectionInitSql()
+            hikariConfig.connectionInitSql = if (spec11ReadsEnabled) quack.readConnectionInitSql() else quack.connectionInitSql()
             // The user/password slots aren't used at the JDBC layer for this backend;
             // the token is interpolated into the CREATE SECRET statement inside the
             // init script.
@@ -318,8 +318,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             readSessionDsl.set(sessionDsl)
             try {
                 metadata.begin(sessionDsl)
-                if (final11ReadRoute == Final11ReadRoute.POSTGRES) sessionDsl.execute("SET LOCAL intervalstyle='postgres'")
-                if (final11ReadRoute == Final11ReadRoute.MYSQL) Final11MySqlLayout.requireSession(sessionDsl)
+                if (spec11ReadRoute == Spec11ReadRoute.POSTGRES) sessionDsl.execute("SET LOCAL intervalstyle='postgres'")
+                if (spec11ReadRoute == Spec11ReadRoute.MYSQL) Spec11MySqlLayout.requireSession(sessionDsl)
                 control?.checkActive()
                 return action.get().also { control?.checkActive() }
             }
@@ -410,7 +410,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         // absence is checked without failing SQL beforehand; a race/error must escape instead.
         // The opt-in reader also fails closed after a successful existence probe. A binder
         // diagnostic naming a ducklake_* column must never masquerade as an empty result.
-        if (readSessionDsl.get() != null || final11ReadsEnabled) throw e
+        if (readSessionDsl.get() != null || spec11ReadsEnabled) throw e
         log.log(System.Logger.Level.DEBUG, "{0}: {1} does not exist ({2})", what, tableName, sqlException.message)
     }
 
@@ -496,43 +496,43 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         return rows.take(limit)
     }
 
-    private fun richMetadata(): Final11ReadMetadataQueries {
-        if (!final11ReadsEnabled) invalidRichMetadata("Rich metadata requires enableFinal11Reads")
+    private fun richMetadata(): Spec11ReadMetadataQueries {
+        if (!spec11ReadsEnabled) invalidRichMetadata("Rich metadata requires enableFinal11Reads")
         val ctx = readSessionDsl.get() ?: invalidRichMetadata("Rich metadata requires readSession")
         if (globalMetadataValue("version", ctx) != "1.1") {
             invalidRichMetadata("Rich metadata is currently qualified only for final 1.1")
         }
         // Does not mark the legacy hierarchy preflight valid: raw parent IDs do not qualify flat reads.
-        return Final11ReadMetadataQueries(ctx, requireNotNull(final11ReadRoute))
+        return Spec11ReadMetadataQueries(ctx, requireNotNull(spec11ReadRoute))
     }
 
     private fun invalidRichMetadata(message: String): Nothing = throw DucklakeInvalidOperationException(message)
 
     /** Read-only rich metadata companion; each operation requires this catalog's owned readSession. */
-    fun readMetadata(): DucklakeReadMetadata = Final11ReadMetadataReader(::richMetadata)
+    fun readMetadata(): DucklakeReadMetadata = Spec11ReadMetadataReader(::richMetadata)
 
     /** Observed, nullable backend provenance; not DuckDB-specific capability or historical-writer attestation. */
     fun readBackendProfile(): DucklakeReadBackendProfile {
-        if (!final11ReadsEnabled) invalidRichMetadata("Backend profile requires enableFinal11Reads")
+        if (!spec11ReadsEnabled) invalidRichMetadata("Backend profile requires enableFinal11Reads")
         val ctx = readSessionDsl.get() ?: invalidRichMetadata("Backend profile requires readSession")
         if (globalMetadataValue("version", ctx) != "1.1") invalidRichMetadata("Backend profile requires final 1.1")
-        return Final11BackendProfileQueries(ctx, requireNotNull(final11ReadRoute)).profile()
+        return Spec11BackendProfileQueries(ctx, requireNotNull(spec11ReadRoute)).profile()
     }
 
     /** Parent-aware names and storage references; legacy flat APIs keep their hierarchy rejection. */
-    fun readHierarchy(): DucklakeHierarchyReader = Final11HierarchyReader { richMetadata().hierarchy() }
+    fun readHierarchy(): DucklakeHierarchyReader = Spec11HierarchyReader { richMetadata().hierarchy() }
 
     /** Root-schema planning pages; validates the current owned view on every call, never caches a pooled context. */
-    fun readPlanningMetadata(): DucklakePlanningMetadata = Final11PlanningMetadata(
+    fun readPlanningMetadata(): DucklakePlanningMetadata = Spec11PlanningMetadata(
         {
             val ctx = dsl
-            if (!conservativeFinal11Read(ctx)) invalidRichMetadata("Planning metadata pages require an owned opt-in final-1.1 session")
+            if (!conservativeSpec11Read(ctx)) invalidRichMetadata("Planning metadata pages require an owned opt-in final-1.1 session")
             requirePlanningLayout(ctx)
             ctx
         },
         { dynamicTableExists(dsl, "ducklake_inlined_data_tables") },
         ::hasInlinedRows,
-        { ctx -> Final11ReadMetadataQueries.requireInlineRegistryLayout(ctx, requireNotNull(final11ReadRoute)) },
+        { ctx -> Spec11ReadMetadataQueries.requireInlineRegistryLayout(ctx, requireNotNull(spec11ReadRoute)) },
     )
 
     override fun listSchemas(snapshotId: Long): List<DucklakeSchema> {
@@ -635,46 +635,46 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
      */
     fun getMissingFileColumnDefaultDecoded(tableId: Long, columnId: Long, snapshotId: Long): Any? {
         val ctx = dsl
-        if (!conservativeFinal11Read(ctx)) invalidRichMetadata("File initial defaults require enableFinal11Reads and final 1.1")
-        if (final11ReadRoute == Final11ReadRoute.MYSQL) invalidRichMetadata("File initial-default evolution is not qualified on MySQL")
+        if (!conservativeSpec11Read(ctx)) invalidRichMetadata("File initial defaults require enableFinal11Reads and final 1.1")
+        if (spec11ReadRoute == Spec11ReadRoute.MYSQL) invalidRichMetadata("File initial-default evolution is not qualified on MySQL")
         requirePlanningLayout(ctx)
         if (getSnapshot(snapshotId) == null || getTableById(tableId, snapshotId) == null) {
             invalidRichMetadata("File initial-default target table/snapshot is not visible in this read session")
         }
-        val target = Final11InlineSchema(fetchTableColumns(tableId, snapshotId))
+        val target = Spec11InlineSchema(fetchTableColumns(tableId, snapshotId))
         val field = target.byId[columnId] ?: invalidRichMetadata("Unknown file initial-default field $columnId at target snapshot")
-        return Final11PostgresEvolution(ctx, Final11InlineSchema(emptyList())).plan(null, field).apply(null)
+        return Spec11PostgresEvolution(ctx, Spec11InlineSchema(emptyList())).plan(null, field).apply(null)
     }
 
     private fun fetchTableColumns(
-        tableId: Long, snapshotId: Long, bounded: Boolean = conservativeFinal11Read(dsl),
+        tableId: Long, snapshotId: Long, bounded: Boolean = conservativeSpec11Read(dsl),
     ): List<DucklakeColumn> {
         val col = DUCKLAKE_COLUMN.`as`("col")
         val ctx = dsl
         val fields = col.fields().map { field ->
             if (bounded && field.dataType.isString) {
-                DSL.substring(field.coerce(String::class.java), 1, Final11ReadMetadataQueries.MAX_TEXT + 1).`as`(field.name)
+                DSL.substring(field.coerce(String::class.java), 1, Spec11ReadMetadataQueries.MAX_TEXT + 1).`as`(field.name)
             } else field
         }
         val query = ctx.select(fields).from(col)
             .where(col.TABLE_ID.eq(tableId))
             .and(activeAt(col, snapshotId))
             .orderBy(col.COLUMN_ORDER, col.COLUMN_ID)
-        val rows = if (bounded) query.limit(Final11InlineTypes.MAX_NODES + 1).fetch { row ->
-            if (row.intoArray().any { it is String && it.length > Final11ReadMetadataQueries.MAX_TEXT }) {
+        val rows = if (bounded) query.limit(Spec11InlineTypes.MAX_NODES + 1).fetch { row ->
+            if (row.intoArray().any { it is String && it.length > Spec11ReadMetadataQueries.MAX_TEXT }) {
                 invalidRichMetadata("Final-1.1 column text exceeds the qualification budget")
             }
             val record = row.into(col)
-            requireFinal11ColumnIdentity(record)
+            requireSpec11ColumnIdentity(record)
             toDucklakeColumn(record)
         }
             else query.fetch { toDucklakeColumn(it.into(col)) }
         // Validate before legacy type-string reconstruction can recurse through corrupt metadata.
-        if (bounded) Final11InlineSchema(rows)
+        if (bounded) Spec11InlineSchema(rows)
         return rows
     }
 
-    private fun requireFinal11ColumnIdentity(row: DucklakeColumnRecord) {
+    private fun requireSpec11ColumnIdentity(row: DucklakeColumnRecord) {
         val required = listOf(row.columnId, row.tableId, row.beginSnapshot, row.columnOrder, row.columnName, row.columnType, row.nullsAllowed)
         if (required.any { it == null }) {
             throw DucklakeCatalogCorruptionException("NULL required identity/type/nullability in final-1.1 column metadata")
@@ -793,22 +793,22 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
 
     private fun requireReadPage(tableId: Long, snapshotId: Long, limit: Int) {
         require(limit in 1..1024 && tableId >= 0 && snapshotId >= 0) { "Read page requires limit in 1..1024 and nonnegative table/snapshot IDs" }
-        if (!conservativeFinal11Read(dsl)) invalidRichMetadata("SQL-paged reads require an owned opt-in final-1.1 session")
+        if (!conservativeSpec11Read(dsl)) invalidRichMetadata("SQL-paged reads require an owned opt-in final-1.1 session")
         requirePlanningLayout(dsl)
         if (getSnapshot(snapshotId) == null) invalidRichMetadata("Read-page snapshot is not visible in this owned view")
     }
 
     private fun requirePlanningLayout(ctx: DSLContext) {
         if (validatedPlanningRead.get() !== ctx) {
-            Final11ReadMetadataQueries.requirePlanningLayout(ctx, requireNotNull(final11ReadRoute))
+            Spec11ReadMetadataQueries.requirePlanningLayout(ctx, requireNotNull(spec11ReadRoute))
             validatedPlanningRead.set(ctx)
         }
     }
 
     private fun pageText(field: Field<String>, limit: Int?): Field<String> =
-        if (limit == null) field else DSL.substring(field, 1, Final11ReadMetadataQueries.MAX_TEXT + 1)
+        if (limit == null) field else DSL.substring(field, 1, Spec11ReadMetadataQueries.MAX_TEXT + 1)
 
-    private fun requirePageText(row: org.jooq.Record, maximum: Int = Final11ReadMetadataQueries.MAX_TEXT) {
+    private fun requirePageText(row: org.jooq.Record, maximum: Int = Spec11ReadMetadataQueries.MAX_TEXT) {
         if (row.intoArray().any { it is String && it.length > maximum }) {
             invalidRichMetadata("Read-page text exceeds the qualification budget")
         }
@@ -985,7 +985,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         private fun corrupt(detail: String): Nothing = throw DucklakeCatalogCorruptionException(detail)
     }
 
-    private fun associationPageTextLimit(limit: Int): Int = minOf(Final11ReadMetadataQueries.MAX_TEXT, 16_777_216 / ((limit + 1) * 6))
+    private fun associationPageTextLimit(limit: Int): Int = minOf(Spec11ReadMetadataQueries.MAX_TEXT, 16_777_216 / ((limit + 1) * 6))
 
     private fun boundedRecordFields(table: Table<*>, prefix: String, maximum: Int): List<Field<*>> = table.fields().mapIndexed { index, field ->
         val bounded = when {
@@ -1115,7 +1115,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     }
 
     private fun requireReadDescriptor(values: List<Any?>) {
-        if (!final11ReadsEnabled) return
+        if (!spec11ReadsEnabled) return
         if (values.any { it == null }) throw DucklakeCatalogCorruptionException("NULL required opt-in file descriptor value; cannot fabricate zero/false")
         if (values.filterIsInstance<Long>().any { it < 0 }) throw DucklakeCatalogCorruptionException("Negative opt-in file descriptor count/identity")
     }
@@ -1943,7 +1943,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
 
     override fun findDataFileIdsInRange(tableId: Long, snapshotId: Long, predicate: ColumnRangePredicate): List<Long> {
         val ctx = dsl
-        if (conservativeFinal11Read(ctx)) {
+        if (conservativeSpec11Read(ctx)) {
             // Old DTOs have no endpoint exactness. Until a richer reader qualifies each polarity,
             // do not let any 1.1 bound exclude a matching file (including defaults/NaNs/unknowns).
             val file = DUCKLAKE_DATA_FILE.`as`("file")
@@ -2093,7 +2093,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             throw DucklakeInvalidOperationException("getCurrentColumnBounds requires readSession: the rows are valid only for its latest snapshot")
         }
         val ctx = dsl
-        val conservative = conservativeFinal11Read(ctx)
+        val conservative = conservativeSpec11Read(ctx)
         val tcs = DUCKLAKE_TABLE_COLUMN_STATS.`as`("bounds")
         // One row per (table, column) by writer convention; bounded by the table's column count.
         return metadata.fetch(ctx, ctx.select(tcs.COLUMN_ID, tcs.CONTAINS_NULL, tcs.CONTAINS_NAN, tcs.MIN_VALUE, tcs.MAX_VALUE)
@@ -2216,8 +2216,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         }
 
     override fun getLiveRowCount(tableId: Long, snapshotId: Long): Long {
-        val strict = conservativeFinal11Read(dsl)
-        if (strict) requireFinal11CountMetadata(tableId, snapshotId)
+        val strict = conservativeSpec11Read(dsl)
+        if (strict) requireSpec11CountMetadata(tableId, snapshotId)
         val file = DUCKLAKE_DATA_FILE.`as`("file")
         val delfile = DUCKLAKE_DELETE_FILE.`as`("delfile")
         // Upstream GetNetDataFileRowCountSql: sum(record_count) of active data files, minus
@@ -2250,14 +2250,14 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         return count.coerceAtLeast(0L)
     }
 
-    private fun requireFinal11CountMetadata(tableId: Long, snapshot: Long) {
+    private fun requireSpec11CountMetadata(tableId: Long, snapshot: Long) {
         val ctx = dsl
         val head = currentSnapshotId
-        if (snapshot < 0 || snapshot > head) unsupportedFinal11RowCount("Row-count snapshot is outside this owned read view")
+        if (snapshot < 0 || snapshot > head) unsupportedSpec11RowCount("Row-count snapshot is outside this owned read view")
         val file = DUCKLAKE_DATA_FILE.`as`("count_file")
         val active = file.TABLE_ID.eq(tableId).and(activeAt(file, snapshot))
         if (snapshot != head && ctx.fetchExists(ctx.selectOne().from(file).where(active).limit(1))) {
-            unsupportedFinal11RowCount("Final-1.1 historical file row counts require a scan of snapshot-tagged rows/deletes")
+            unsupportedSpec11RowCount("Final-1.1 historical file row counts require a scan of snapshot-tagged rows/deletes")
         }
         if (ctx.fetchExists(ctx.selectOne().from(file).where(active)
                 .and(file.RECORD_COUNT.isNull.or(file.RECORD_COUNT.lt(0L))).limit(1))) {
@@ -2266,14 +2266,14 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         val delete = DUCKLAKE_DELETE_FILE.`as`("count_delete")
         val unknown = ctx.selectOne().from(delete).join(file).on(delete.DATA_FILE_ID.eq(file.DATA_FILE_ID))
             .where(active).and(delete.TABLE_ID.eq(tableId)).and(activeAt(delete, snapshot)).and(delete.DELETE_COUNT.isNull).limit(1)
-        if (ctx.fetchExists(unknown)) unsupportedFinal11RowCount("Unknown final-1.1 delete count requires a scan; cannot assume zero")
+        if (ctx.fetchExists(unknown)) unsupportedSpec11RowCount("Unknown final-1.1 delete count requires a scan; cannot assume zero")
         if (ctx.fetchExists(ctx.selectOne().from(delete).join(file).on(delete.DATA_FILE_ID.eq(file.DATA_FILE_ID))
                 .where(active).and(delete.TABLE_ID.eq(tableId)).and(activeAt(delete, snapshot)).and(delete.DELETE_COUNT.lt(0L)).limit(1))) {
             throw DucklakeCatalogCorruptionException("Negative final-1.1 delete count")
         }
     }
 
-    private fun unsupportedFinal11RowCount(message: String): Nothing = throw DucklakeInvalidOperationException(message)
+    private fun unsupportedSpec11RowCount(message: String): Nothing = throw DucklakeInvalidOperationException(message)
 
     /**
      * `ducklake_table_column_stats`: full replace with aggregates freshly recomputed from the
@@ -2352,7 +2352,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     ): org.jooq.ResultQuery<*> {
         val file = DUCKLAKE_DATA_FILE.`as`("file")
         val stats = DUCKLAKE_FILE_COLUMN_STATS.`as`("colstats")
-        val conservative = conservativeFinal11Read(ctx)
+        val conservative = conservativeSpec11Read(ctx)
         val minValue = if (conservative) DSL.field("NULL", String::class.java).`as`(stats.MIN_VALUE) else stats.MIN_VALUE
         val maxValue = if (conservative) DSL.field("NULL", String::class.java).`as`(stats.MAX_VALUE) else stats.MAX_VALUE
         val columnKey = DSL.coalesce(stats.COLUMN_ID, DSL.inline(-1L))
@@ -2741,11 +2741,11 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         tableId: Long, schemaVersion: Long, snapshot: Long, start: Long?, ids: List<Long>, after: DucklakeInlineCursor?, limit: Int,
     ): List<DucklakeInlinedChangeRow> {
         requireReadPage(tableId, snapshot, limit)
-        require(schemaVersion >= 0 && ids.size <= Final11InlineTypes.MAX_NODES && ids.all { it >= 0 } && ids.distinct().size == ids.size) {
+        require(schemaVersion >= 0 && ids.size <= Spec11InlineTypes.MAX_NODES && ids.all { it >= 0 } && ids.distinct().size == ids.size) {
             "Invalid inline schema/projection IDs"
         }
         require(after == null || (after.rowId >= 0 && after.beginSnapshot >= 0)) { "Negative inline page cursor" }
-        if (schemaVersion > Final11ReadCompatibility.visibleSchemaVersion(dsl, snapshot)) {
+        if (schemaVersion > Spec11ReadCompatibility.visibleSchemaVersion(dsl, snapshot)) {
             invalidRichMetadata("Inline schema version is not visible at the target snapshot")
         }
         requireMySqlPayloadTypes(tableId, snapshot, ids)
@@ -2753,8 +2753,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         if (!dynamicTableExists(dsl, inlined.name)) return emptyList()
         val sourceSnapshot = sourceSchemaSnapshot(inlined, tableId, schemaVersion, snapshot) ?: return emptyList()
         val source = getAllColumnsWithParentage(tableId, sourceSnapshot)
-        val projected = final11InlineProjections(inlined.name, tableId, snapshot, source, ids)
-        val page = Final11InlinePage(ids.map { projected.getValue(it) }, Final11InlineSchema(source), ids, requireNotNull(final11ReadRoute), limit)
+        val projected = spec11InlineProjections(inlined.name, tableId, snapshot, source, ids)
+        val page = Spec11InlinePage(ids.map { projected.getValue(it) }, Spec11InlineSchema(source), ids, requireNotNull(spec11ReadRoute), limit)
         val seek = after?.let { inlined.rowId.gt(it.rowId).or(inlined.rowId.eq(it.rowId).and(inlined.beginSnapshot.gt(it.beginSnapshot))) }
             ?: DSL.trueCondition()
         val window = if (start == null) inlined.activeAt(snapshot) else inlined.beginSnapshot.between(start, snapshot)
@@ -2779,7 +2779,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             ?: return emptyList()
         val allSourceColumns = getAllColumnsWithParentage(tableId, sourceSchemaSnapshot)
         val sourceColumnsById: Map<Long, DucklakeColumn> = allSourceColumns.filter { it.parentColumn == null }.associateBy { it.columnId }
-        val readProjections = final11InlineProjections(inlined.name, tableId, endSnapshot, allSourceColumns, columnIds)
+        val readProjections = spec11InlineProjections(inlined.name, tableId, endSnapshot, allSourceColumns, columnIds)
         val rowIdField = inlined.rowId
         val projection = inlinedProjection(sourceColumnsById, allSourceColumns, columnIds, "c", decode, readProjections)
 
@@ -2873,7 +2873,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         val c = DSL.table(DSL.sql("information_schema.columns")).`as`("c")
         fun text(name: String) = DSL.field(DSL.name("c", name), String::class.java)
         val rows = dsl.select(DSL.substring(text("column_name"), 1, 129), DSL.substring(text("data_type"), 1, 129)).from(c)
-            .where(text("table_catalog").eq(Final11SqlBackend.catalog(dsl))).and(text("table_schema").eq(Final11SqlBackend.schema(dsl)))
+            .where(text("table_catalog").eq(Spec11SqlBackend.catalog(dsl))).and(text("table_schema").eq(Spec11SqlBackend.schema(dsl)))
             .and(text("table_name").eq(table)).orderBy(text("column_name")).limit(4).fetch { it.value1() to it.value2()?.uppercase(Locale.ROOT) }
         if (rows != listOf("begin_snapshot" to "BIGINT", "file_id" to "BIGINT", "row_id" to "BIGINT")) {
             invalidRichMetadata("Unsupported positional inline-delete physical layout")
@@ -2943,7 +2943,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         columnIds: List<Long>,
         aliasPrefix: String,
         decode: Boolean,
-        readProjections: Map<Long, Final11InlineProjection.Projection>,
+        readProjections: Map<Long, Spec11InlineProjection.Projection>,
     ): InlinedProjection {
         val fields = ArrayList<Field<*>>(columnIds.size)
         val types = ArrayList<InlinedTypeNode?>(columnIds.size)
@@ -2983,41 +2983,41 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         return if (decode) value else raw
     }
 
-    private fun final11InlineProjections(
+    private fun spec11InlineProjections(
         tableName: String, tableId: Long, snapshotId: Long, source: List<DucklakeColumn>, ids: List<Long>,
-    ): Map<Long, Final11InlineProjection.Projection> {
+    ): Map<Long, Spec11InlineProjection.Projection> {
         val ctx = dsl
-        if (!conservativeFinal11Read(ctx)) return emptyMap()
+        if (!conservativeSpec11Read(ctx)) return emptyMap()
         val allTargetColumns = getAllColumnsWithParentage(tableId, snapshotId)
-        if (final11ReadRoute == Final11ReadRoute.POSTGRES) {
-            return Final11PostgresProjection(ctx, Final11InlineSchema(source), Final11InlineSchema(allTargetColumns)).plan(tableName, ids)
+        if (spec11ReadRoute == Spec11ReadRoute.POSTGRES) {
+            return Spec11PostgresProjection(ctx, Spec11InlineSchema(source), Spec11InlineSchema(allTargetColumns)).plan(tableName, ids)
         }
-        if (final11ReadRoute == Final11ReadRoute.MYSQL) {
-            return Final11MySqlProjection(ctx, Final11InlineSchema(source), Final11InlineSchema(allTargetColumns)).plan(tableName, ids)
+        if (spec11ReadRoute == Spec11ReadRoute.MYSQL) {
+            return Spec11MySqlProjection(ctx, Spec11InlineSchema(source), Spec11InlineSchema(allTargetColumns)).plan(tableName, ids)
         }
-        return Final11ReadCompatibility.projections(ctx, tableName, source, allTargetColumns, ids)
+        return Spec11ReadCompatibility.projections(ctx, tableName, source, allTargetColumns, ids)
     }
 
     private fun requireMySqlPayloadTypes(tableId: Long, snapshot: Long, ids: List<Long>) {
-        if (final11ReadRoute == Final11ReadRoute.MYSQL && conservativeFinal11Read(dsl)) {
-            Final11MySqlProjection.requireTargetTypes(Final11InlineSchema(getAllColumnsWithParentage(tableId, snapshot)), ids)
+        if (spec11ReadRoute == Spec11ReadRoute.MYSQL && conservativeSpec11Read(dsl)) {
+            Spec11MySqlProjection.requireTargetTypes(Spec11InlineSchema(getAllColumnsWithParentage(tableId, snapshot)), ids)
         }
     }
 
     /** Only ordinary legacy reads fill missing roots; legacy CDC deliberately retains NULL-fill. */
     private fun ordinaryInlineProjections(
         tableName: String, tableId: Long, snapshot: Long, source: List<DucklakeColumn>, ids: List<Long>,
-    ): Map<Long, Final11InlineProjection.Projection> {
-        if (conservativeFinal11Read(dsl)) return final11InlineProjections(tableName, tableId, snapshot, source, ids)
+    ): Map<Long, Spec11InlineProjection.Projection> {
+        if (conservativeSpec11Read(dsl)) return spec11InlineProjections(tableName, tableId, snapshot, source, ids)
         val roots = source.filter { it.parentColumn == null }.map { it.columnId }.toSet()
         val missing = ids.distinct().filter { it !in roots }
         if (missing.isEmpty()) return emptyMap()
         // Fetch the requested snapshot's real defaults/types, never trust caller-supplied DTO values.
-        val target = Final11InlineSchema(fetchTableColumns(tableId, snapshot, bounded = true))
-        val origin = Final11InlineSchema(source)
+        val target = Spec11InlineSchema(fetchTableColumns(tableId, snapshot, bounded = true))
+        val origin = Spec11InlineSchema(source)
         return when (dialect) {
-            SQLDialect.DUCKDB -> Final11InlineProjection(dsl, origin, target).plan(tableName, missing)
-            SQLDialect.POSTGRES -> Final11PostgresProjection(dsl, origin, target).plan(tableName, missing)
+            SQLDialect.DUCKDB -> Spec11InlineProjection(dsl, origin, target).plan(tableName, missing)
+            SQLDialect.POSTGRES -> Spec11PostgresProjection(dsl, origin, target).plan(tableName, missing)
             else -> throw DucklakeInvalidOperationException(
                 "Legacy missing-column defaults have no qualified ${if (dialect == SQLDialect.MYSQL) "MySQL" else dialect.name} read path",
             )
@@ -3031,7 +3031,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         columns: List<DucklakeColumn>,
         decode: Boolean,
     ): List<List<Any?>> {
-        if (columns.isEmpty() && final11ReadsEnabled) {
+        if (columns.isEmpty() && spec11ReadsEnabled) {
             throw DucklakeInvalidOperationException("Opt-in reader requires a nonempty projection; use countInlinedRows for counts")
         }
 
@@ -3143,13 +3143,13 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
      */
     private fun inlinedDataTable(ctx: DSLContext, tableId: Long, schemaVersion: Long): InlinedDataTable {
         val version = globalMetadataValue("version", ctx)
-        val table = InlinedDataTable.of(tableId, schemaVersion, InlinedDataTables.readMetadataColumns(version, final11ReadsEnabled))
-        if (final11ReadsEnabled && version == "1.1") Final11ReadCompatibility.requireInlineLayout(ctx, table.name)
+        val table = InlinedDataTable.of(tableId, schemaVersion, InlinedDataTables.readMetadataColumns(version, spec11ReadsEnabled))
+        if (spec11ReadsEnabled && version == "1.1") Spec11ReadCompatibility.requireInlineLayout(ctx, table.name)
         return table
     }
 
-    private fun conservativeFinal11Read(ctx: DSLContext): Boolean =
-        final11ReadsEnabled && globalMetadataValue("version", ctx) == "1.1"
+    private fun conservativeSpec11Read(ctx: DSLContext): Boolean =
+        spec11ReadsEnabled && globalMetadataValue("version", ctx) == "1.1"
 
     private data class InlinedDataTable(
         val name: String,
@@ -4060,7 +4060,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             val topLevelColumnIds: MutableMap<String, Long> = linkedMapOf()
             for (column in columns) {
                 val columnId = insertColumnTree(tx, tableId, column, OptionalLong.empty())
-                topLevelColumnIds[Final11InlineTypes.identifierKey(column.name)] = columnId
+                topLevelColumnIds[Spec11InlineTypes.identifierKey(column.name)] = columnId
             }
 
             // 3. Table stats are NOT created at CREATE TABLE time — DuckDB creates them
@@ -4079,7 +4079,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
 
                 var keyIndex: Long = 0
                 for (field in partitionSpec) {
-                    val columnId = topLevelColumnIds[Final11InlineTypes.identifierKey(field.columnName)]
+                    val columnId = topLevelColumnIds[Spec11InlineTypes.identifierKey(field.columnName)]
                         ?: throw DucklakeEntityNotFoundException("partition column", field.columnName)
                     ctx.insertInto(partcol)
                         .set(partcol.PARTITION_ID, partitionId)
@@ -4450,7 +4450,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     }
 
     private fun dynamicTableExists(ctx: DSLContext, tableName: String): Boolean {
-        if (dialect == SQLDialect.MYSQL && final11ReadsEnabled) return Final11MySqlLayout.dynamicTableExists(ctx, tableName)
+        if (dialect == SQLDialect.MYSQL && spec11ReadsEnabled) return Spec11MySqlLayout.dynamicTableExists(ctx, tableName)
         if (dialect == SQLDialect.POSTGRES) {
             // Resolve exactly as the subsequent unqualified query does, across the search_path.
             return ctx.fetchExists(ctx.selectOne().where(DSL.condition("to_regclass({0}) IS NOT NULL", DSL.`val`(tableName))))

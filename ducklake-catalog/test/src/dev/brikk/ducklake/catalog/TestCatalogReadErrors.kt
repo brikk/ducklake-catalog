@@ -8,13 +8,13 @@ import org.junit.jupiter.api.Test
 import java.util.function.Supplier
 
 internal class TestCatalogReadErrors {
-    @Nested inner class Local : Contract(Final11ReadRoute.LOCAL_DUCKDB)
-    @Nested inner class NativeQuack : Contract(Final11ReadRoute.NATIVE_QUACK)
-    @Nested inner class JavaQuack : Contract(Final11ReadRoute.JAVA_QUACK)
+    @Nested inner class Local : Contract(Spec11ReadRoute.LOCAL_DUCKDB)
+    @Nested inner class NativeQuack : Contract(Spec11ReadRoute.NATIVE_QUACK)
+    @Nested inner class JavaQuack : Contract(Spec11ReadRoute.JAVA_QUACK)
 
-    abstract class Contract(private val route: Final11ReadRoute) {
+    abstract class Contract(private val route: Spec11ReadRoute) {
         @Test fun genuinelyMissingCatalogMetadataStillHasInitializationDiagnostic() {
-            Final11DuckDbBackendFixture(route).use { f ->
+            Spec11DuckDbBackendFixture(route).use { f ->
                 f.native("CREATE TABLE lake.t(i INTEGER)")
                 f.metadata("DROP TABLE ducklake_metadata")
                 f.reader().use { c ->
@@ -26,7 +26,7 @@ internal class TestCatalogReadErrors {
 
         @Test fun legacyInlineMissingColumnsPropagateWhileExpectedTableAbsenceStaysEmpty() {
             // First producer call really creates 1.0; no format retag or migration is performed.
-            Final11DuckDbBackendFixture(route, migrate = true).use { f ->
+            Spec11DuckDbBackendFixture(route, migrate = true).use { f ->
                 f.native("CREATE TABLE lake.t(ducklake_value INTEGER); INSERT INTO lake.t VALUES(7)")
                 val info = f.inlineInfo("t")
                 val snapshot = f.snapshot()
@@ -55,7 +55,7 @@ internal class TestCatalogReadErrors {
         }
 
         @Test fun missingSnapshotColumnIsNotMisreportedAsUninitializedCatalog() {
-            Final11DuckDbBackendFixture(route, migrate = true).use { f ->
+            Spec11DuckDbBackendFixture(route, migrate = true).use { f ->
                 f.native("CREATE TABLE lake.t(i INTEGER)")
                 f.metadata("ALTER TABLE ducklake_snapshot RENAME COLUMN snapshot_id TO ducklake_hidden_id")
                 f.reader().use { c ->
@@ -67,7 +67,7 @@ internal class TestCatalogReadErrors {
     }
 
     @Test fun missingRelationReferencedByAnExistingInlineViewIsNotEmptyData() {
-        Final11DuckDbBackendFixture(Final11ReadRoute.LOCAL_DUCKDB, migrate = true).use { f ->
+        Spec11DuckDbBackendFixture(Spec11ReadRoute.LOCAL_DUCKDB, migrate = true).use { f ->
             f.native("CREATE TABLE lake.t(i INTEGER); INSERT INTO lake.t VALUES(7)")
             val info = f.inlineInfo("t")
             val snapshot = f.snapshot()

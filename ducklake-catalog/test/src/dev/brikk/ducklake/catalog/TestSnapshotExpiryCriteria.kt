@@ -8,9 +8,9 @@ import java.time.Instant
 
 /** N05 keeps input validation separate from dialect-specific timestamp rendering. */
 internal class TestSnapshotExpiryCriteria {
-    @Nested inner class Local : FractionalContract({ LegacyWriteFixture.Duck(Final11ReadRoute.LOCAL_DUCKDB) })
-    @Nested inner class NativeQuack : FractionalContract({ LegacyWriteFixture.Duck(Final11ReadRoute.NATIVE_QUACK) })
-    @Nested inner class JavaQuack : FractionalContract({ LegacyWriteFixture.Duck(Final11ReadRoute.JAVA_QUACK) })
+    @Nested inner class Local : FractionalContract({ LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB) })
+    @Nested inner class NativeQuack : FractionalContract({ LegacyWriteFixture.Duck(Spec11ReadRoute.NATIVE_QUACK) })
+    @Nested inner class JavaQuack : FractionalContract({ LegacyWriteFixture.Duck(Spec11ReadRoute.JAVA_QUACK) })
     @Nested inner class Postgres : FractionalContract({ LegacyWriteFixture.Postgres() })
     @Nested inner class MySql : Contract({ LegacyWriteFixture.MySql() })
 

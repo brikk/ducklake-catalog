@@ -13,9 +13,9 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /** N13: no author/message capability means refusal, not bypass, when native metadata requires it. */
 internal class TestRequiredCommitMessage {
-    @Nested inner class Local : Contract({ LegacyWriteFixture.Duck(Final11ReadRoute.LOCAL_DUCKDB) })
-    @Nested inner class NativeQuack : Contract({ LegacyWriteFixture.Duck(Final11ReadRoute.NATIVE_QUACK) })
-    @Nested inner class JavaQuack : Contract({ LegacyWriteFixture.Duck(Final11ReadRoute.JAVA_QUACK) })
+    @Nested inner class Local : Contract({ LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB) })
+    @Nested inner class NativeQuack : Contract({ LegacyWriteFixture.Duck(Spec11ReadRoute.NATIVE_QUACK) })
+    @Nested inner class JavaQuack : Contract({ LegacyWriteFixture.Duck(Spec11ReadRoute.JAVA_QUACK) })
     @Nested inner class Postgres : Contract({ LegacyWriteFixture.Postgres() })
     @Nested inner class MySql : Contract({ LegacyWriteFixture.MySql() })
 
@@ -137,7 +137,7 @@ internal class TestRequiredCommitMessage {
         }
     }
 
-    @Test fun nativeProducerCanStillProvideRequiredInformation(): Unit = LegacyWriteFixture.Duck(Final11ReadRoute.LOCAL_DUCKDB).use { f ->
+    @Test fun nativeProducerCanStillProvideRequiredInformation(): Unit = LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB).use { f ->
         f.seed()
         f.native("CALL lake.set_option('require_commit_message',true)")
         f.native("BEGIN; CREATE SCHEMA lake.with_information; CALL lake.set_commit_message('native-author','explicit-message'); COMMIT")

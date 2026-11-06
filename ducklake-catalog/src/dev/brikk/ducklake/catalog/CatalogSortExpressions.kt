@@ -20,7 +20,7 @@ internal object CatalogSortExpressions {
         requireQualified(expression, dialect)
         val config = DefaultConfiguration().set(SQLDialect.DUCKDB).set(Settings()
             .withParseDialect(SQLDialect.DUCKDB).withRenderQuotedNames(RenderQuotedNames.ALWAYS))
-        val key = Final11InlineTypes.identifierKey(oldName)
+        val key = Spec11InlineTypes.identifierKey(oldName)
         var referenced = false
         var nodes = 0
         try {
@@ -32,7 +32,7 @@ internal object CatalogSortExpressions {
                     is Param<*> -> if (!part.isInline) invalid("Bind parameters are not stored sort expressions")
                     is TableField<*, *> -> {
                         if (part.qualifiedName.name.size != 1) invalid("Qualified sort column references are not supported")
-                        if (Final11InlineTypes.identifierKey(part.name) == key) {
+                        if (Spec11InlineTypes.identifierKey(part.name) == key) {
                             referenced = true
                             visit.queryPart(DSL.field(DSL.quotedName(newName), part.dataType))
                         }

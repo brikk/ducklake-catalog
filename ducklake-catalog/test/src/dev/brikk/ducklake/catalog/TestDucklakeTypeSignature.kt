@@ -41,7 +41,7 @@ internal class TestDucklakeTypeSignature {
     @Test fun representationParsingDoesNotInventTypeAdmission() {
         assertThat(DucklakeTypeSignature.parse("variant").type).isEqualTo("variant")
         assertThat(DucklakeTypeSignature.parse("struct<>").children).isEmpty()
-        assertThatThrownBy { Final11InlineTypes.validate(DucklakeTypeSignature.parse("variant")) }
+        assertThatThrownBy { Spec11InlineTypes.validate(DucklakeTypeSignature.parse("variant")) }
             .isInstanceOf(DucklakeInvalidOperationException::class.java)
     }
 

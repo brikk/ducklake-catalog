@@ -10,7 +10,7 @@ import java.nio.file.Path
 
 @Suppress("DEPRECATION")
 internal class TestLegacyFlushSnapshotBoundary {
-    @Nested inner class Local : Contract({ LegacyWriteFixture.Duck(Final11ReadRoute.LOCAL_DUCKDB) })
+    @Nested inner class Local : Contract({ LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB) })
     @Nested inner class Postgres : Contract({ LegacyWriteFixture.Postgres() })
 
     abstract class Contract(private val fixture: () -> LegacyWriteFixture) {

@@ -6,9 +6,9 @@ import org.junit.jupiter.api.Test
 
 /** N03: the catalog's string projection must not turn field-name punctuation into type syntax. */
 internal class TestNestedTypeSignatures {
-    @Nested inner class Local : Contract({ LegacyWriteFixture.Duck(Final11ReadRoute.LOCAL_DUCKDB) })
-    @Nested inner class NativeQuack : Contract({ LegacyWriteFixture.Duck(Final11ReadRoute.NATIVE_QUACK) })
-    @Nested inner class JavaQuack : Contract({ LegacyWriteFixture.Duck(Final11ReadRoute.JAVA_QUACK) })
+    @Nested inner class Local : Contract({ LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB) })
+    @Nested inner class NativeQuack : Contract({ LegacyWriteFixture.Duck(Spec11ReadRoute.NATIVE_QUACK) })
+    @Nested inner class JavaQuack : Contract({ LegacyWriteFixture.Duck(Spec11ReadRoute.JAVA_QUACK) })
     @Nested inner class Postgres : Contract({ LegacyWriteFixture.Postgres() })
 
     abstract class Contract(private val fixture: () -> LegacyWriteFixture) {
@@ -45,7 +45,7 @@ internal class TestNestedTypeSignatures {
         }
     }
 
-    @Test fun punctuationDoesNotChangeTheActualNativeOrDecodedValues(): Unit = LegacyWriteFixture.Duck(Final11ReadRoute.LOCAL_DUCKDB).use { f ->
+    @Test fun punctuationDoesNotChangeTheActualNativeOrDecodedValues(): Unit = LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB).use { f ->
         f.seed()
         f.native("CREATE TABLE lake.values_test(s STRUCT(\"a,b\" INTEGER,\"x:y\" VARCHAR,MiXeD BIGINT)); " +
             "INSERT INTO lake.values_test VALUES(struct_pack(\"a,b\":=11,\"x:y\":='literal',MiXeD:=22)),(NULL)")

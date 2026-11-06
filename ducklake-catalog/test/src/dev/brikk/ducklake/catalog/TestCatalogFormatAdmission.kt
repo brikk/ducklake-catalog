@@ -27,12 +27,12 @@ internal class TestCatalogFormatAdmission {
         "CREATE TABLE lake.p(i INTEGER); CALL lake.set_option('data_inlining_row_limit',0,table_name=>'p'); " +
             "INSERT INTO lake.p VALUES (42); CREATE TABLE lake.inl(i INTEGER); INSERT INTO lake.inl VALUES (7)"
 
-    private fun reader(f: Final11DuckDbBackendFixture, lock: DucklakeCatalogFormat? = null, final11: Boolean = false) =
+    private fun reader(f: Spec11DuckDbBackendFixture, lock: DucklakeCatalogFormat? = null, spec11: Boolean = false) =
         JdbcDucklakeCatalog(DucklakeCatalogConfig().apply {
             catalogDatabaseUrl = f.readerUrl
             dataPath = f.data.toString()
             maxCatalogConnections = 1
-            enableFinal11Reads = final11
+            enableFinal11Reads = spec11
             requiredCatalogFormat = lock
         })
 
@@ -56,7 +56,7 @@ internal class TestCatalogFormatAdmission {
 
     @Test
     fun defaultReaderReadsStored10ParquetAndInlineTables() {
-        Final11DuckDbBackendFixture(Final11ReadRoute.LOCAL_DUCKDB, formatVersion = "1.0").use { f ->
+        Spec11DuckDbBackendFixture(Spec11ReadRoute.LOCAL_DUCKDB, formatVersion = "1.0").use { f ->
             f.native(parquetAndInline)
             reader(f).use { c ->
                 assertThat(c.getSpecVersion()).isEqualTo("1.0")
@@ -70,7 +70,7 @@ internal class TestCatalogFormatAdmission {
 
     @Test
     fun defaultReaderRefusesStored11BeforeAnyParquetOrInlineRead() {
-        Final11DuckDbBackendFixture(Final11ReadRoute.LOCAL_DUCKDB, formatVersion = "1.1").use { f ->
+        Spec11DuckDbBackendFixture(Spec11ReadRoute.LOCAL_DUCKDB, formatVersion = "1.1").use { f ->
             f.native(parquetAndInline)
             reader(f).use { c ->
                 assertThat(c.getSpecVersion()).isEqualTo("1.1")
@@ -87,22 +87,22 @@ internal class TestCatalogFormatAdmission {
 
     @Test
     fun locksAdmitOnlyTheirOwnStoredFormat() {
-        Final11DuckDbBackendFixture(Final11ReadRoute.LOCAL_DUCKDB, formatVersion = "1.1").use { f ->
+        Spec11DuckDbBackendFixture(Spec11ReadRoute.LOCAL_DUCKDB, formatVersion = "1.1").use { f ->
             f.native(parquetAndInline)
-            reader(f, DucklakeCatalogFormat.V1_0, final11 = true).use { c ->
+            reader(f, DucklakeCatalogFormat.V1_0, spec11 = true).use { c ->
                 val e = assertThatThrownBy { session(c) { c.currentSnapshotId } }
                 e.isInstanceOf(DucklakeCatalogFormatNotAdmittedException::class.java).hasMessageContaining("V1_0")
                 // A lock mismatch refuses writes before the writable-version guard, without touching metadata.
                 refused { c.createSchema("forbidden") }
             }
-            reader(f, DucklakeCatalogFormat.V1_1, final11 = true).use { c ->
+            reader(f, DucklakeCatalogFormat.V1_1, spec11 = true).use { c ->
                 assertThat(session(c) { c.getTable("main", "p", c.currentSnapshotId) }).isNotNull
             }
             assertThat(f.nativeRows("SELECT value FROM meta.ducklake_metadata WHERE key='version'")).containsExactly(listOf("1.1"))
         }
-        Final11DuckDbBackendFixture(Final11ReadRoute.LOCAL_DUCKDB, formatVersion = "1.0").use { f ->
+        Spec11DuckDbBackendFixture(Spec11ReadRoute.LOCAL_DUCKDB, formatVersion = "1.0").use { f ->
             f.native(parquetAndInline)
-            reader(f, DucklakeCatalogFormat.V1_1, final11 = true).use { c ->
+            reader(f, DucklakeCatalogFormat.V1_1, spec11 = true).use { c ->
                 assertThatThrownBy { session(c) { c.currentSnapshotId } }
                     .isInstanceOf(DucklakeCatalogFormatNotAdmittedException::class.java)
                     .satisfies({ assertThat((it as DucklakeCatalogFormatNotAdmittedException).version).isEqualTo("1.0") })
@@ -123,7 +123,7 @@ internal class TestCatalogFormatAdmission {
 
     @Test
     fun aNativeMigrationAfterConstructionIsRefusedInTheNextOwnedReadView() {
-        Final11DuckDbBackendFixture(Final11ReadRoute.JAVA_QUACK, migrate = true).use { f ->
+        Spec11DuckDbBackendFixture(Spec11ReadRoute.JAVA_QUACK, migrate = true).use { f ->
             f.native(parquetAndInline) // created at stored 1.0
             JdbcDucklakeCatalog(DucklakeCatalogConfig().apply {
                 catalogDatabaseUrl = f.readerUrl

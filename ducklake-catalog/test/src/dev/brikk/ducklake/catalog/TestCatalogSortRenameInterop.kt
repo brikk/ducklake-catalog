@@ -5,7 +5,7 @@ import org.junit.jupiter.api.Test
 
 internal class TestCatalogSortRenameInterop {
     @Test fun localDuckDbCanInsertAndTimeTravelAfterLibrarySortedRename() {
-        verify { LegacyWriteFixture.Duck(Final11ReadRoute.LOCAL_DUCKDB) }
+        verify { LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB) }
     }
     @Test fun postgresDuckDbCanInsertAndTimeTravelAfterLibrarySortedRename() {
         verify { LegacyWriteFixture.Postgres() }

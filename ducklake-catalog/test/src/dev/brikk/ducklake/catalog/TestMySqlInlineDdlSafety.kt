@@ -163,8 +163,8 @@ internal class TestMySqlInlineDdlSafety {
     }
 
     companion object {
-        private fun withCatalog(ansiQuotes: Boolean, action: (Final11MySqlFixture, JdbcDucklakeCatalog) -> Unit) {
-            Final11MySqlFixture().use { f ->
+        private fun withCatalog(ansiQuotes: Boolean, action: (Spec11MySqlFixture, JdbcDucklakeCatalog) -> Unit) {
+            Spec11MySqlFixture().use { f ->
                 f.native("SELECT 1", version = "1.0")
                 val config = f.readerConfig().apply {
                     enableFinal11Reads = false
@@ -186,7 +186,7 @@ internal class TestMySqlInlineDdlSafety {
 
         private fun leaf(name: String) = TableColumnSpec.leaf(name, "int32", true)
 
-        private fun seedTable(f: Final11MySqlFixture, c: JdbcDucklakeCatalog, nested: Boolean = false, inline: Boolean = true): Long {
+        private fun seedTable(f: Spec11MySqlFixture, c: JdbcDucklakeCatalog, nested: Boolean = false, inline: Boolean = true): Long {
             val columns = mutableListOf(leaf("id"), leaf("remove_me"))
             if (nested) columns.add(TableColumnSpec("s", "struct", true, listOf(leaf("a"), leaf("b"))))
             c.createTable("main", "t", columns, null, null)
@@ -206,7 +206,7 @@ internal class TestMySqlInlineDdlSafety {
         private fun inlineName(c: JdbcDucklakeCatalog, table: Long, snapshot: Long): String =
             InlinedDataTables.tableName(table, c.getSnapshot(snapshot)!!.schemaVersion)
 
-        private fun state(f: Final11MySqlFixture): List<List<List<String?>>> = listOf(
+        private fun state(f: Spec11MySqlFixture): List<List<List<String?>>> = listOf(
             "SELECT * FROM ducklake_column ORDER BY column_id,begin_snapshot",
             "SELECT * FROM ducklake_snapshot ORDER BY snapshot_id",
             "SELECT * FROM ducklake_snapshot_changes ORDER BY snapshot_id",

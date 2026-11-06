@@ -39,8 +39,8 @@ internal class CatalogNamespaces(private val ctx: DSLContext, private val snapsh
 
     companion object {
         fun findColumn(columns: List<DucklakeColumn>, parent: Long?, name: String): DucklakeColumn? {
-            val key = Final11InlineTypes.identifierKey(name)
-            val matches = columns.filter { it.parentColumn == parent && Final11InlineTypes.identifierKey(it.columnName) == key }
+            val key = Spec11InlineTypes.identifierKey(name)
+            val matches = columns.filter { it.parentColumn == parent && Spec11InlineTypes.identifierKey(it.columnName) == key }
             if (matches.size > 1) throw DucklakeCatalogCorruptionException("Ambiguous field name $name")
             return matches.singleOrNull()
         }
@@ -48,7 +48,7 @@ internal class CatalogNamespaces(private val ctx: DSLContext, private val snapsh
         fun requireDistinctColumns(columns: List<TableColumnSpec>, nested: Boolean = false) {
             val names = hashSetOf<String>()
             for (column in columns) {
-                if (!names.add(Final11InlineTypes.identifierKey(column.name))) {
+                if (!names.add(Spec11InlineTypes.identifierKey(column.name))) {
                     throw DucklakeEntityAlreadyExistsException(if (nested) "field" else "column", column.name)
                 }
                 requireDistinctColumns(column.children, nested = true)

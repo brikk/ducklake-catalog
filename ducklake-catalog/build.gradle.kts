@@ -112,7 +112,7 @@ tasks.named<Test>("test") {
     inputs.files(legacyInlineProducer)
     doFirst { systemProperty("ducklake.legacy.producer.jar", legacyInlineProducer.singleFile.absolutePath) }
     // Native MySQL acceptance remains visibly failing, like the separate R02–R04 native gates.
-    exclude("**/TestFinal11MySqlNativeGate*")
+    exclude("**/TestSpec11MySqlNativeGate*")
 }
 tasks.register<Test>("final11MySqlNativeTest") {
     group = "verification"
@@ -120,7 +120,7 @@ tasks.register<Test>("final11MySqlNativeTest") {
     testClassesDirs = sourceSets.test.get().output.classesDirs
     classpath = sourceSets.test.get().runtimeClasspath
     useJUnitPlatform()
-    filter { includeTestsMatching("*TestFinal11MySqlNativeGate*") }
+    filter { includeTestsMatching("*TestSpec11MySqlNativeGate*") }
     outputs.upToDateWhen { false }
 }
 kotlin.target.compilations.named("quackPreview") {

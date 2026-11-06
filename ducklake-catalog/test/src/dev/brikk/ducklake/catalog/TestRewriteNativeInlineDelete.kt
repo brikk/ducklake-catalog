@@ -11,9 +11,9 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /** N18: ordinary rewrites must fence native inlined deletes, not only delete files. */
 internal class TestRewriteNativeInlineDelete {
-    @Nested inner class Local : Contract({ LegacyWriteFixture.Duck(Final11ReadRoute.LOCAL_DUCKDB) })
-    @Nested inner class NativeQuack : Contract({ LegacyWriteFixture.Duck(Final11ReadRoute.NATIVE_QUACK) })
-    @Nested inner class JavaQuack : Contract({ LegacyWriteFixture.Duck(Final11ReadRoute.JAVA_QUACK) })
+    @Nested inner class Local : Contract({ LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB) })
+    @Nested inner class NativeQuack : Contract({ LegacyWriteFixture.Duck(Spec11ReadRoute.NATIVE_QUACK) })
+    @Nested inner class JavaQuack : Contract({ LegacyWriteFixture.Duck(Spec11ReadRoute.JAVA_QUACK) })
     @Nested inner class Postgres : Contract({ LegacyWriteFixture.Postgres() })
     @Nested inner class MySql : Contract({ LegacyWriteFixture.MySql() })
 

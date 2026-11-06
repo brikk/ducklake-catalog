@@ -6,7 +6,7 @@ import org.junit.jupiter.api.Test
 /** Actual native 1.0 Parquet production, not just authored metadata or comparator self-consistency. */
 internal class TestTypedPruningNativeFiles {
     @Test fun localNativeFilesRetainMatchingFloatAndEndOfDayRows() {
-        verify { LegacyWriteFixture.Duck(Final11ReadRoute.LOCAL_DUCKDB) }
+        verify { LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB) }
     }
 
     @Test fun postgresNativeFilesRetainMatchingFloatAndEndOfDayRows() {

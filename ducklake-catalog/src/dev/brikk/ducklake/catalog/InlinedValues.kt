@@ -439,7 +439,7 @@ object InlinedValues {
                 skipWs()
                 expect(':')
                 val child = type.children.firstOrNull {
-                    if (strict) Final11InlineTypes.identifierKey(it.name) == Final11InlineTypes.identifierKey(key) else it.name == key
+                    if (strict) Spec11InlineTypes.identifierKey(it.name) == Spec11InlineTypes.identifierKey(key) else it.name == key
                 }
                     ?: throw IllegalArgumentException("struct field '$key' is not declared (fields: ${type.children.map { it.name }})")
                 require(!strict || !out.containsKey(child.name)) { "duplicate STRUCT field" }

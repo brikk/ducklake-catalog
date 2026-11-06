@@ -7,8 +7,8 @@ internal interface LegacyWriteFixture : AutoCloseable {
     fun metadata(sql: String)
     fun native(sql: String): List<List<String?>>
 
-    class Duck(route: Final11ReadRoute) : LegacyWriteFixture {
-        private val fixture = Final11DuckDbBackendFixture(route, formatVersion = "1.0")
+    class Duck(route: Spec11ReadRoute) : LegacyWriteFixture {
+        private val fixture = Spec11DuckDbBackendFixture(route, formatVersion = "1.0")
         override fun seed() = fixture.native("SELECT 1")
         override fun reader() = fixture.reader(enableFinal11Reads = false)
         override fun metadata(sql: String) = fixture.metadata(sql)
@@ -16,7 +16,7 @@ internal interface LegacyWriteFixture : AutoCloseable {
         override fun close() = fixture.close()
     }
     class Postgres : LegacyWriteFixture {
-        private val fixture = Final11PostgresFixture(formatVersion = "1.0")
+        private val fixture = Spec11PostgresFixture(formatVersion = "1.0")
         override fun seed() = fixture.native("SELECT 1")
         override fun reader() = fixture.reader(enableFinal11Reads = false, maxConnections = 1)
         override fun metadata(sql: String) = fixture.metadata(sql)
@@ -24,7 +24,7 @@ internal interface LegacyWriteFixture : AutoCloseable {
         override fun close() = fixture.close()
     }
     class MySql : LegacyWriteFixture {
-        private val fixture = Final11MySqlFixture()
+        private val fixture = Spec11MySqlFixture()
         override fun seed() = fixture.native("SELECT 1", version = "1.0")
         override fun reader() = JdbcDucklakeCatalog(fixture.readerConfig().apply { enableFinal11Reads = false; maxCatalogConnections = 1 })
         override fun metadata(sql: String) = fixture.metadata(sql)

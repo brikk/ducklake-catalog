@@ -28,6 +28,6 @@ internal object CatalogIdentifiers {
             for (letter in 'A'..'Z') folded = DSL.replace(folded, DSL.`val`(letter.toString()), DSL.`val`(letter.lowercaseChar().toString()))
         } else folded = DSL.function("translate", SQLDataType.VARCHAR, folded,
             DSL.`val`("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), DSL.`val`("abcdefghijklmnopqrstuvwxyz"))
-        return Final11SqlBackend.bytes(ctx, folded).eq(Final11SqlBackend.bytes(ctx, DSL.`val`(Final11InlineTypes.identifierKey(name))))
+        return Spec11SqlBackend.bytes(ctx, folded).eq(Spec11SqlBackend.bytes(ctx, DSL.`val`(Spec11InlineTypes.identifierKey(name))))
     }
 }

@@ -5,7 +5,7 @@ import org.junit.jupiter.api.Test
 
 internal class TestCatalogNamespaceRaces {
     @Test fun caseEquivalentTableAndViewCannotBothPublish() {
-        Final11PostgresFixture(migrate = true).use { f ->
+        Spec11PostgresFixture(migrate = true).use { f ->
             f.native("SELECT 1")
             f.reader(enableFinal11Reads = false, maxConnections = 3).use { c ->
                 val before = c.currentSnapshotId
@@ -22,7 +22,7 @@ internal class TestCatalogNamespaceRaces {
     }
 
     @Test fun columnNameCollisionOnRetryPreservesLogicalConflictAndOnlyOneColumn() {
-        Final11PostgresFixture(migrate = true).use { f ->
+        Spec11PostgresFixture(migrate = true).use { f ->
             f.native("CREATE TABLE lake.t(i INTEGER)")
             f.reader(enableFinal11Reads = false, maxConnections = 3).use { c ->
                 val before = c.currentSnapshotId

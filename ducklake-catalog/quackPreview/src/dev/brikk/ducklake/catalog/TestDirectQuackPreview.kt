@@ -332,7 +332,7 @@ class TestDirectQuackPreview {
     }
 
     @Test
-    fun optInFinal11ReaderReturnsNativeScalarAndNestedInlineValuesWithoutPublishing() {
+    fun optInSpec11ReaderReturnsNativeScalarAndNestedInlineValuesWithoutPublishing() {
         modern.catalog(enableFinal11Reads = true).use { c ->
             assertThatThrownBy { c.currentSnapshotId }.isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining("readSession")
             val before = c.readSession(Supplier { c.currentSnapshotId })
@@ -352,7 +352,7 @@ class TestDirectQuackPreview {
     }
 
     @Test
-    fun final11CatalogIsReachableButUnsupportedInlineReadsAndWritesRemainExplicitlyGuarded() {
+    fun spec11CatalogIsReachableButUnsupportedInlineReadsAndWritesRemainExplicitlyGuarded() {
         modern.catalog().use { c ->
             assertThat(c.getSpecVersion()).isEqualTo("1.1")
             val before = c.currentSnapshotId

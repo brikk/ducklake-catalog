@@ -15,9 +15,9 @@ package dev.brikk.ducklake.catalog
 
 /** Backend-specific read opt-ins do not change the global writable-format or migration contract. */
 internal object DucklakeReadBackendPolicy {
-    fun requireMySqlFormat(version: String?, final11Reads: Boolean = false) {
+    fun requireMySqlFormat(version: String?, spec11Reads: Boolean = false) {
         if (version in setOf("0.4", "1.0")) return
-        if (version == "1.1" && final11Reads) return
+        if (version == "1.1" && spec11Reads) return
         throw DucklakeInvalidOperationException(
             "MySQL catalog format ${version ?: "<missing>"} is not qualified for this reader; " +
                 "existing final 1.1 catalogs require enableFinal11Reads and readSession. No creation, writes or migration are enabled.")

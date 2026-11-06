@@ -33,7 +33,7 @@ class TestReadSessionCancellation {
         for (seconds in listOf(-1, 0, 3601)) {
             assertThatThrownBy { DucklakeReadSessionControl(seconds) }.isInstanceOf(IllegalArgumentException::class.java)
         }
-        Final11PostgresFixture().use { f ->
+        Spec11PostgresFixture().use { f ->
             f.native("CREATE TABLE lake.t(i INTEGER); INSERT INTO lake.t VALUES(1)")
             f.reader(maxConnections = 1).use { c ->
                 val control = DucklakeReadSessionControl(30)
@@ -90,7 +90,7 @@ class TestReadSessionCancellation {
     }
 
     private fun lockedQuery(cancel: Boolean) {
-        Final11PostgresFixture().use { f ->
+        Spec11PostgresFixture().use { f ->
             f.native("CREATE TABLE lake.t(i INTEGER); INSERT INTO lake.t VALUES(7)")
             f.reader(maxConnections = 1).use { c ->
                 val before = c.readSession(Supplier { c.currentSnapshotId })
@@ -103,7 +103,7 @@ class TestReadSessionCancellation {
         }
     }
 
-    private fun assertBlockedRead(f: Final11PostgresFixture, c: JdbcDucklakeCatalog, cancel: Boolean) {
+    private fun assertBlockedRead(f: Spec11PostgresFixture, c: JdbcDucklakeCatalog, cancel: Boolean) {
         f.metadataConnection().use { lock ->
             lock.autoCommit = false
             lock.createStatement().use { it.execute("LOCK TABLE ducklake_snapshot IN ACCESS EXCLUSIVE MODE") }
@@ -131,7 +131,7 @@ class TestReadSessionCancellation {
         }
     }
 
-    private fun waitingQueries(f: Final11PostgresFixture): Long = f.rows(
+    private fun waitingQueries(f: Spec11PostgresFixture): Long = f.rows(
         "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() " +
             "AND wait_event_type='Lock' AND query LIKE '%ducklake_snapshot%'",
     ).single().single()!!.toLong()

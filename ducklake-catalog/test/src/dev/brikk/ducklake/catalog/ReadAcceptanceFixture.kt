@@ -23,8 +23,8 @@ internal interface ReadAcceptanceFixture : AutoCloseable {
     fun metadataRows(sql: String): List<List<String?>>
     fun reader(): JdbcDucklakeCatalog
 
-    class Duck(route: Final11ReadRoute) : ReadAcceptanceFixture {
-        private val fixture = Final11DuckDbBackendFixture(route)
+    class Duck(route: Spec11ReadRoute) : ReadAcceptanceFixture {
+        private val fixture = Spec11DuckDbBackendFixture(route)
         override val data get() = fixture.data
         override fun native(sql: String) = fixture.nativeRows(sql)
         override fun metadata(sql: String) = fixture.metadata(sql)
@@ -37,7 +37,7 @@ internal interface ReadAcceptanceFixture : AutoCloseable {
         override fun close() = fixture.close()
     }
     class Postgres : ReadAcceptanceFixture {
-        private val fixture = Final11PostgresFixture()
+        private val fixture = Spec11PostgresFixture()
         override val data get() = fixture.data
         override fun native(sql: String) = fixture.nativeRows(sql)
         override fun metadata(sql: String) = fixture.metadata(sql)
@@ -46,7 +46,7 @@ internal interface ReadAcceptanceFixture : AutoCloseable {
         override fun close() = fixture.close()
     }
     class MySql : ReadAcceptanceFixture {
-        private val fixture = Final11MySqlFixture()
+        private val fixture = Spec11MySqlFixture()
         override val data get() = fixture.data
         override fun native(sql: String) = fixture.nativeRows(sql)
         override fun metadata(sql: String) = fixture.metadata(sql)

@@ -8,7 +8,7 @@ import java.nio.file.Path
 /** C12 closure: exercise the existing embedded-ID contract with multiple actual partitioned outputs. */
 internal class TestPartialRewriteMultiOutputLineage {
     @Test fun localPartialOutputsKeepOriginalRowIdsAcrossPartitionsAndHistory() {
-        verify { LegacyWriteFixture.Duck(Final11ReadRoute.LOCAL_DUCKDB) }
+        verify { LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB) }
     }
 
     @Test fun postgresPartialOutputsKeepOriginalRowIdsAcrossPartitionsAndHistory() {

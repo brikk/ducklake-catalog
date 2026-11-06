@@ -37,17 +37,17 @@ class TestReadBackendVersionPolicy {
 
     @Test
     fun qualified11RoutesStayAvailableWithMysqlExistingCatalogRoute(@TempDir root: Path) {
-        assertThat(Final11ReadRoute.forUrl("jdbc:postgresql://unused/never-connect")).isEqualTo(Final11ReadRoute.POSTGRES)
-        assertThat(Final11ReadRoute.forUrl("jdbc:quack://unused:9999")).isEqualTo(Final11ReadRoute.JAVA_QUACK)
-        assertThat(Final11ReadRoute.forUrl("jdbc:duckdb:quack://unused:9999")).isEqualTo(Final11ReadRoute.NATIVE_QUACK)
+        assertThat(Spec11ReadRoute.forUrl("jdbc:postgresql://unused/never-connect")).isEqualTo(Spec11ReadRoute.POSTGRES)
+        assertThat(Spec11ReadRoute.forUrl("jdbc:quack://unused:9999")).isEqualTo(Spec11ReadRoute.JAVA_QUACK)
+        assertThat(Spec11ReadRoute.forUrl("jdbc:duckdb:quack://unused:9999")).isEqualTo(Spec11ReadRoute.NATIVE_QUACK)
         val file = Files.createFile(root.resolve("route-only.db"))
-        assertThat(Final11ReadRoute.forUrl("jdbc:duckdb:$file")).isEqualTo(Final11ReadRoute.LOCAL_DUCKDB)
-        assertThat(Final11ReadRoute.forUrl("jdbc:mysql://unused/never-connect")).isEqualTo(Final11ReadRoute.MYSQL)
+        assertThat(Spec11ReadRoute.forUrl("jdbc:duckdb:$file")).isEqualTo(Spec11ReadRoute.LOCAL_DUCKDB)
+        assertThat(Spec11ReadRoute.forUrl("jdbc:mysql://unused/never-connect")).isEqualTo(Spec11ReadRoute.MYSQL)
     }
 
     @Test
     fun actualNative10MysqlStillReadsInlineNullLiteralsAndBlobBytes() {
-        Final11MySqlFixture().use { f ->
+        Spec11MySqlFixture().use { f ->
             f.native("CREATE TABLE lake.t(i INTEGER,s VARCHAR,b BLOB); " +
                 "INSERT INTO lake.t VALUES(1,'NULL',from_hex('00FF')),(2,NULL,NULL)", version = "1.0")
             for (optIn in listOf(false, true)) {
@@ -67,7 +67,7 @@ class TestReadBackendVersionPolicy {
 
     @Test
     fun actualNative11MysqlIsRejectedEvenWhenTheOptInIsDisabledAndNoWritesOccur() {
-        Final11MySqlFixture().use { f ->
+        Spec11MySqlFixture().use { f ->
             f.native("CREATE TABLE lake.t(i INTEGER); INSERT INTO lake.t VALUES(7)")
             val before = f.rows("SELECT count(*) FROM ducklake_schema").single()
             JdbcDucklakeCatalog(f.readerConfig().apply { enableFinal11Reads = false }).use { c ->
@@ -90,7 +90,7 @@ class TestReadBackendVersionPolicy {
 
     @Test
     fun mysqlVersionValidationIsPinnedPerOwnedSessionAndNeverCachedAcrossSessions() {
-        Final11MySqlFixture().use { f ->
+        Spec11MySqlFixture().use { f ->
             f.native("CREATE TABLE lake.t(i INTEGER)", version = "1.0")
             val config = f.readerConfig().apply { enableFinal11Reads = false }
             JdbcDucklakeCatalog(config).use { c ->

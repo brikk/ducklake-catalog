@@ -15,15 +15,15 @@ package dev.brikk.ducklake.catalog
 
 /**
  * Which stored catalog formats this client instance may read, decided from the stored version string only
- * (layout qualification for admitted final 1.1 stays in [Final11ReadCompatibility]).
+ * (layout qualification for admitted final 1.1 stays in [Spec11ReadCompatibility]).
  */
 internal class DucklakeFormatAdmission(
     private val catalogDatabaseUrl: String,
     private val required: DucklakeCatalogFormat?,
-    private val final11Reads: Boolean,
+    private val spec11Reads: Boolean,
 ) {
     init {
-        require(required != DucklakeCatalogFormat.V1_1 || final11Reads) {
+        require(required != DucklakeCatalogFormat.V1_1 || spec11Reads) {
             "requiredCatalogFormat=V1_1 requires enableFinal11Reads; 1.1 reads are not enabled implicitly"
         }
     }
@@ -37,7 +37,7 @@ internal class DucklakeFormatAdmission(
             }
             return
         }
-        if (version == null || final11Reads) return
+        if (version == null || spec11Reads) return
         if (version !in LEGACY_READABLE) {
             throw DucklakeCatalogFormatNotAdmittedException(catalogDatabaseUrl, version, null,
                 if (version == "1.1") "final DuckLake 1.1 requires enableFinal11Reads (and a readSession); the default reader admits 1.0."

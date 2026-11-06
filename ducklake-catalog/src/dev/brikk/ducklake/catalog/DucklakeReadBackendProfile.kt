@@ -42,22 +42,22 @@ data class DucklakeReadBackendProfile(
     val qualifiedWrites: Boolean,
 )
 
-internal class Final11BackendProfileQueries(private val ctx: DSLContext, private val route: Final11ReadRoute) {
+internal class Spec11BackendProfileQueries(private val ctx: DSLContext, private val route: Spec11ReadRoute) {
     fun profile(): DucklakeReadBackendProfile {
         val driver = ctx.connectionResult { it.metaData.driverName to it.metaData.driverVersion }
         if (route.duckDb) {
-            val cap = Final11ReadMetadataQueries(ctx, route).capabilities()
+            val cap = Spec11ReadMetadataQueries(ctx, route).capabilities()
             return DucklakeReadBackendProfile(cap.formatVersion, cap.snapshotId, cap.metadataBackend, cap.accessRoute,
                 cap.engineVersion, cap.engineSourceId, driver.first, driver.second, cap.unsignedExtensionsAllowed,
                 cap.ducklakeExtensionVersion, cap.quackExtensionVersion, "native-duckdb", true, true, false)
         }
-        Final11ReadMetadataQueries.observedLayout(ctx, route)
+        Spec11ReadMetadataQueries.observedLayout(ctx, route)
         val version = ctx.fetch("SELECT version()").single().get(0, String::class.java)
             ?: throw DucklakeCatalogCorruptionException("NULL SQL-engine version observation")
         val snapshot = ctx.fetch("SELECT max(snapshot_id) FROM ducklake_snapshot").single().get(0, Long::class.javaObjectType)
             ?: throw DucklakeCatalogCorruptionException("Missing backend-profile snapshot")
-        return DucklakeReadBackendProfile("1.1", snapshot, if (route == Final11ReadRoute.MYSQL) "mysql" else "postgresql",
+        return DucklakeReadBackendProfile("1.1", snapshot, if (route == Spec11ReadRoute.MYSQL) "mysql" else "postgresql",
             route.label, version, null, driver.first, driver.second, null, null, null,
-            if (route == Final11ReadRoute.MYSQL) "mysql-existing-scalar-reads" else "postgres-stable-id-evolution", true, true, false)
+            if (route == Spec11ReadRoute.MYSQL) "mysql-existing-scalar-reads" else "postgres-stable-id-evolution", true, true, false)
     }
 }
