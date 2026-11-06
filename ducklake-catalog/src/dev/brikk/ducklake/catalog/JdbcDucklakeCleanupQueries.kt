@@ -26,9 +26,14 @@ import org.jooq.SQLDialect
 import org.jooq.impl.DSL
 import org.jooq.impl.SQLDataType
 import java.time.Instant
+import java.time.OffsetDateTime
 import java.time.ZoneOffset
 
-/** Constructed with the calling thread's context so every query honors a pinned read session. */
+/**
+ * File references and the file-deletion queue (`ducklake_files_scheduled_for_deletion`). Constructed
+ * with the calling thread's context, so reads honor a pinned read session and scheduling joins the
+ * caller's write transaction.
+ */
 internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private val metadata: MetadataQuery) {
     fun getCleanupDataPath(): String? {
         val meta = DUCKLAKE_METADATA
@@ -174,6 +179,166 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
         }
     }
 
+    /** Mixed path namespaces (see [DucklakeCatalog.listReferencedFilePaths]); unsafe for orphan detection. */
+    fun listReferencedFilePaths(tableId: Long): List<DucklakeFilePathRef> {
+        val refs = mutableListOf<DucklakeFilePathRef>()
+        val collect: (String?, Boolean?) -> Unit = { path, isRelative ->
+            if (path != null) {
+                refs.add(DucklakeFilePathRef(path, isRelative ?: false))
+            }
+        }
+        // Data and delete files of any snapshot: end-snapshotted files stay catalog-owned until cleanup.
+        val df = DUCKLAKE_DATA_FILE.`as`("df")
+        dsl.select(df.PATH, df.PATH_IS_RELATIVE).from(df).where(df.TABLE_ID.eq(tableId))
+            .fetch { collect(it.value1(), it.value2()) }
+        val delf = DUCKLAKE_DELETE_FILE.`as`("delf")
+        dsl.select(delf.PATH, delf.PATH_IS_RELATIVE).from(delf).where(delf.TABLE_ID.eq(tableId))
+            .fetch { collect(it.value1(), it.value2()) }
+        // The schedule table has no table_id, so every scheduled file is included. Relative schedule
+        // paths are catalog-root-relative, not table-relative; this mixed list is unsafe for orphan cleanup.
+        val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION.`as`("sched")
+        dsl.select(sched.PATH, sched.PATH_IS_RELATIVE).from(sched)
+            .fetch { collect(it.value1(), it.value2()) }
+        return refs
+    }
+
+    fun listAllReferencedFiles(): DucklakeReferencedFiles {
+        val tables = latestTableRows()
+        val schemas = latestSchemaRows()
+        val tableFiles = mutableListOf<DucklakeTableFilePathRef>()
+        fun collect(tableId: Long?, path: String?, pathIsRelative: Boolean?) {
+            if (tableId == null || path == null) {
+                return
+            }
+            val table = tables[tableId]
+                ?: throw DucklakeCatalogCorruptionException("file row references missing table_id $tableId")
+            val schema = schemas[table.schemaId]
+                ?: throw DucklakeCatalogCorruptionException(
+                    "table_id $tableId references missing schema_id ${table.schemaId}",
+                )
+            tableFiles.add(
+                DucklakeTableFilePathRef(
+                    schema.schemaId,
+                    schema.path,
+                    schema.pathIsRelative,
+                    tableId,
+                    table.path,
+                    table.pathIsRelative,
+                    path,
+                    pathIsRelative ?: false,
+                ),
+            )
+        }
+
+        val df = DUCKLAKE_DATA_FILE.`as`("df")
+        metadata.fetch(dsl, dsl.select(df.TABLE_ID, df.PATH, df.PATH_IS_RELATIVE).from(df))
+            .forEach { collect(it.value1(), it.value2(), it.value3()) }
+        val delf = DUCKLAKE_DELETE_FILE.`as`("delf")
+        metadata.fetch(dsl, dsl.select(delf.TABLE_ID, delf.PATH, delf.PATH_IS_RELATIVE).from(delf))
+            .forEach { collect(it.value1(), it.value2(), it.value3()) }
+
+        val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION.`as`("sched")
+        val scheduled = metadata.fetch(dsl, dsl.select(sched.PATH, sched.PATH_IS_RELATIVE).from(sched))
+            .mapNotNull { row -> row.value1()?.let { DucklakeFilePathRef(it, row.value2() ?: false) } }
+        return DucklakeReferencedFiles(tableFiles, scheduled)
+    }
+
+    /**
+     * The latest row of every table id. A renamed table keeps its storage path, and dropped-but-unexpired
+     * tables still own their files, so rows are not filtered by snapshot.
+     */
+    private fun latestTableRows(): Map<Long, DucklakeTable> {
+        val tab = DUCKLAKE_TABLE.`as`("tab")
+        val tables = linkedMapOf<Long, DucklakeTable>()
+        metadata.fetch(
+            dsl,
+            dsl.selectFrom(tab).orderBy(tab.TABLE_ID, tab.BEGIN_SNAPSHOT.desc()),
+        ).forEach { row ->
+            val table = toDucklakeTable(row)
+            tables.putIfAbsent(table.tableId, table)
+        }
+        return tables
+    }
+
+    private fun latestSchemaRows(): Map<Long, DucklakeSchema> {
+        val sch = DUCKLAKE_SCHEMA.`as`("sch")
+        val schemas = linkedMapOf<Long, DucklakeSchema>()
+        metadata.fetch(
+            dsl,
+            dsl.selectFrom(sch).orderBy(sch.SCHEMA_ID, sch.BEGIN_SNAPSHOT.desc()),
+        ).forEach { row ->
+            val schema = toDucklakeSchema(row)
+            schemas.putIfAbsent(schema.schemaId, schema)
+        }
+        return schemas
+    }
+
+    fun listFilesScheduledForDeletion(olderThan: Instant): List<DucklakeScheduledFile> {
+        val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION.`as`("sched")
+        return dsl.select(sched.DATA_FILE_ID, sched.PATH, sched.PATH_IS_RELATIVE).from(sched)
+            .where(sched.SCHEDULE_START.lt(OffsetDateTime.ofInstant(olderThan, ZoneOffset.UTC)))
+            .fetch { DucklakeScheduledFile(it.value1() ?: -1L, it.value2() ?: "", it.value3() ?: false) }
+            .filter { it.path.isNotEmpty() }
+    }
+
+    fun removeScheduledFileRows(dataFileIds: Collection<Long>) {
+        val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION
+        metadata.execute(dsl, dsl.deleteFrom(sched).where(sched.DATA_FILE_ID.`in`(dataFileIds)))
+    }
+
+    /**
+     * Schedules a dead file into the deletion queue as an absolute path (`path_is_relative = false`),
+     * resolving a table-relative path against the file's table data directory. Returns false (skips)
+     * when the path cannot be resolved (no data_path root): the file then becomes an orphan reclaimable
+     * by remove_orphan_files. DuckLake cleanup reads absolute rows directly.
+     */
+    fun scheduleFile(f: DeadFile, cache: HashMap<Long, String?>): Boolean {
+        val absolute: String = if (!f.pathIsRelative) {
+            f.path
+        }
+        else {
+            val tableDataPath = cache.getOrPut(f.tableId) { resolveTableDataPath(f.tableId) }
+                ?: return false
+            joinPaths(tableDataPath, f.path)
+        }
+        val queue = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION
+        metadata.execute(dsl, dsl.insertInto(queue)
+            .set(queue.DATA_FILE_ID, f.fileId)
+            .set(queue.PATH, absolute)
+            .set(queue.PATH_IS_RELATIVE, false)
+            .set(queue.SCHEDULE_START, DSL.field("CURRENT_TIMESTAMP", queue.SCHEDULE_START.dataType)))
+        return true
+    }
+
+    /** A table's absolute data directory (root + schema.path + table.path); the latest rows win. */
+    fun resolveTableDataPath(tableId: Long): String? {
+        val root = readDataPath() ?: return null
+        val tab = DUCKLAKE_TABLE.`as`("tab")
+        val tableRow = dsl.select(tab.SCHEMA_ID, tab.PATH, tab.PATH_IS_RELATIVE).from(tab)
+            .where(tab.TABLE_ID.eq(tableId)).orderBy(tab.BEGIN_SNAPSHOT.desc()).limit(1).fetchOne()
+            ?: return null
+        val sch = DUCKLAKE_SCHEMA.`as`("sch")
+        val schemaRow = dsl.select(sch.PATH, sch.PATH_IS_RELATIVE).from(sch)
+            .where(sch.SCHEMA_ID.eq(tableRow.value1())).orderBy(sch.BEGIN_SNAPSHOT.desc()).limit(1).fetchOne()
+        val schemaDataPath = resolveScopedPath(schemaRow?.value1(), schemaRow?.value2(), root)
+        return resolveScopedPath(tableRow.value2(), tableRow.value3(), schemaDataPath)
+    }
+
+    private fun readDataPath(): String? {
+        val meta = DUCKLAKE_METADATA.`as`("meta")
+        return dsl.select(meta.VALUE).from(meta).where(meta.KEY.eq("data_path")).fetchOne(meta.VALUE)
+    }
+
+    private fun resolveScopedPath(path: String?, isRelative: Boolean?, parentPath: String): String {
+        if (path.isNullOrBlank()) {
+            return parentPath
+        }
+        return if (isRelative == true) joinPaths(parentPath, path) else path
+    }
+
+    private fun joinPaths(parent: String, child: String): String =
+        if (parent.endsWith("/")) "$parent$child" else "$parent/$child"
+
     // Compare/order the original bytes, never collation-sensitive text. This also bypasses
     // PostgreSQL nondeterministic collations and DuckDB/Quack NOCASE without normalizing paths.
     private fun exactPathBytes(path: org.jooq.Field<String>): org.jooq.Field<ByteArray> {
@@ -227,3 +392,6 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
         private const val NANOS_PER_MICROSECOND = 1000
     }
 }
+
+/** A data or delete file row, with just what scheduling it for deletion needs. */
+internal data class DeadFile(val fileId: Long, val tableId: Long, val path: String, val pathIsRelative: Boolean)

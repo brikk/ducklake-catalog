@@ -1088,91 +1088,15 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             .fetch().isNotEmpty
     }
 
-    @Deprecated("Mixed path namespaces; unsafe for orphan detection. Use bounded retained-reference pages and scheduled cleanup batches for maintenance")
-    override fun listReferencedFilePaths(tableId: Long): List<DucklakeFilePathRef> {
-        val refs = mutableListOf<DucklakeFilePathRef>()
-        val collect: (String?, Boolean?) -> Unit = { path, isRelative ->
-            if (path != null) {
-                refs.add(DucklakeFilePathRef(path, isRelative ?: false))
-            }
-        }
-        // Data + delete files for this table at ANY snapshot (end-snapshotted rows included — the
-        // physical files are still catalog-owned until cleanup, so they are NOT orphans).
-        val df = DUCKLAKE_DATA_FILE.`as`("df")
-        dsl.select(df.PATH, df.PATH_IS_RELATIVE).from(df).where(df.TABLE_ID.eq(tableId))
-            .fetch { collect(it.value1(), it.value2()) }
-        val delf = DUCKLAKE_DELETE_FILE.`as`("delf")
-        dsl.select(delf.PATH, delf.PATH_IS_RELATIVE).from(delf).where(delf.TABLE_ID.eq(tableId))
-            .fetch { collect(it.value1(), it.value2()) }
-        // Files already scheduled for deletion (the two-phase pipeline owns these). The schedule
-        // table has no table_id, so compatibility includes all of them. Relative schedule paths
-        // are catalog-root-relative, NOT table-relative; this mixed list is unsafe for orphan GC.
-        val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION.`as`("sched")
-        dsl.select(sched.PATH, sched.PATH_IS_RELATIVE).from(sched)
-            .fetch { collect(it.value1(), it.value2()) }
-        return refs
-    }
+    @Deprecated(
+        "Mixed path namespaces; unsafe for orphan detection. " +
+            "Use bounded retained-reference pages and scheduled cleanup batches for maintenance",
+    )
+    override fun listReferencedFilePaths(tableId: Long): List<DucklakeFilePathRef> =
+        JdbcDucklakeCleanupQueries(dsl, metadata).listReferencedFilePaths(tableId)
 
-    override fun listAllReferencedFiles(): DucklakeReferencedFiles {
-        val sch = DUCKLAKE_SCHEMA.`as`("sch")
-        val tab = DUCKLAKE_TABLE.`as`("tab")
-        // A table id may have several versioned rows after rename. Its storage path is preserved,
-        // so use the latest row; importantly, do NOT filter activeAt — dropped-but-unexpired table
-        // files remain owned by the catalog.
-        val tables = linkedMapOf<Long, DucklakeTable>()
-        metadata.fetch(
-            dsl,
-            dsl.selectFrom(tab).orderBy(tab.TABLE_ID, tab.BEGIN_SNAPSHOT.desc()),
-        ).forEach { row ->
-            val table = toDucklakeTable(row)
-            tables.putIfAbsent(table.tableId, table)
-        }
-        val schemas = linkedMapOf<Long, DucklakeSchema>()
-        metadata.fetch(
-            dsl,
-            dsl.selectFrom(sch).orderBy(sch.SCHEMA_ID, sch.BEGIN_SNAPSHOT.desc()),
-        ).forEach { row ->
-            val schema = toDucklakeSchema(row)
-            schemas.putIfAbsent(schema.schemaId, schema)
-        }
-
-        val tableFiles = mutableListOf<DucklakeTableFilePathRef>()
-        fun collect(tableId: Long?, path: String?, pathIsRelative: Boolean?) {
-            if (tableId == null || path == null) {
-                return
-            }
-            val table = tables[tableId]
-                ?: throw DucklakeCatalogCorruptionException("file row references missing table_id $tableId")
-            val schema = schemas[table.schemaId]
-                ?: throw DucklakeCatalogCorruptionException(
-                    "table_id $tableId references missing schema_id ${table.schemaId}",
-                )
-            tableFiles.add(
-                DucklakeTableFilePathRef(
-                    schema.schemaId,
-                    schema.path,
-                    schema.pathIsRelative,
-                    tableId,
-                    table.path,
-                    table.pathIsRelative,
-                    path,
-                    pathIsRelative ?: false,
-                ),
-            )
-        }
-
-        val df = DUCKLAKE_DATA_FILE.`as`("df")
-        metadata.fetch(dsl, dsl.select(df.TABLE_ID, df.PATH, df.PATH_IS_RELATIVE).from(df))
-            .forEach { collect(it.value1(), it.value2(), it.value3()) }
-        val delf = DUCKLAKE_DELETE_FILE.`as`("delf")
-        metadata.fetch(dsl, dsl.select(delf.TABLE_ID, delf.PATH, delf.PATH_IS_RELATIVE).from(delf))
-            .forEach { collect(it.value1(), it.value2(), it.value3()) }
-
-        val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION.`as`("sched")
-        val scheduled = metadata.fetch(dsl, dsl.select(sched.PATH, sched.PATH_IS_RELATIVE).from(sched))
-            .mapNotNull { row -> row.value1()?.let { DucklakeFilePathRef(it, row.value2() ?: false) } }
-        return DucklakeReferencedFiles(tableFiles, scheduled)
-    }
+    override fun listAllReferencedFiles(): DucklakeReferencedFiles =
+        JdbcDucklakeCleanupQueries(dsl, metadata).listAllReferencedFiles()
 
     override fun listExpirableSnapshots(olderThan: Instant?, versions: Set<Long>?): List<Long> {
         require(olderThan == null || versions == null) { "olderThan and versions are mutually exclusive" }
@@ -1216,7 +1140,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             // (upstream duckdb/ducklake#1472).
         }
         // Phase 2: bounded, resumable cleanup of everything that no longer has a surviving snapshot.
-        val gc = ExpiredObjectCollector(maxCleanupFiles, null)
+        val gc = expiredObjectCollector(maxCleanupFiles, null)
         val complete = try {
             gc.runCatalogWide()
         } catch (e: Exception) {
@@ -1228,7 +1152,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     override fun cleanUpExpiredObjects(maxFiles: Int): ExpireSnapshotsResult {
         require(maxFiles >= 0) { "maxFiles must be >= 0" }
         requireNotInReadSession("clean up expired objects")
-        val gc = ExpiredObjectCollector(maxFiles, null)
+        val gc = expiredObjectCollector(maxFiles, null)
         val complete = gc.runCatalogWide()
         return ExpireSnapshotsResult(0, gc.scheduled, complete)
     }
@@ -1238,25 +1162,14 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         requireNotInReadSession("clean up expired table objects")
         // Only this table's files and, if the table itself is fully expired, its metadata rows.
         // Catalog-wide view/macro/schema GC is left to the unscoped cleanup.
-        val gc = ExpiredObjectCollector(maxFiles, tableId)
+        val gc = expiredObjectCollector(maxFiles, tableId)
         val complete = gc.deadTables() && gc.deadDataFiles() && gc.deadDeleteFiles()
         return ExpireSnapshotsResult(0, gc.scheduled, complete)
     }
 
     override fun listTablesWithExpiredFiles(afterTableId: Long?, limit: Int): List<Long> {
         require(limit in 1..MAX_EXPIRED_TABLE_PAGE) { "limit must be in 1..$MAX_EXPIRED_TABLE_PAGE" }
-        val ctx = dsl
-        val data = DUCKLAKE_DATA_FILE.`as`("df")
-        val delete = DUCKLAKE_DELETE_FILE.`as`("delf")
-        val after = afterTableId ?: -1L
-        // Each probe is bounded: DISTINCT table ids above the cursor, LIMIT applied in SQL.
-        fun page(table: org.jooq.Table<*>, tableId: Field<Long?>, begin: Field<Long?>, end: Field<Long?>) =
-            ctx.selectDistinct(tableId).from(table).where(tableId.gt(after)).and(noSurvivor(ctx, begin, end))
-                .orderBy(tableId).limit(limit).fetch(tableId).filterNotNull()
-        val fromData = page(data, data.TABLE_ID, data.BEGIN_SNAPSHOT, data.END_SNAPSHOT)
-        val fromDelete = page(delete, delete.TABLE_ID, delete.BEGIN_SNAPSHOT, delete.END_SNAPSHOT)
-        val deadTables = findDeadTableIds(ctx, after, limit)
-        return (fromData + fromDelete + deadTables).toSortedSet().take(limit)
+        return JdbcDucklakeExpiredObjects(dsl, metadata).tablesWithExpiredFiles(afterTableId ?: -1L, limit)
     }
 
     /** One catalog maintenance transaction: no snapshot is minted; failures roll back this page only. */
@@ -1275,234 +1188,20 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             }
         }
 
-    /**
-     * Pages through dead catalog objects. A retired row whose `[begin_snapshot, end_snapshot)` has no
-     * surviving snapshot stays dead forever (snapshots are only deleted, and new ids exceed every closed
-     * range), so each page commits on its own and an interrupted or capped run is completed by the next.
-     * Every SQL result is bounded by [GC_PAGE]; file paths are copied in SQL, never fetched.
-     */
-    private inner class ExpiredObjectCollector(private val maxFiles: Int, private val onlyTable: Long?) {
-        /** Files scheduled by COMMITTED pages only. */
-        var scheduled = 0
-            private set
-        private var processed = 0
-        // Counted inside the current page's transaction; folded into the totals only after it commits.
-        private var pageScheduled = 0
-        private var pageProcessed = 0
-        private val tableDataPaths = HashMap<Long, String?>()
+    private val maintenance = object : MaintenanceTransactions {
+        override fun <T> inTransaction(operation: String, action: (DSLContext) -> T): T =
+            inMaintenanceTransaction(operation, action)
 
-        /** One cleanup page: its counters reach [scheduled]/[processed] only if the transaction commits. */
-        private fun <T> inPage(operation: String, action: (DSLContext) -> T): T {
-            pageScheduled = 0
-            pageProcessed = 0
-            try {
-                val result = inMaintenanceTransaction(operation, action)
-                scheduled += pageScheduled
-                processed += pageProcessed
-                return result
-            }
-            finally {
-                pageScheduled = 0
-                pageProcessed = 0
-            }
-        }
-
-        private fun budgetLeft(): Int = (maxFiles - processed - pageProcessed).coerceAtLeast(0)
-
-        fun runCatalogWide(): Boolean = deadTables() && deadDataFiles() && deadDeleteFiles() && deadSchemaViewMacroMetadata()
-
-        private fun inScope(tableId: Field<Long?>): Condition = onlyTable?.let { tableId.eq(it) } ?: DSL.trueCondition()
-
-        /** Fully-expired dropped tables: every file of theirs, then their metadata rows, then physical inlined tables. */
-        fun deadTables(): Boolean {
-            var after = -1L
-            while (true) {
-                val page = inMaintenanceTransaction("find expired tables") { ctx ->
-                    if (onlyTable == null) findDeadTableIds(ctx, after, GC_PAGE)
-                    else findDeadTableIds(ctx, onlyTable - 1, 1).filter { it == onlyTable && it > after }
-                }
-                if (page.isEmpty()) return true
-                for (tableId in page) {
-                    if (!tableFiles(tableId)) return false
-                    val inlined = inPage("expire table metadata") { ctx ->
-                        // Re-check inside the transaction that deletes the metadata.
-                        if (findDeadTableIds(ctx, tableId - 1, 1) != listOf(tableId)) return@inPage emptyList()
-                        deadInlinedTableNames(ctx, listOf(tableId)).also { deleteDeadTableMetadata(ctx, listOf(tableId)) }
-                    }
-                    // DDL after the metadata commit; see dropDeadInlinedTables.
-                    dataSource.connection.use { conn ->
-                        conn.autoCommit = true
-                        dropDeadInlinedTables(forConnection(conn), inlined)
-                    }
-                }
-                after = page.last()
-            }
-        }
-
-        private fun tableFiles(tableId: Long): Boolean {
-            val data = DUCKLAKE_DATA_FILE
-            val delete = DUCKLAKE_DELETE_FILE
-            while (true) {
-                if (budgetLeft() == 0) return false
-                val handled = inPage("expire table files") { ctx ->
-                    val ids = ctx.select(data.DATA_FILE_ID).from(data).where(data.TABLE_ID.eq(tableId))
-                        .orderBy(data.DATA_FILE_ID).limit(minOf(GC_PAGE, budgetLeft())).fetch(data.DATA_FILE_ID)
-                    if (ids.isNotEmpty()) removeDataFiles(ctx, ids)
-                    else {
-                        val del = ctx.select(delete.DELETE_FILE_ID).from(delete).where(delete.TABLE_ID.eq(tableId))
-                            .orderBy(delete.DELETE_FILE_ID).limit(minOf(GC_PAGE, budgetLeft())).fetch(delete.DELETE_FILE_ID)
-                        if (del.isNotEmpty()) removeDeleteFiles(ctx, del)
-                        del.size
-                    }
-                }
-                if (handled == 0) return true
-            }
-        }
-
-        /** End-snapshotted data files with no surviving snapshot, keyset-paged by id. */
-        fun deadDataFiles(): Boolean {
-            var after = -1L
-            while (true) {
-                if (budgetLeft() == 0) return !hasDeadDataFile(after)
-                val last = inPage("expire data files") { ctx ->
-                    val file = DUCKLAKE_DATA_FILE.`as`("df")
-                    val ids = ctx.select(file.DATA_FILE_ID).from(file)
-                        .where(file.DATA_FILE_ID.gt(after)).and(inScope(file.TABLE_ID)).and(noSurvivor(ctx, file.BEGIN_SNAPSHOT, file.END_SNAPSHOT))
-                        .orderBy(file.DATA_FILE_ID).limit(minOf(GC_PAGE, budgetLeft())).fetch(file.DATA_FILE_ID)
-                    if (ids.isEmpty()) return@inPage null
-                    lastRemovedDataFile = null
-                    removeDataFiles(ctx, ids)
-                    // Resume after the last file actually removed; a budget cut must not skip the rest of the page.
-                    lastRemovedDataFile ?: after
-                } ?: return true
-                after = last
-            }
-        }
-
-        private fun hasDeadDataFile(after: Long): Boolean = inMaintenanceTransaction("probe expired data files") { ctx ->
-            val file = DUCKLAKE_DATA_FILE.`as`("df")
-            ctx.fetchExists(ctx.selectOne().from(file).where(file.DATA_FILE_ID.gt(after)).and(inScope(file.TABLE_ID))
-                .and(noSurvivor(ctx, file.BEGIN_SNAPSHOT, file.END_SNAPSHOT)).limit(1))
-        }
-
-        /** End-snapshotted delete files with no surviving snapshot, keyset-paged by id. */
-        fun deadDeleteFiles(): Boolean {
-            var after = -1L
-            while (true) {
-                val file = DUCKLAKE_DELETE_FILE.`as`("delf")
-                if (budgetLeft() == 0) {
-                    return !inMaintenanceTransaction("probe expired delete files") { ctx ->
-                        ctx.fetchExists(ctx.selectOne().from(file).where(file.DELETE_FILE_ID.gt(after)).and(inScope(file.TABLE_ID))
-                            .and(noSurvivor(ctx, file.BEGIN_SNAPSHOT, file.END_SNAPSHOT)).limit(1))
-                    }
-                }
-                val last = inPage("expire delete files") { ctx ->
-                    val ids = ctx.select(file.DELETE_FILE_ID).from(file)
-                        .where(file.DELETE_FILE_ID.gt(after)).and(inScope(file.TABLE_ID)).and(noSurvivor(ctx, file.BEGIN_SNAPSHOT, file.END_SNAPSHOT))
-                        .orderBy(file.DELETE_FILE_ID).limit(minOf(GC_PAGE, budgetLeft())).fetch(file.DELETE_FILE_ID)
-                    if (ids.isNotEmpty()) removeDeleteFiles(ctx, ids)
-                    ids.lastOrNull()
-                } ?: return true
-                after = last
-            }
-        }
-
-        fun deadSchemaViewMacroMetadata(): Boolean {
-            inMaintenanceTransaction("expire schema, view and macro metadata") { ctx -> deleteDeadSchemaViewMacroMetadata(ctx) }
-            return true
-        }
-
-        /**
-         * Schedules and removes a budget-sized prefix of [candidates] (dead data files, ascending) together
-         * with the delete files that reference them, never exceeding the remaining budget. When even the
-         * first file's delete files exceed it, only those delete files are removed (they are dead with
-         * their data file); the data file follows on a later call. Returns the number of files handled.
-         */
-        private fun removeDataFiles(ctx: DSLContext, candidates: List<Long>): Int {
-            val data = DUCKLAKE_DATA_FILE
-            val budget = budgetLeft()
-            if (candidates.isEmpty() || budget == 0) return 0
-            val del = DUCKLAKE_DELETE_FILE
-            // Bounded: at most `budget` referencing delete files are read.
-            val rows = ctx.select(del.DELETE_FILE_ID, del.DATA_FILE_ID).from(del).where(del.DATA_FILE_ID.`in`(candidates))
-                .orderBy(del.DATA_FILE_ID, del.DELETE_FILE_ID).limit(budget).fetch()
-            val refs = rows.groupBy({ it.value2() }, { it.value1() })
-            // A truncated read only proves the full delete list of data files below its last data file id.
-            val truncated = rows.size == budget
-            val lastKey = refs.keys.lastOrNull()
-            val ids = ArrayList<Long>()
-            val orphanDeletes = ArrayList<Long>()
-            var used = 0
-            for (id in candidates) {
-                val deletes = refs[id].orEmpty()
-                val complete = !truncated || (lastKey != null && id < lastKey)
-                val cost = 1 + deletes.size
-                if (!complete || used + cost > budget) {
-                    if (ids.isEmpty()) {
-                        // Not even one data file fits: take as many of its delete files as allowed.
-                        orphanDeletes += deletes.take(budget - used)
-                    }
-                    break
-                }
-                ids += id
-                orphanDeletes += deletes
-                used += cost
-            }
-            if (orphanDeletes.isNotEmpty()) removeDeleteFiles(ctx, orphanDeletes)
-            if (ids.isEmpty()) return orphanDeletes.size
-            schedule(ctx, data, data.DATA_FILE_ID, data.TABLE_ID, data.PATH, data.PATH_IS_RELATIVE, ids)
-            metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_FILE_COLUMN_STATS).where(DUCKLAKE_FILE_COLUMN_STATS.DATA_FILE_ID.`in`(ids)))
-            metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_FILE_VARIANT_STATS).where(DUCKLAKE_FILE_VARIANT_STATS.DATA_FILE_ID.`in`(ids)))
-            metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_FILE_PARTITION_VALUE).where(DUCKLAKE_FILE_PARTITION_VALUE.DATA_FILE_ID.`in`(ids)))
-            metadata.execute(ctx, ctx.deleteFrom(data).where(data.DATA_FILE_ID.`in`(ids)))
-            pageProcessed += ids.size
-            lastRemovedDataFile = ids.last()
-            return ids.size + orphanDeletes.size
-        }
-
-        /** Highest data file id removed by the latest [removeDataFiles] page; keyset cursors resume after it. */
-        private var lastRemovedDataFile: Long? = null
-
-        private fun removeDeleteFiles(ctx: DSLContext, ids: List<Long>): Int {
-            val delete = DUCKLAKE_DELETE_FILE
-            schedule(ctx, delete, delete.DELETE_FILE_ID, delete.TABLE_ID, delete.PATH, delete.PATH_IS_RELATIVE, ids)
-            metadata.execute(ctx, ctx.deleteFrom(delete).where(delete.DELETE_FILE_ID.`in`(ids)))
-            pageProcessed += ids.size
-            return ids.size
-        }
-
-        /**
-         * `INSERT … SELECT` into the deletion queue as ABSOLUTE paths (cross-engine readable). Relative
-         * paths are prefixed with their table's resolved data directory in SQL; a table whose directory
-         * cannot be resolved is not scheduled (its files become orphans for remove_orphan_files).
-         */
-        @Suppress("LongParameterList")
-        private fun schedule(
-            ctx: DSLContext, source: org.jooq.Table<*>, id: Field<Long?>, tableId: Field<Long?>,
-            path: Field<String?>, relative: Field<Boolean?>, ids: List<Long>,
-        ) {
-            val queue = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION
-            val now = DSL.field("CURRENT_TIMESTAMP", queue.SCHEDULE_START.dataType)
-            fun insert(pathExpr: Field<String?>, scope: Condition): Int =
-                metadata.execute(ctx, ctx.insertInto(queue, queue.DATA_FILE_ID, queue.PATH, queue.PATH_IS_RELATIVE, queue.SCHEDULE_START)
-                    .select(ctx.select(id, pathExpr, DSL.inline(false), now).from(source).where(id.`in`(ids)).and(scope)))
-            pageScheduled += insert(path, relative.isNull.or(relative.isFalse))
-            val relativeTables = ctx.selectDistinct(tableId).from(source).where(id.`in`(ids)).and(relative.isTrue)
-                .fetch(tableId).filterNotNull()
-            for (table in relativeTables) {
-                val dir = tableDataPaths.getOrPut(table) { resolveTableDataPathById(ctx, table) } ?: continue
-                val prefix = if (dir.endsWith("/")) dir else "$dir/"
-                pageScheduled += insert(DSL.concat(DSL.inline(prefix), path), tableId.eq(table).and(relative.isTrue))
+        override fun autocommit(action: (DSLContext) -> Unit) {
+            dataSource.connection.use { conn ->
+                conn.autoCommit = true
+                action(forConnection(conn))
             }
         }
     }
 
-    /** No surviving snapshot in the half-open `[begin, end)`; only end-snapshotted rows qualify. */
-    private fun noSurvivor(ctx: DSLContext, begin: Field<Long?>, end: Field<Long?>): Condition {
-        val surv = DUCKLAKE_SNAPSHOT.`as`("surv")
-        return end.isNotNull.and(DSL.notExists(ctx.selectOne().from(surv)
-            .where(surv.SNAPSHOT_ID.ge(begin)).and(surv.SNAPSHOT_ID.lt(end))))
-    }
+    private fun expiredObjectCollector(maxFiles: Int, onlyTable: Long?) =
+        ExpiredObjectCollector(maxFiles, onlyTable, maintenance, metadata)
 
     override fun ensureRecommendedIndexes(): DucklakeRecommendedIndexesResult {
         requireNotInReadSession("ensure recommended indexes")
@@ -1551,253 +1250,6 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         return false
     }
 
-    /** Deletes every `table_id`-keyed metadata row for fully-expired dropped tables. */
-    private fun deleteDeadTableMetadata(ctx: DSLContext, deadTableIds: List<Long>) {
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_TABLE_STATS).where(DUCKLAKE_TABLE_STATS.TABLE_ID.`in`(deadTableIds)))
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_TABLE_COLUMN_STATS).where(DUCKLAKE_TABLE_COLUMN_STATS.TABLE_ID.`in`(deadTableIds)))
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_PARTITION_INFO).where(DUCKLAKE_PARTITION_INFO.TABLE_ID.`in`(deadTableIds)))
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_PARTITION_COLUMN).where(DUCKLAKE_PARTITION_COLUMN.TABLE_ID.`in`(deadTableIds)))
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_COLUMN_TAG).where(DUCKLAKE_COLUMN_TAG.TABLE_ID.`in`(deadTableIds)))
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_COLUMN).where(DUCKLAKE_COLUMN.TABLE_ID.`in`(deadTableIds)))
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_SORT_EXPRESSION).where(DUCKLAKE_SORT_EXPRESSION.TABLE_ID.`in`(deadTableIds)))
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_SORT_INFO).where(DUCKLAKE_SORT_INFO.TABLE_ID.`in`(deadTableIds)))
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_SCHEMA_VERSIONS).where(DUCKLAKE_SCHEMA_VERSIONS.TABLE_ID.`in`(deadTableIds)))
-        // The dynamic per-(table,schema-version) inlined-data tables were captured by
-        // deadInlinedTableNames before this point and are DROPped after commit; here only the
-        // directory rows go.
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_INLINED_DATA_TABLES).where(DUCKLAKE_INLINED_DATA_TABLES.TABLE_ID.`in`(deadTableIds)))
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_COLUMN_MAPPING).where(DUCKLAKE_COLUMN_MAPPING.TABLE_ID.`in`(deadTableIds)))
-        // The ducklake_table rows last (others reference table_id).
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_TABLE).where(DUCKLAKE_TABLE.TABLE_ID.`in`(deadTableIds)))
-    }
-
-    /**
-     * Names of the dynamic per-table tables owned by fully-expired dropped tables: every
-     * `ducklake_inlined_data_<tableId>_<schemaVersion>` registered in `ducklake_inlined_data_tables`
-     * plus the lazily-created `ducklake_inlined_delete_<tableId>` (upstream drops both,
-     * `ducklake_metadata_manager.cpp` DeleteInlinedDataTables / inlined delete table cleanup).
-     * Must be read INSIDE the expire transaction, before the directory rows are deleted.
-     */
-    private fun deadInlinedTableNames(ctx: DSLContext, deadTableIds: List<Long>): List<String> {
-        if (deadTableIds.isEmpty()) {
-            return emptyList()
-        }
-        val inlinedTables = DUCKLAKE_INLINED_DATA_TABLES.`as`("inlined")
-        val names = ArrayList<String>()
-        ctx.select(inlinedTables.TABLE_ID, inlinedTables.SCHEMA_VERSION)
-            .from(inlinedTables)
-            .where(inlinedTables.TABLE_ID.`in`(deadTableIds))
-            .fetch()
-            .forEach { r ->
-                val tid = r.value1()
-                val sv = r.value2()
-                if (tid != null && sv != null) {
-                    names.add(InlinedDataTables.tableName(tid, sv))
-                }
-            }
-        for (tid in deadTableIds) {
-            names.add("ducklake_inlined_delete_$tid")
-        }
-        return names
-    }
-
-    /**
-     * DROP the dynamic inlined tables of fully-expired dropped tables, AFTER the metadata
-     * transaction committed. DDL is deliberately kept out of that transaction: MySQL commits
-     * implicitly on any DDL statement, so a `DROP TABLE` in the middle of the expire would have made
-     * the already-executed `ducklake_snapshot` / `ducklake_data_file` deletes permanent even if a
-     * later statement failed and the transaction "rolled back". Running the drops afterwards keeps
-     * the metadata change atomic on every backend; a drop that fails leaves an unreferenced physical
-     * table behind (logged), never inconsistent metadata. `IF EXISTS` because most tables never
-     * materialised their inlined-delete table.
-     */
-    private fun dropDeadInlinedTables(ctx: DSLContext, tableNames: List<String>) {
-        for (name in tableNames) {
-            try {
-                metadata.execute(ctx, ctx.dropTableIfExists(DSL.table(DSL.name(name))))
-            }
-            catch (e: DataAccessException) {
-                log.log(
-                    System.Logger.Level.WARNING,
-                    "expire_snapshots: metadata for {0} was removed but the physical table could not be dropped: {1}",
-                    name, e.message,
-                )
-            }
-        }
-    }
-
-    /** One bounded page (ascending, ids after [after]) of fully-expired dropped tables. */
-    private fun findDeadTableIds(ctx: DSLContext, after: Long, limit: Int): List<Long> {
-        val t1 = DUCKLAKE_TABLE.`as`("t1")
-        val t2 = DUCKLAKE_TABLE.`as`("t2")
-        val surv = DUCKLAKE_SNAPSHOT.`as`("surv")
-        val surv2 = DUCKLAKE_SNAPSHOT.`as`("surv2")
-        return ctx.selectDistinct(t1.TABLE_ID).from(t1)
-            .where(t1.END_SNAPSHOT.isNotNull).and(t1.TABLE_ID.gt(after))
-            .and(DSL.notExists(ctx.selectOne().from(surv)
-                .where(surv.SNAPSHOT_ID.ge(t1.BEGIN_SNAPSHOT)).and(surv.SNAPSHOT_ID.lt(t1.END_SNAPSHOT))))
-            .and(DSL.notExists(ctx.selectOne().from(t2)
-                .where(t2.TABLE_ID.eq(t1.TABLE_ID))
-                .and(t2.END_SNAPSHOT.isNull.or(DSL.exists(ctx.selectOne().from(surv2)
-                    .where(surv2.SNAPSHOT_ID.ge(t2.BEGIN_SNAPSHOT)).and(surv2.SNAPSHOT_ID.lt(t2.END_SNAPSHOT)))))))
-            .orderBy(t1.TABLE_ID).limit(limit)
-            .fetch(t1.TABLE_ID)
-    }
-
-    /**
-     * GC of dead schema/view/macro metadata + name-mapping rows orphaned by [deleteDeadTableMetadata].
-     * Views and macros are versioned like tables (same half-open survivor test); a schema carries a
-     * single PK row. Runs AFTER the table-metadata GC so it sees the post-cleanup state (a dead
-     * schema can only be removed once its tables' rows are gone; orphaned name mappings are those
-     * whose `mapping_id` lost its `ducklake_column_mapping` owner). All "no file leak" tidiness.
-     */
-    private fun deleteDeadSchemaViewMacroMetadata(ctx: DSLContext) {
-        val deadViewIds = findDeadViewIds(ctx)
-        if (deadViewIds.isNotEmpty()) {
-            metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_VIEW).where(DUCKLAKE_VIEW.VIEW_ID.`in`(deadViewIds)))
-        }
-        val deadMacroIds = findDeadMacroIds(ctx)
-        if (deadMacroIds.isNotEmpty()) {
-            metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_MACRO_IMPL).where(DUCKLAKE_MACRO_IMPL.MACRO_ID.`in`(deadMacroIds)))
-            metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_MACRO_PARAMETERS).where(DUCKLAKE_MACRO_PARAMETERS.MACRO_ID.`in`(deadMacroIds)))
-            metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_MACRO).where(DUCKLAKE_MACRO.MACRO_ID.`in`(deadMacroIds)))
-        }
-        // Dead ducklake_tag rows (upstream GCs them with the same half-open survivor test as views
-        // and schemas): end-snapshotted with no surviving snapshot in [begin, end).
-        val tag = DUCKLAKE_TAG.`as`("tag")
-        val surv = DUCKLAKE_SNAPSHOT.`as`("tagsurv")
-        metadata.execute(
-            ctx,
-            ctx.deleteFrom(DUCKLAKE_TAG)
-                .where(DUCKLAKE_TAG.END_SNAPSHOT.isNotNull)
-                .andNotExists(
-                    ctx.selectOne().from(surv)
-                        .where(surv.SNAPSHOT_ID.ge(DUCKLAKE_TAG.BEGIN_SNAPSHOT))
-                        .and(surv.SNAPSHOT_ID.lt(DUCKLAKE_TAG.END_SNAPSHOT)),
-                ),
-        )
-        // Name-mapping rows whose mapping_id no longer has a column_mapping owner (the table GC
-        // removed it). mapping_id originates in ducklake_column_mapping, so an unreferenced one is
-        // dead. Routed through a NOT IN subquery on the surviving column_mapping owners.
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_NAME_MAPPING)
-            .where(DUCKLAKE_NAME_MAPPING.MAPPING_ID.notIn(
-                ctx.select(DUCKLAKE_COLUMN_MAPPING.MAPPING_ID).from(DUCKLAKE_COLUMN_MAPPING))))
-        // Dead schemas last: every row dead AND nothing (live or dead-but-surviving) still references
-        // schema_id. The survivor test already implies emptiness, but the extra guard keeps the
-        // delete from ever stranding a referencing row.
-        val deadSchemaIds = findDeadSchemaIds(ctx)
-        if (deadSchemaIds.isNotEmpty()) {
-            val tab = DUCKLAKE_TABLE.`as`("tab")
-            val vw = DUCKLAKE_VIEW.`as`("vw")
-            val mac = DUCKLAKE_MACRO.`as`("mac")
-            val referenced: Set<Long> = (
-                ctx.select(tab.SCHEMA_ID).from(tab).where(tab.SCHEMA_ID.`in`(deadSchemaIds)).fetch(tab.SCHEMA_ID) +
-                ctx.select(vw.SCHEMA_ID).from(vw).where(vw.SCHEMA_ID.`in`(deadSchemaIds)).fetch(vw.SCHEMA_ID) +
-                ctx.select(mac.SCHEMA_ID).from(mac).where(mac.SCHEMA_ID.`in`(deadSchemaIds)).fetch(mac.SCHEMA_ID)
-                ).filterNotNull().toSet()
-            val removable = deadSchemaIds.filterNot { it in referenced }
-            if (removable.isNotEmpty()) {
-                metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_SCHEMA).where(DUCKLAKE_SCHEMA.SCHEMA_ID.`in`(removable)))
-            }
-        }
-    }
-
-    private fun findDeadViewIds(ctx: DSLContext): List<Long> {
-        val v1 = DUCKLAKE_VIEW.`as`("v1")
-        val v2 = DUCKLAKE_VIEW.`as`("v2")
-        val surv = DUCKLAKE_SNAPSHOT.`as`("surv")
-        val surv2 = DUCKLAKE_SNAPSHOT.`as`("surv2")
-        return ctx.select(v1.VIEW_ID).from(v1)
-            .where(v1.END_SNAPSHOT.isNotNull)
-            .and(DSL.notExists(ctx.selectOne().from(surv)
-                .where(surv.SNAPSHOT_ID.ge(v1.BEGIN_SNAPSHOT)).and(surv.SNAPSHOT_ID.lt(v1.END_SNAPSHOT))))
-            .and(DSL.notExists(ctx.selectOne().from(v2)
-                .where(v2.VIEW_ID.eq(v1.VIEW_ID))
-                .and(v2.END_SNAPSHOT.isNull.or(DSL.exists(ctx.selectOne().from(surv2)
-                    .where(surv2.SNAPSHOT_ID.ge(v2.BEGIN_SNAPSHOT)).and(surv2.SNAPSHOT_ID.lt(v2.END_SNAPSHOT)))))))
-            .fetch(v1.VIEW_ID)
-            .distinct()
-    }
-
-    private fun findDeadMacroIds(ctx: DSLContext): List<Long> {
-        val m1 = DUCKLAKE_MACRO.`as`("m1")
-        val m2 = DUCKLAKE_MACRO.`as`("m2")
-        val surv = DUCKLAKE_SNAPSHOT.`as`("surv")
-        val surv2 = DUCKLAKE_SNAPSHOT.`as`("surv2")
-        return ctx.select(m1.MACRO_ID).from(m1)
-            .where(m1.END_SNAPSHOT.isNotNull)
-            .and(DSL.notExists(ctx.selectOne().from(surv)
-                .where(surv.SNAPSHOT_ID.ge(m1.BEGIN_SNAPSHOT)).and(surv.SNAPSHOT_ID.lt(m1.END_SNAPSHOT))))
-            .and(DSL.notExists(ctx.selectOne().from(m2)
-                .where(m2.MACRO_ID.eq(m1.MACRO_ID))
-                .and(m2.END_SNAPSHOT.isNull.or(DSL.exists(ctx.selectOne().from(surv2)
-                    .where(surv2.SNAPSHOT_ID.ge(m2.BEGIN_SNAPSHOT)).and(surv2.SNAPSHOT_ID.lt(m2.END_SNAPSHOT)))))))
-            .fetch(m1.MACRO_ID)
-            .distinct()
-    }
-
-    private fun findDeadSchemaIds(ctx: DSLContext): List<Long> {
-        val s1 = DUCKLAKE_SCHEMA.`as`("s1")
-        val surv = DUCKLAKE_SNAPSHOT.`as`("surv")
-        // ducklake_schema has a PK on schema_id (one row per id), so a dead schema is simply an
-        // end-snapshotted row with no surviving snapshot in [begin,end).
-        return ctx.select(s1.SCHEMA_ID).from(s1)
-            .where(s1.END_SNAPSHOT.isNotNull)
-            .and(DSL.notExists(ctx.selectOne().from(surv)
-                .where(surv.SNAPSHOT_ID.ge(s1.BEGIN_SNAPSHOT)).and(surv.SNAPSHOT_ID.lt(s1.END_SNAPSHOT))))
-            .fetch(s1.SCHEMA_ID)
-            .distinct()
-    }
-
-    /** A dead data/delete file row carrying just what scheduling needs. */
-    private data class DeadFile(val fileId: Long, val tableId: Long, val path: String, val pathIsRelative: Boolean)
-
-    /**
-     * Schedules a dead file into `ducklake_files_scheduled_for_deletion` as an ABSOLUTE path
-     * (path_is_relative=false), resolving table-relative paths against the file's table data dir.
-     * Returns false (skips) when the path can't be resolved (no data_path root) — the file then
-     * simply becomes an orphan reclaimable by remove_orphan_files. Cross-engine readable: DuckLake
-     * cleanup reads absolute (path_is_relative=false) rows directly.
-     */
-    private fun scheduleFile(ctx: DSLContext, f: DeadFile, cache: HashMap<Long, String?>): Boolean {
-        val absolute: String = if (!f.pathIsRelative) {
-            f.path
-        }
-        else {
-            val tableDataPath = cache.getOrPut(f.tableId) { resolveTableDataPathById(ctx, f.tableId) }
-                ?: return false
-            joinPaths(tableDataPath, f.path)
-        }
-        metadata.execute(ctx, ctx.insertInto(DUCKLAKE_FILES_SCHEDULED_FOR_DELETION)
-            .set(DUCKLAKE_FILES_SCHEDULED_FOR_DELETION.DATA_FILE_ID, f.fileId)
-            .set(DUCKLAKE_FILES_SCHEDULED_FOR_DELETION.PATH, absolute)
-            .set(DUCKLAKE_FILES_SCHEDULED_FOR_DELETION.PATH_IS_RELATIVE, false)
-            .set(
-                DUCKLAKE_FILES_SCHEDULED_FOR_DELETION.SCHEDULE_START,
-                DSL.field("CURRENT_TIMESTAMP", DUCKLAKE_FILES_SCHEDULED_FOR_DELETION.SCHEDULE_START.dataType),
-            ))
-        return true
-    }
-
-    /** Resolves a table's absolute data dir (root + schema.path + table.path), latest row wins. */
-    private fun resolveTableDataPathById(ctx: DSLContext, tableId: Long): String? {
-        val root = readDataPath(ctx) ?: return null
-        val tab = DUCKLAKE_TABLE.`as`("tab")
-        val tableRow = ctx.select(tab.SCHEMA_ID, tab.PATH, tab.PATH_IS_RELATIVE).from(tab)
-            .where(tab.TABLE_ID.eq(tableId)).orderBy(tab.BEGIN_SNAPSHOT.desc()).limit(1).fetchOne()
-            ?: return null
-        val sch = DUCKLAKE_SCHEMA.`as`("sch")
-        val schemaRow = ctx.select(sch.PATH, sch.PATH_IS_RELATIVE).from(sch)
-            .where(sch.SCHEMA_ID.eq(tableRow.value1())).orderBy(sch.BEGIN_SNAPSHOT.desc()).limit(1).fetchOne()
-        val schemaDataPath = resolveScopedPath(schemaRow?.value1(), schemaRow?.value2(), root)
-        return resolveScopedPath(tableRow.value2(), tableRow.value3(), schemaDataPath)
-    }
-
-    private fun readDataPath(ctx: DSLContext): String? {
-        val meta = DUCKLAKE_METADATA.`as`("meta")
-        return ctx.select(meta.VALUE).from(meta).where(meta.KEY.eq("data_path")).fetchOne(meta.VALUE)
-    }
-
     override fun listScheduledFileBatch(olderThan: Instant, limit: Int): List<DucklakeScheduledFileEntry> =
         JdbcDucklakeCleanupQueries(dsl, metadata).listScheduledFileBatch(olderThan, limit)
 
@@ -1815,34 +1267,16 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         withMaintenanceWriteContext { ctx -> JdbcDucklakeCleanupQueries(ctx, metadata).removeSelectedScheduledFiles(entries) }
     }
 
-    override fun listFilesScheduledForDeletion(olderThan: Instant): List<DucklakeScheduledFile> {
-        val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION.`as`("sched")
-        return dsl.select(sched.DATA_FILE_ID, sched.PATH, sched.PATH_IS_RELATIVE).from(sched)
-            .where(sched.SCHEDULE_START.lt(OffsetDateTime.ofInstant(olderThan, ZoneOffset.UTC)))
-            .fetch { DucklakeScheduledFile(it.value1() ?: -1L, it.value2() ?: "", it.value3() ?: false) }
-            .filter { it.path.isNotEmpty() }
-    }
+    override fun listFilesScheduledForDeletion(olderThan: Instant): List<DucklakeScheduledFile> =
+        JdbcDucklakeCleanupQueries(dsl, metadata).listFilesScheduledForDeletion(olderThan)
 
     override fun removeScheduledFileRows(dataFileIds: Collection<Long>) {
         requireNotInReadSession("remove scheduled file rows")
         if (dataFileIds.isEmpty()) {
             return
         }
-        withMaintenanceWriteContext { ctx ->
-            val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION
-            metadata.execute(ctx, ctx.deleteFrom(sched).where(sched.DATA_FILE_ID.`in`(dataFileIds)))
-        }
+        withMaintenanceWriteContext { ctx -> JdbcDucklakeCleanupQueries(ctx, metadata).removeScheduledFileRows(dataFileIds) }
     }
-
-    private fun resolveScopedPath(path: String?, isRelative: Boolean?, parentPath: String): String {
-        if (path.isNullOrBlank()) {
-            return parentPath
-        }
-        return if (isRelative == true) joinPaths(parentPath, path) else path
-    }
-
-    private fun joinPaths(parent: String, child: String): String =
-        if (parent.endsWith("/")) "$parent$child" else "$parent/$child"
 
     override fun getLatestDataFileFormat(tableId: Long, snapshotId: Long): String? {
         // "Latest" = highest data_file_id among rows still active at the requested snapshot.
@@ -5548,13 +4982,14 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     private fun scheduleAndDeleteRewriteSources(tx: DucklakeWriteTransaction, sourceDataFileIds: Set<Long>) {
         val ctx = tx.dsl()
         val cache = HashMap<Long, String?>()
+        val cleanup = JdbcDucklakeCleanupQueries(ctx, metadata)
         val dataFiles = findRewriteSourceFiles(ctx, DUCKLAKE_DATA_FILE.DATA_FILE_ID, DUCKLAKE_DATA_FILE.TABLE_ID,
             DUCKLAKE_DATA_FILE.PATH, DUCKLAKE_DATA_FILE.PATH_IS_RELATIVE, sourceDataFileIds)
         val delFiles = findRewriteSourceFiles(ctx, DUCKLAKE_DELETE_FILE.DELETE_FILE_ID, DUCKLAKE_DELETE_FILE.TABLE_ID,
             DUCKLAKE_DELETE_FILE.PATH, DUCKLAKE_DELETE_FILE.PATH_IS_RELATIVE,
             sourceDataFileIds, DUCKLAKE_DELETE_FILE.DATA_FILE_ID)
         for (f in dataFiles + delFiles) {
-            scheduleFile(ctx, f, cache)
+            cleanup.scheduleFile(f, cache)
         }
         metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_FILE_COLUMN_STATS).where(DUCKLAKE_FILE_COLUMN_STATS.DATA_FILE_ID.`in`(sourceDataFileIds)))
         metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_FILE_VARIANT_STATS).where(DUCKLAKE_FILE_VARIANT_STATS.DATA_FILE_ID.`in`(sourceDataFileIds)))
@@ -5763,9 +5198,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                 .fetch()
             if (superseded.isNotEmpty()) {
                 val cache = HashMap<Long, String?>()
+                val cleanup = JdbcDucklakeCleanupQueries(ctx, metadata)
                 for (old in superseded) {
-                    scheduleFile(
-                        ctx,
+                    cleanup.scheduleFile(
                         DeadFile(orZero(old.deleteFileId), tableId, old.path!!, old.pathIsRelative == true),
                         cache,
                     )
@@ -6000,8 +5435,6 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         private const val LEAK_DETECTION_THRESHOLD_MS: Long = 120_000
         /** First statement of a PostgreSQL read session's transaction (pgjdbc opens it implicitly). */
         internal const val POSTGRES_READ_SESSION_ISOLATION = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
-        /** Rows per expired-object cleanup page (one transaction, bounded `IN` lists). */
-        private const val GC_PAGE = 1000
         private val WRITE_GUARD_KEYS = listOf("version", "encrypted", "require_commit_message")
         private const val MAX_EXPIRED_TABLE_PAGE = 1000
         /** MySQL "Duplicate key name" — raised by `CREATE INDEX` when the index already exists. */
