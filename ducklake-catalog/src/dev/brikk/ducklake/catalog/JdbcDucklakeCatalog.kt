@@ -1537,7 +1537,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         InlinedDataTables.requireTransactionalDdl(dialect)
         // Columns as they stand AFTER this transaction: rows added here begin at the new snapshot,
         // rows dropped here end at it.
-        val columns = activeColumnRows(ctx, tableId, tx.getNewSnapshotId())
+        val columns = JdbcDucklakeColumnChanges.activeColumnRows(ctx, tableId, tx.getNewSnapshotId())
         val trees = columns.filter { it.parentColumn == null }.map { InlinedValues.typeTree(it, columns) }
         if (!InlinedDataTables.canInline(trees, dialect)) {
             return
@@ -2581,326 +2581,53 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     override fun addColumn(tableId: Long, column: TableColumnSpec) {
         InlinedDataTables.requireNonSystemColumn(column.name)
         executeColumnSchemaChange("add column to table $tableId", tableId) { tx ->
-            tx.recordChange(WriteChange.AlteredTable(tableId))
-            tx.namespaces.requireColumnAvailable(tableId, null, column.name)
-            CatalogNamespaces.requireDistinctColumns(listOf(column))
-            insertColumnTree(tx, tableId, column, OptionalLong.empty())
-            tx.recordColumnSchemaChange(tableId)
+            JdbcDucklakeColumnChanges(tx, metadata).addColumn(tableId, column)
         }
     }
 
     override fun dropColumn(tableId: Long, columnId: Long) {
-        val col = DUCKLAKE_COLUMN.`as`("col")
         executeColumnSchemaChange("drop column from table $tableId", tableId) { tx ->
-            val ctx = tx.dsl()
-            val columns = activeColumnRows(ctx, tableId, tx.getCurrentSnapshotId())
-            if (columns.none { it.columnId == columnId }) {
-                throw DucklakeEntityNotFoundException("column", columnId.toString())
-            }
-            CatalogColumnTree(columns).requireRoot(columnId)
-            // End-snapshot the column and EVERY transitive descendant. Nested types nest
-            // arbitrarily (struct<struct<...>>, list<struct<...>>, map<k, struct<...>>); a
-            // one-level `parent_column = columnId` cascade leaves grandchildren active with a
-            // dangling parent, and upstream's loader then fails the whole catalog with
-            // "Could not find parent column for column ...". Mirrors
-            // DuckLakeTableEntry::RemoveColumns, which recurses.
-            val subtree = collectSubtreeIds(columns, columnId)
-            validateColumnCanBeDropped(tx, tableId, columns, columnId, subtree)
-            metadata.execute(ctx, ctx.update(col)
-                .set(col.END_SNAPSHOT, tx.getNewSnapshotId())
-                .where(col.TABLE_ID.eq(tableId))
-                .and(col.COLUMN_ID.`in`(subtree))
-                .and(col.END_SNAPSHOT.isNull)
-                )
-
-            tx.recordColumnSchemaChange(tableId)
-            tx.recordChange(WriteChange.AlteredTable(tableId))
+            JdbcDucklakeColumnChanges(tx, metadata).dropColumn(tableId, columnId)
         }
     }
 
     override fun renameColumn(tableId: Long, columnId: Long, newName: String) {
         executeColumnSchemaChange("rename column in table $tableId", tableId) { tx ->
-            val columns = CatalogColumnTree(activeColumnRows(tx.dsl(), tableId, tx.getCurrentSnapshotId()))
-            val current = columns.column(columnId)
-            if (current.parentColumn == null) {
-                InlinedDataTables.requireNonSystemColumn(newName)
-            }
-            tx.recordChange(WriteChange.AlteredTable(tableId))
-            tx.namespaces.requireColumnAvailable(tableId, current.parentColumn, newName, columnId)
-            val sort = CatalogSortChanges(tx, metadata, tableId)
-            if (current.parentColumn == null) sort.rename(current.columnName, newName)
-            else sort.requireUnreferenced(columns.root(current).columnName)
-            replaceColumnVersion(tx, tableId, columnId, topLevelOnly = false) { next ->
-                next.setColumnName(newName)
-            }
-            tx.recordColumnSchemaChange(tableId)
+            JdbcDucklakeColumnChanges(tx, metadata).renameColumn(tableId, columnId, newName)
         }
-    }
-
-    private fun validateColumnCanBeDropped(
-        tx: DucklakeWriteTransaction,
-        tableId: Long,
-        columns: List<DucklakeColumn>,
-        columnId: Long,
-        subtree: Set<Long>,
-    ) {
-        val column = columns.first { it.columnId == columnId }
-        if (column.parentColumn == null && columns.count { it.parentColumn == null } == 1) {
-            throw DucklakeInvalidOperationException(
-                "Cannot drop column '${column.columnName}': table only has one column remaining",
-            )
-        }
-        requireColumnNotPartitioned(tx.dsl(), tableId, column, subtree, tx.getCurrentSnapshotId())
-        CatalogSortChanges(tx, metadata, tableId).requireUnreferenced(column.columnName)
-    }
-
-    private fun requireColumnNotPartitioned(
-        ctx: DSLContext,
-        tableId: Long,
-        column: DucklakeColumn,
-        subtree: Set<Long>,
-        snapshotId: Long,
-    ) {
-        val partinfo = DUCKLAKE_PARTITION_INFO.`as`("partinfo")
-        val partcol = DUCKLAKE_PARTITION_COLUMN.`as`("partcol")
-        val match = metadata.fetchOne(
-            ctx,
-            ctx.selectOne().from(partinfo)
-                .innerJoin(partcol)
-                .on(partinfo.PARTITION_ID.eq(partcol.PARTITION_ID))
-                .and(partinfo.TABLE_ID.eq(partcol.TABLE_ID))
-                .where(partinfo.TABLE_ID.eq(tableId))
-                .and(activeAt(partinfo, snapshotId))
-                .and(partcol.COLUMN_ID.`in`(subtree))
-                .limit(1),
-        )
-        if (match != null) {
-            throw DucklakeInvalidOperationException(
-                "Cannot drop column '${column.columnName}': the table is partitioned by this column",
-            )
-        }
-    }
-
-    /**
-     * Versioned-row replacement for one `ducklake_column` row: end-snapshots the row active at the
-     * transaction's base snapshot and inserts a copy that begins at the new snapshot with [mutate]
-     * applied. EVERY other column is carried over verbatim — in particular `initial_default`,
-     * `default_value`, `default_value_type`, `default_value_dialect` and `parent_column`. Upstream
-     * does the same (`DuckLakeTableEntry` alter paths re-emit the full column info); dropping the
-     * defaults would change what readers substitute for the column in files written before an
-     * `ADD COLUMN ... DEFAULT x` (`initial_default`) and what DuckDB fills on INSERT (`default_value`).
-     *
-     * @param topLevelOnly when true, only a root column (`parent_column IS NULL`) matches — nested
-     *   fields are addressed by path via [setFieldType] / [dropField].
-     */
-    private fun replaceColumnVersion(
-        tx: DucklakeWriteTransaction,
-        tableId: Long,
-        columnId: Long,
-        topLevelOnly: Boolean,
-        mutate: (DucklakeColumnRecord) -> Unit,
-    ): DucklakeColumnRecord {
-        val col = DUCKLAKE_COLUMN.`as`("col")
-        val ctx = tx.dsl()
-        var query = ctx.selectFrom(col)
-            .where(col.TABLE_ID.eq(tableId))
-            .and(col.COLUMN_ID.eq(columnId))
-            .and(activeAt(col, tx.getCurrentSnapshotId()))
-        if (topLevelOnly) {
-            query = query.and(col.PARENT_COLUMN.isNull)
-        }
-        val existing: DucklakeColumnRecord = query.fetchOne() ?: throw DucklakeEntityNotFoundException("column", columnId.toString())
-
-        metadata.execute(ctx, ctx.update(col)
-            .set(col.END_SNAPSHOT, tx.getNewSnapshotId())
-            .where(col.TABLE_ID.eq(tableId))
-            .and(col.COLUMN_ID.eq(columnId))
-            .and(col.END_SNAPSHOT.isNull)
-            )
-
-        val next = DucklakeColumnRecord()
-        next.from(existing)
-        next.setBeginSnapshot(tx.getNewSnapshotId())
-        next.setEndSnapshot(null)
-        mutate(next)
-        ctx.insertInto(col).set(next).execute()
-        return existing
     }
 
     override fun setColumnType(tableId: Long, columnId: Long, newColumnType: String) {
         executeColumnSchemaChange("set column type in table $tableId", tableId) { tx ->
-            // TOP-LEVEL column only (nested fields go through setFieldType). Same column_id / name /
-            // order / nullability / defaults / parent, new type.
-            val canonicalType = DucklakeTypeNames.canonical(newColumnType)
-            val previous = replaceColumnVersion(tx, tableId, columnId, topLevelOnly = true) { next ->
-                next.setColumnType(canonicalType)
-            }
-            invalidateStatBoundsIfComparisonClassChanged(tx.dsl(), tableId, columnId, previous.columnType, canonicalType)
-            tx.recordColumnSchemaChange(tableId)
-            tx.recordChange(WriteChange.AlteredTable(tableId))
+            JdbcDucklakeColumnChanges(tx, metadata).setColumnType(tableId, columnId, newColumnType)
         }
-    }
-
-    /**
-     * On an `ALTER COLUMN ... TYPE` that changes a column's *comparison class*
-     * ([DucklakeStatTypes.comparisonClass]: numeric / temporal / boolean / text / uncomparable),
-     * NULL out the per-file (`ducklake_file_column_stats`) and global
-     * (`ducklake_table_column_stats`) `min_value`/`max_value` for that column.
-     *
-     * DuckLake only permits *widening* promotions, but "widen to VARCHAR" is one of them: the
-     * pre-change bounds were stored as text under the OLD type and are no longer valid under the
-     * NEW type's comparison. The dangerous case is numeric → `VARCHAR`: numeric bounds like
-     * `min="5"`, `max="100"` are compared *lexically* under `VARCHAR` (where `"5" > "100"`), so a
-     * legitimate `col = '7'` would be wrongly pruned (`'7' NOT BETWEEN '5' AND '100'`). Setting the
-     * bounds to unknown makes pruning fail open (retain), which is always safe.
-     *
-     * Numeric widenings (`INT`→`BIGINT`, `DECIMAL(10,2)`→`DECIMAL(20,4)`, `FLOAT`→`DOUBLE`) keep
-     * `isNumericType` on both sides: the text still parses to the same [java.math.BigDecimal], so
-     * the bounds stay valid and are preserved. Mirrors upstream DuckLake ("keep bounds across
-     * numeric/decimal widenings; keep invalidated bounds unknown otherwise").
-     *
-     * The update mutates already-committed stats rows in place. Time-travel to a pre-ALTER snapshot
-     * then reads the column under its old type but finds NULL bounds → unknown → retain: still
-     * correct, only less selective for those historical scans.
-     */
-    private fun invalidateStatBoundsIfComparisonClassChanged(
-        ctx: DSLContext,
-        tableId: Long,
-        columnId: Long,
-        oldColumnType: String?,
-        newColumnType: String,
-    ) {
-        if (DucklakeStatTypes.comparisonClass(oldColumnType) == DucklakeStatTypes.comparisonClass(newColumnType)) {
-            return
-        }
-        val fcs = DUCKLAKE_FILE_COLUMN_STATS.`as`("fcs")
-        metadata.execute(ctx, ctx.update(fcs)
-            .set(fcs.MIN_VALUE, null as String?)
-            .set(fcs.MAX_VALUE, null as String?)
-            .where(fcs.TABLE_ID.eq(tableId))
-            .and(fcs.COLUMN_ID.eq(columnId))
-            )
-        val tcs = DUCKLAKE_TABLE_COLUMN_STATS.`as`("tcs")
-        metadata.execute(ctx, ctx.update(tcs)
-            .set(tcs.MIN_VALUE, null as String?)
-            .set(tcs.MAX_VALUE, null as String?)
-            .where(tcs.TABLE_ID.eq(tableId))
-            .and(tcs.COLUMN_ID.eq(columnId))
-            )
     }
 
     override fun setFieldType(tableId: Long, fieldPath: List<String>, newColumnType: String) {
         executeColumnSchemaChange("set field type ${fieldPath.joinToString(".")} in table $tableId", tableId) { tx ->
-            val ctx = tx.dsl()
-            // Resolve the target CHILD column_id by walking parent_column down the path (same helper
-            // as dropField); the replacement keeps parent_column and defaults intact.
-            val columns = activeColumnRows(ctx, tableId, tx.getCurrentSnapshotId())
-            val columnId = resolveColumnIdByPath(columns, fieldPath)
-            val canonicalType = DucklakeTypeNames.canonical(newColumnType)
-            val previous = replaceColumnVersion(tx, tableId, columnId, topLevelOnly = false) { next ->
-                next.setColumnType(canonicalType)
-            }
-            invalidateStatBoundsIfComparisonClassChanged(ctx, tableId, columnId, previous.columnType, canonicalType)
-            tx.recordColumnSchemaChange(tableId)
-            tx.recordChange(WriteChange.AlteredTable(tableId))
+            JdbcDucklakeColumnChanges(tx, metadata).setFieldType(tableId, fieldPath, newColumnType)
         }
     }
 
     override fun addField(tableId: Long, parentPath: List<String>, field: TableColumnSpec, ignoreExisting: Boolean) {
         // IF NOT EXISTS pre-check (advisory) so the no-op case doesn't mint an empty snapshot.
         if (ignoreExisting) {
-            val current = activeColumnRows(dsl, tableId, currentSnapshotId)
-            val parentId = resolveColumnIdByPath(current, parentPath)
+            val current = JdbcDucklakeColumnChanges.activeColumnRows(dsl, tableId, currentSnapshotId)
+            val parentId = JdbcDucklakeColumnChanges.resolveColumnIdByPath(current, parentPath)
             if (CatalogNamespaces.findColumn(current, parentId, field.name) != null) {
                 return
             }
         }
-        executeColumnSchemaChange("add field ${(parentPath + field.name).joinToString(".")} to table $tableId", tableId) { tx ->
-            val columns = activeColumnRows(tx.dsl(), tableId, tx.getCurrentSnapshotId())
-            val parentId = resolveColumnIdByPath(columns, parentPath)
-            val parent = columns.first { it.columnId == parentId }
-            if (!parent.columnType.equals("struct", ignoreCase = true)) {
-                throw DucklakeInvalidOperationException(
-                    "Cannot add a field to non-struct column ${parentPath.joinToString(".")} (type=${parent.columnType})",
-                )
-            }
-            tx.recordChange(WriteChange.AlteredTable(tableId))
-            tx.namespaces.requireColumnAvailable(tableId, parentId, field.name, displayName = (parentPath + field.name).joinToString("."))
-            CatalogNamespaces.requireDistinctColumns(listOf(field))
-            DucklakeTypeNames.validate(field, (parentPath + field.name).joinToString("."))
-            insertColumnTree(tx, tableId, field, OptionalLong.of(parentId))
-            tx.recordColumnSchemaChange(tableId)
+        val operation = "add field ${(parentPath + field.name).joinToString(".")} to table $tableId"
+        executeColumnSchemaChange(operation, tableId) { tx ->
+            JdbcDucklakeColumnChanges(tx, metadata).addField(tableId, parentPath, field)
         }
     }
 
     override fun dropField(tableId: Long, fieldPath: List<String>) {
-        val col = DUCKLAKE_COLUMN.`as`("col")
         executeColumnSchemaChange("drop field ${fieldPath.joinToString(".")} from table $tableId", tableId) { tx ->
-            if (fieldPath.size < 2) throw DucklakeInvalidOperationException("dropField requires a nested STRUCT field path")
-            val ctx = tx.dsl()
-            val columns = activeColumnRows(ctx, tableId, tx.getCurrentSnapshotId())
-            val targetId = resolveColumnIdByPath(columns, fieldPath)
-            val root = CatalogColumnTree(columns).requireDroppableField(targetId)
-            // End-snapshot the field and every transitive descendant (struct subfields nest
-            // arbitrarily) — same recursive cascade as dropColumn.
-            val subtree = collectSubtreeIds(columns, targetId)
-            requireColumnNotPartitioned(ctx, tableId, root, subtree + root.columnId, tx.getCurrentSnapshotId())
-            CatalogSortChanges(tx, metadata, tableId).requireUnreferenced(root.columnName)
-            metadata.execute(ctx, ctx.update(col)
-                .set(col.END_SNAPSHOT, tx.getNewSnapshotId())
-                .where(col.TABLE_ID.eq(tableId))
-                .and(col.COLUMN_ID.`in`(subtree))
-                .and(col.END_SNAPSHOT.isNull)
-                )
-            tx.recordColumnSchemaChange(tableId)
-            tx.recordChange(WriteChange.AlteredTable(tableId))
+            JdbcDucklakeColumnChanges(tx, metadata).dropField(tableId, fieldPath)
         }
-    }
-
-    /** Active `ducklake_column` rows for a table at [snapshotId], flat (children keep parent_column). */
-    private fun activeColumnRows(ctx: DSLContext, tableId: Long, snapshotId: Long): List<DucklakeColumn> {
-        val col = DUCKLAKE_COLUMN.`as`("col")
-        return ctx.selectFrom(col)
-            .where(col.TABLE_ID.eq(tableId))
-            .and(activeAt(col, snapshotId))
-            .orderBy(col.COLUMN_ORDER, col.COLUMN_ID)
-            .fetch { toDucklakeColumn(it) }
-    }
-
-    /**
-     * Walk a dotted field [path] (top-level column name first, then nested field names) through the
-     * `parent_column` links of [columns], returning the leaf's column_id. Throws if any step misses.
-     */
-    private fun resolveColumnIdByPath(columns: List<DucklakeColumn>, path: List<String>): Long {
-        if (path.isEmpty()) {
-            throw DucklakeInvalidOperationException("Empty field path")
-        }
-        var parentId: Long? = null
-        var currentId: Long? = null
-        for (name in path) {
-            val match = CatalogNamespaces.findColumn(columns, parentId, name)
-                ?: throw DucklakeEntityNotFoundException("field", "${path.joinToString(".")} (no '$name')")
-            currentId = match.columnId
-            parentId = match.columnId
-        }
-        return currentId!!
-    }
-
-    /** [rootId] plus every transitive descendant via `parent_column` (for a recursive field drop). */
-    private fun collectSubtreeIds(columns: List<DucklakeColumn>, rootId: Long): Set<Long> {
-        val byParent: Map<Long, List<DucklakeColumn>> = columns
-            .filter { it.parentColumn != null }
-            .groupBy { it.parentColumn!! }
-        val result: MutableSet<Long> = linkedSetOf()
-        val stack: ArrayDeque<Long> = ArrayDeque()
-        stack.addLast(rootId)
-        while (stack.isNotEmpty()) {
-            val id = stack.removeLast()
-            if (result.add(id)) {
-                byParent[id]?.forEach { stack.addLast(it.columnId) }
-            }
-        }
-        return result
     }
 
     override fun commitInsert(tableId: Long, fragments: List<DucklakeWriteFragment>) {
