@@ -2573,120 +2573,13 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         }
     }
 
-    // ==================== View operations ====================
-
-    override fun listViews(schemaId: Long, snapshotId: Long): List<DucklakeView> {
-        val view = DUCKLAKE_VIEW.`as`("view")
-        return fetchViewsWithTags(view.SCHEMA_ID.eq(schemaId), snapshotId)
-    }
+    override fun listViews(schemaId: Long, snapshotId: Long): List<DucklakeView> =
+        JdbcDucklakeViewReads(dsl, metadata).listViews(schemaId, snapshotId)
 
     override fun getView(schemaName: String, viewName: String, snapshotId: Long): DucklakeView? {
         val schema = getSchema(schemaName, snapshotId) ?: return null
-
-        val view = DUCKLAKE_VIEW.`as`("view")
-        val matches = fetchViewsWithTags(
-            view.SCHEMA_ID.eq(schema.schemaId)
-                .and(CatalogIdentifiers.matches(dsl, view.VIEW_NAME, viewName)),
-            snapshotId,
-        )
-        if (matches.size > 1) {
-            throw DucklakeCatalogCorruptionException(
-                "Catalog corruption: ${matches.size} active ducklake_view rows for $schemaName.$viewName at snapshot $snapshotId",
-            )
-        }
-        return matches.firstOrNull()
+        return JdbcDucklakeViewReads(dsl, metadata).getView(schema.schemaId, schemaName, viewName, snapshotId)
     }
-
-    /**
-     * Views matching [viewFilter] that are active at [snapshotId], each joined with its
-     * active `ducklake_tag` rows — one row per (view, tag), tags LEFT-joined so a view
-     * without tags still appears. Mirrors upstream's view load (a correlated tag
-     * aggregation per view row) without depending on backend-specific list aggregation.
-     * Grouping happens here, so this is exactly one round trip for a whole schema.
-     */
-    private fun fetchViewsWithTags(viewFilter: Condition, snapshotId: Long): List<DucklakeView> {
-        val view = DUCKLAKE_VIEW.`as`("view")
-        val tag = DUCKLAKE_TAG.`as`("tag")
-        val rows = metadata.fetch(
-            dsl,
-            dsl.select(
-                view.VIEW_ID,
-                view.VIEW_UUID,
-                view.SCHEMA_ID,
-                view.VIEW_NAME,
-                view.DIALECT,
-                view.SQL,
-                view.COLUMN_ALIASES,
-                view.BEGIN_SNAPSHOT,
-                view.END_SNAPSHOT,
-                tag.KEY,
-                tag.VALUE,
-            )
-                .from(view)
-                .leftJoin(tag)
-                .on(tag.OBJECT_ID.eq(view.VIEW_ID))
-                .and(activeAt(tag, snapshotId))
-                .where(viewFilter)
-                .and(activeAt(view, snapshotId))
-                .orderBy(view.VIEW_ID, tag.KEY),
-        ) { r -> r }
-
-        return groupViewRows(rows, view, tag)
-    }
-
-    /** Folds the (view, tag) join rows — ordered by view_id — into one [DucklakeView] per view. */
-    private fun groupViewRows(rows: List<Record>, view: DucklakeViewTable, tag: DucklakeTagTable): List<DucklakeView> {
-        val result = ArrayList<DucklakeView>()
-        var current: DucklakeView? = null
-        var currentTags = LinkedHashMap<String, String>()
-        for (r in rows) {
-            val viewId = orZero(r.get(view.VIEW_ID))
-            if (current == null || current.viewId != viewId) {
-                if (current != null) {
-                    result.add(current.copy(tags = currentTags))
-                }
-                currentTags = LinkedHashMap()
-                val rawAliases = r.get(view.COLUMN_ALIASES)
-                val parsedAliases = parseColumnAliases(rawAliases)
-                current = DucklakeView(
-                    viewId,
-                    r.get(view.VIEW_UUID)?.toString()
-                        ?: throw DucklakeCatalogCorruptionException("ducklake_view.view_uuid is NULL for view_id=$viewId"),
-                    orZero(r.get(view.SCHEMA_ID)),
-                    r.get(view.VIEW_NAME)!!,
-                    r.get(view.SQL)!!,
-                    r.get(view.DIALECT)!!,
-                    parsedAliases ?: emptyList(),
-                    emptyMap(),
-                    orZero(r.get(view.BEGIN_SNAPSHOT)),
-                    r.get(view.END_SNAPSHOT),
-                    malformedColumnAliases = if (parsedAliases == null) rawAliases else null,
-                )
-            }
-            val key = r.get(tag.KEY)
-            val value = r.get(tag.VALUE)
-            if (key != null && value != null) {
-                currentTags[key] = value
-            }
-        }
-        if (current != null) {
-            result.add(current.copy(tags = currentTags))
-        }
-        return result
-    }
-
-    /**
-     * `ducklake_view.column_aliases` is a spec quoted list. Returns null when the stored text
-     * is anything else (a non-conformant writer's payload) so the caller can flag the view
-     * via [DucklakeView.malformedColumnAliases] instead of failing the whole listing.
-     */
-    private fun parseColumnAliases(raw: String?): List<String>? =
-        try {
-            DucklakeQuotedList.parse(raw)
-        }
-        catch (_: IllegalArgumentException) {
-            null
-        }
 
     // Write transaction infrastructure
 
@@ -3073,26 +2966,15 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         columnAliases: List<String>,
         tags: Map<String, String?>,
     ) {
+        val definition = ViewDefinition(sql, dialect, columnAliases)
         executeWriteTransaction("create view $schemaName.$viewName") { tx ->
-            val schemaId = tx.resolveSchemaId(schemaName)
-            val viewId = tx.allocateCatalogId()
-            tx.recordChange(WriteChange.CreatedView(schemaId, schemaName, viewName))
-            tx.namespaces.requireRelationAvailable(schemaId, viewName)
-
-            insertViewRow(tx, viewId, UUID.fromString(newCatalogUuid()), schemaId, viewName, dialect, sql, columnAliases)
-            insertViewTags(tx, viewId, tags)
-            tx.incrementSchemaVersion()
+            JdbcDucklakeViewChanges(tx, metadata).createView(schemaName, viewName, definition, tags)
         }
     }
 
     override fun dropView(schemaName: String, viewName: String) {
         executeWriteTransaction("drop view $schemaName.$viewName") { tx ->
-            val schemaId = tx.resolveSchemaId(schemaName)
-            val view = resolveActiveViewRow(tx, schemaId, viewName)
-            endSnapshotActiveView(tx, view.viewId)
-            endSnapshotActiveViewTags(tx, view.viewId)
-            tx.recordChange(WriteChange.DroppedView(view.viewId))
-            tx.incrementSchemaVersion()
+            JdbcDucklakeViewChanges(tx, metadata).dropView(schemaName, viewName)
         }
     }
 
@@ -3105,30 +2987,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         executeWriteTransaction(
             "rename view $sourceSchemaName.$sourceViewName to $targetSchemaName.$targetViewName",
         ) { tx ->
-            val sourceSchemaId = tx.resolveSchemaId(sourceSchemaName)
-            val sourceView = resolveActiveViewRow(tx, sourceSchemaId, sourceViewName)
-            val targetSchemaId = tx.resolveSchemaId(targetSchemaName)
-
-            tx.recordChange(WriteChange.CreatedView(targetSchemaId, targetSchemaName, targetViewName))
-            tx.namespaces.requireRelationAvailable(targetSchemaId, targetViewName)
-
-            // Tags are keyed by view_id, which is preserved — nothing to do for them.
-            endSnapshotActiveView(tx, sourceView.viewId)
-            insertViewRow(
-                tx,
-                sourceView.viewId,
-                sourceView.viewUuid,
-                targetSchemaId,
-                targetViewName,
-                sourceView.dialect,
-                sourceView.sql,
-                sourceView.columnAliasesForReinsert("rename"),
-            )
-            // Upstream records a RENAMED view as `created_view:"schema"."new_name"` so a concurrent
-            // CREATE of the same name is detected as a collision; `altered_view` keeps the
-            // alter-vs-alter dueling check on the view id.
-            tx.recordChange(WriteChange.AlteredView(sourceView.viewId))
-            tx.incrementSchemaVersion()
+            JdbcDucklakeViewChanges(tx, metadata)
+                .renameView(sourceSchemaName, sourceViewName, targetSchemaName, targetViewName)
         }
     }
 
@@ -3140,137 +3000,10 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         columnAliases: List<String>,
         tags: Map<String, String?>,
     ) {
+        val definition = ViewDefinition(sql, dialect, columnAliases)
         executeWriteTransaction("alter view $schemaName.$viewName") { tx ->
-            val schemaId = tx.resolveSchemaId(schemaName)
-            val view = resolveActiveViewRow(tx, schemaId, viewName)
-
-            endSnapshotActiveView(tx, view.viewId)
-            insertViewRow(tx, view.viewId, view.viewUuid, schemaId, viewName, dialect, sql, columnAliases)
-            // Wholesale replace: end every active tag, then insert the new set. Simpler than
-            // diffing and gives every tag a begin_snapshot equal to the view row's, which is
-            // what upstream's per-snapshot view load expects.
-            endSnapshotActiveViewTags(tx, view.viewId)
-            insertViewTags(tx, view.viewId, tags)
-            tx.recordChange(WriteChange.AlteredView(view.viewId))
-            tx.incrementSchemaVersion()
+            JdbcDucklakeViewChanges(tx, metadata).replaceViewMetadata(schemaName, viewName, definition, tags)
         }
-    }
-
-    private fun resolveActiveViewRow(tx: DucklakeWriteTransaction, schemaId: Long, viewName: String): ActiveViewRow {
-        val view = DUCKLAKE_VIEW.`as`("view")
-        val row: Record? = tx.dsl().select(
-            view.VIEW_ID,
-            view.VIEW_UUID,
-            view.SCHEMA_ID,
-            view.VIEW_NAME,
-            view.DIALECT,
-            view.SQL,
-            view.COLUMN_ALIASES,
-        )
-            .from(view)
-            .where(view.SCHEMA_ID.eq(schemaId))
-            .and(CatalogIdentifiers.matches(tx.dsl(), view.VIEW_NAME, viewName))
-            .and(activeAt(view, tx.getCurrentSnapshotId()))
-            .limit(2)
-            .fetchOne()
-        if (row == null) {
-            throw DucklakeEntityNotFoundException("view", "schema_id=$schemaId, view_name=$viewName")
-        }
-        val viewId = orZero(row.get(view.VIEW_ID))
-        val rawAliases = row.get(view.COLUMN_ALIASES)
-        return ActiveViewRow(
-            viewId,
-            row.get(view.VIEW_UUID),
-            orZero(row.get(view.SCHEMA_ID)),
-            row.get(view.VIEW_NAME),
-            row.get(view.DIALECT),
-            row.get(view.SQL),
-            parseColumnAliases(rawAliases),
-            rawAliases,
-        )
-    }
-
-    private fun insertViewRow(
-        tx: DucklakeWriteTransaction,
-        viewId: Long,
-        viewUuid: UUID,
-        schemaId: Long,
-        viewName: String,
-        dialect: String,
-        viewSql: String,
-        columnAliases: List<String>,
-    ) {
-        val view = DUCKLAKE_VIEW.`as`("view")
-        tx.dsl().insertInto(view)
-            .set(view.VIEW_ID, viewId)
-            .set(view.VIEW_UUID, viewUuid)
-            .set(view.BEGIN_SNAPSHOT, tx.getNewSnapshotId())
-            .set(view.SCHEMA_ID, schemaId)
-            .set(view.VIEW_NAME, viewName)
-            .set(view.DIALECT, dialect)
-            // SQL is reserved in MySQL; explicitly quote this metadata column on every backend.
-            .set(DSL.field(DSL.quotedName("sql"), String::class.java), viewSql)
-            // Spec quoted list — upstream parses this at catalog load and fails the WHOLE
-            // catalog on anything else. Never store engine payloads here; use tags.
-            .set(view.COLUMN_ALIASES, DucklakeQuotedList.encode(columnAliases))
-            .execute()
-    }
-
-    private fun insertViewTags(tx: DucklakeWriteTransaction, viewId: Long, tags: Map<String, String?>) {
-        val tag = DUCKLAKE_TAG.`as`("tag")
-        for ((key, value) in tags) {
-            if (value == null) {
-                continue
-            }
-            tx.dsl().insertInto(tag)
-                .set(tag.OBJECT_ID, viewId)
-                .set(tag.BEGIN_SNAPSHOT, tx.getNewSnapshotId())
-                .set(DSL.field(DSL.quotedName("key"), String::class.java), key)
-                .set(DSL.field(DSL.quotedName("value"), String::class.java), value)
-                .execute()
-        }
-    }
-
-    private fun endSnapshotActiveViewTags(tx: DucklakeWriteTransaction, viewId: Long) {
-        val tag = DUCKLAKE_TAG.`as`("tag")
-        metadata.execute(
-            tx.dsl(),
-            tx.dsl().update(tag)
-                .set(tag.END_SNAPSHOT, tx.getNewSnapshotId())
-                .where(tag.OBJECT_ID.eq(viewId))
-                .and(tag.END_SNAPSHOT.isNull),
-        )
-    }
-
-    private fun endSnapshotActiveView(tx: DucklakeWriteTransaction, viewId: Long) {
-        val view = DUCKLAKE_VIEW.`as`("view")
-        val updatedRows = metadata.execute(tx.dsl(), tx.dsl().update(view)
-            .set(view.END_SNAPSHOT, tx.getNewSnapshotId())
-            .where(view.VIEW_ID.eq(viewId))
-            .and(view.END_SNAPSHOT.isNull)
-            )
-        if (updatedRows == 0) {
-            throw DucklakeEntityNotFoundException("view", viewId.toString())
-        }
-    }
-
-    private data class ActiveViewRow(
-        val viewId: Long,
-        val viewUuid: UUID,
-        val schemaId: Long,
-        val viewName: String,
-        val dialect: String,
-        val sql: String,
-        /** Null when [rawColumnAliases] is not a spec quoted list (non-conformant writer). */
-        val columnAliases: List<String>?,
-        val rawColumnAliases: String?,
-    ) {
-        /** Aliases to carry into a re-inserted row; refuses to launder a malformed payload. */
-        fun columnAliasesForReinsert(operation: String): List<String> =
-            columnAliases ?: throw DucklakeCatalogCorruptionException(
-                "Cannot $operation view $viewName: its ducklake_view.column_aliases is not a spec quoted list " +
-                    "(written by a non-conformant writer; drop and recreate it instead): $rawColumnAliases",
-            )
     }
 
     // ==================== Schema DDL ====================
