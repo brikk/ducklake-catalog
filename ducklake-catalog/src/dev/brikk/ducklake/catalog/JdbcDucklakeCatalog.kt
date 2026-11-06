@@ -106,6 +106,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     private val columnReads: JdbcDucklakeColumnReads
     private val inlinedRows: JdbcDucklakeInlinedRows
     private val inlinedDeletes: JdbcDucklakeInlinedDeletes
+    private val statistics: JdbcDucklakeStatistics
+    private val rangePruning: JdbcDucklakeRangePruning
     private val readSessionControl: ThreadLocal<DucklakeReadSessionControl?> = ThreadLocal()
 
     /** The context reads use: the thread's read session if one is open, else the pool. */
@@ -213,6 +215,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         this.columnReads = JdbcDucklakeColumnReads(reads)
         this.inlinedRows = JdbcDucklakeInlinedRows(reads, columnReads)
         this.inlinedDeletes = JdbcDucklakeInlinedDeletes(reads)
+        this.statistics = JdbcDucklakeStatistics(reads) { beforeAnalyzePublicationAction.run() }
+        this.rangePruning = JdbcDucklakeRangePruning(reads)
 
         log.log(
             System.Logger.Level.INFO,
@@ -1233,176 +1237,16 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                 .fetchOne(file.FILE_FORMAT))
     }
 
-    override fun findDataFileIdsInRange(tableId: Long, snapshotId: Long, predicate: ColumnRangePredicate): List<Long> {
-        val ctx = dsl
-        if (reads.readsSpec11Catalog(ctx)) {
-            // Old DTOs have no endpoint exactness. Until a richer reader qualifies each polarity,
-            // do not let any 1.1 bound exclude a matching file (including defaults/NaNs/unknowns).
-            val file = DUCKLAKE_DATA_FILE.`as`("file")
-            return ctx.select(file.DATA_FILE_ID).from(file).where(file.TABLE_ID.eq(tableId))
-                .and(activeAt(file, snapshotId)).orderBy(file.DATA_FILE_ID).fetch(file.DATA_FILE_ID)
-        }
-        val columnId = predicate.columnId
+    override fun findDataFileIdsInRange(tableId: Long, snapshotId: Long, predicate: ColumnRangePredicate): List<Long> =
+        rangePruning.findDataFileIdsInRange(tableId, snapshotId, predicate)
 
-        val col = DUCKLAKE_COLUMN.`as`("col")
-        val columnType: String? = dsl.select(col.COLUMN_TYPE)
-            .from(col)
-            .where(col.TABLE_ID.eq(tableId))
-            .and(col.COLUMN_ID.eq(columnId))
-            .and(activeAt(col, snapshotId))
-            .fetchOne(col.COLUMN_TYPE)
-        if (columnType == null) {
-            return emptyList()
-        }
-
-        val lowerBound: Comparable<*>? = parseStatValue(columnType, predicate.minValue)
-        val upperBound: Comparable<*>? = parseStatValue(columnType, predicate.maxValue)
-
-        val colstats = DUCKLAKE_FILE_COLUMN_STATS.`as`("colstats")
-        val file = DUCKLAKE_DATA_FILE.`as`("file")
-        // LEFT JOIN, not inner: a file with NO stats row for this column (e.g. it
-        // predates an ADD COLUMN — upstream issue 1135 — or its stats were never
-        // recorded) must be RETAINED: pruning may only exclude files whose stats
-        // PROVE no row can match. Multi-table JOIN — routed through `metadata`
-        // for Quack compatibility.
-        return metadata.fetch(
-            dsl,
-            dsl.select(
-                file.DATA_FILE_ID,
-                colstats.DATA_FILE_ID,
-                colstats.MIN_VALUE,
-                colstats.MAX_VALUE,
-                colstats.CONTAINS_NAN,
-            )
-                .from(file)
-                .leftJoin(colstats)
-                .on(
-                    colstats.DATA_FILE_ID.eq(file.DATA_FILE_ID)
-                        .and(colstats.TABLE_ID.eq(tableId))
-                        .and(colstats.COLUMN_ID.eq(columnId)),
-                )
-                .where(file.TABLE_ID.eq(tableId))
-                .and(activeAt(file, snapshotId)),
-        ) { r -> r }
-            .asSequence()
-            .filter { r ->
-                rangePruneRetainsFile(
-                    columnType,
-                    columnId,
-                    r.get(file.DATA_FILE_ID),
-                    hasStatsRow = r.get(colstats.DATA_FILE_ID) != null,
-                    lowerBound,
-                    upperBound,
-                    r.get(colstats.MIN_VALUE),
-                    r.get(colstats.MAX_VALUE),
-                    r.get(colstats.CONTAINS_NAN),
-                )
-            }
-            .map { r -> r.get(file.DATA_FILE_ID) }
-            .toList()
-    }
-
-    /**
-     * Whether a data file survives range pruning for one column predicate. A file is retained
-     * (returns true) when it has no stats row for the column (unknown → cannot prove exclusion),
-     * when its stored bounds are provably corrupt, or when its `[min, max]` overlaps the
-     * predicate's `[lower, upper]`. Pruning may only exclude files whose stats PROVE no row can
-     * match.
-     *
-     * Corrupt bounds (`min > max`, type-aware) are treated as unreliable and never prune: the
-     * known source is DuckDB <= 1.5.4's swapped 128-bit `DECIMAL` `RETURN_STATS` (fixed upstream
-     * in 1.5.5, commit `7adf7a70b`), whose bad bounds persist in already-written
-     * `ducklake_file_column_stats` until those files are rewritten.
-     *
-     * Float `NaN` guard: DuckLake/Parquet float `min`/`max` **exclude** `NaN`, and `NaN` sorts
-     * above every non-NaN value. So for a `FLOAT`/`DOUBLE` column whose `contains_nan` is not
-     * explicitly `FALSE` (i.e. `TRUE` or unknown/`NULL`), the stored `max` is NOT a valid upper
-     * bound — the file may hold `NaN` rows above it. We therefore treat the upper bound as
-     * unbounded (`maxStat = null`) for such files, so the `lowerBound > max` prune branch never
-     * fires. The stored `min` is still a valid lower bound (`NaN` only affects the max side), so
-     * the `upperBound < min` branch still prunes. This mirrors upstream DuckLake, which appends
-     * `OR contains_nan` to the pushed-down `> / >=` filter (`ducklake_metadata_manager.cpp`).
-     */
-    @Suppress("LongParameterList")
-    private fun rangePruneRetainsFile(
-        columnType: String,
-        columnId: Long,
-        dataFileId: Long?,
-        hasStatsRow: Boolean,
-        lowerBound: Comparable<*>?,
-        upperBound: Comparable<*>?,
-        rawMin: String?,
-        rawMax: String?,
-        containsNan: Boolean?,
-    ): Boolean {
-        if (!hasStatsRow) {
-            return true
-        }
-        if (DucklakeStatTypes.numericStatsSwapped(columnType, rawMin, rawMax)) {
-            log.log(
-                System.Logger.Level.DEBUG,
-                "Skipping range prune for data_file {0} column {1}: swapped stats min={2} max={3}",
-                dataFileId,
-                columnId,
-                rawMin,
-                rawMax,
-            )
-            return true
-        }
-        // NaN guard: for a float column whose max may be NaN-invalidated (contains_nan != false),
-        // drop the stored max from consideration so the max-side prune cannot fire. The min side
-        // is unaffected (NaN is above all values, never below), so its bound is still honored.
-        val nanInvalidatesMax = DucklakeStatTypes.isFloatType(columnType) && containsNan != false
-        val effectiveMax: String? = if (nanInvalidatesMax) null else rawMax
-        return isWithinBounds(
-            lowerBound,
-            upperBound,
-            parseStatValue(columnType, rawMin),
-            parseStatValue(columnType, effectiveMax),
-        )
-    }
-
-    override fun getTableStats(tableId: Long): DucklakeTableStats? {
-        val tabstats = DUCKLAKE_TABLE_STATS.`as`("tabstats")
-        // No PK on table_id; upstream reads `WHERE record_count IS NOT NULL` and takes what it gets.
-        // Prefer a populated row and never fail on a stray duplicate.
-        return dsl.selectFrom(tabstats)
-            .where(tabstats.TABLE_ID.eq(tableId))
-            .and(tabstats.RECORD_COUNT.isNotNull)
-            .orderBy(tabstats.RECORD_COUNT.desc())
-            .limit(1)
-            .fetchOne()
-            ?.let { toDucklakeTableStats(it) }
-    }
+    override fun getTableStats(tableId: Long): DucklakeTableStats? = statistics.getTableStats(tableId)
 
     override fun getColumnStats(tableId: Long, snapshotId: Long): List<DucklakeColumnStats> =
-        aggregateFileColumnStats(dsl, tableId, snapshotId).map { (columnId, stats) ->
-            DucklakeColumnStats(columnId, stats.valueCount, stats.nullCount, stats.sizeBytes, stats.minValue, stats.maxValue)
-        }
+        statistics.getColumnStats(tableId, snapshotId)
 
-    override fun getCurrentColumnBounds(tableId: Long): List<DucklakeColumnBounds> {
-        if (reads.session == null) {
-            throw DucklakeInvalidOperationException("getCurrentColumnBounds requires readSession: the rows are valid only for its latest snapshot")
-        }
-        val ctx = dsl
-        val conservative = reads.readsSpec11Catalog(ctx)
-        val tcs = DUCKLAKE_TABLE_COLUMN_STATS.`as`("bounds")
-        // One row per (table, column) by writer convention; bounded by the table's column count.
-        return metadata.fetch(ctx, ctx.select(tcs.COLUMN_ID, tcs.CONTAINS_NULL, tcs.CONTAINS_NAN, tcs.MIN_VALUE, tcs.MAX_VALUE)
-            .from(tcs).where(tcs.TABLE_ID.eq(tableId)).orderBy(tcs.COLUMN_ID)) { r ->
-            DucklakeColumnBounds(
-                columnId = orZero(r.get(tcs.COLUMN_ID)),
-                containsNull = r.get(tcs.CONTAINS_NULL),
-                containsNan = r.get(tcs.CONTAINS_NAN),
-                minValue = if (conservative) null else r.get(tcs.MIN_VALUE),
-                maxValue = if (conservative) null else r.get(tcs.MAX_VALUE),
-            )
-        }.also { rows ->
-            if (rows.map { it.columnId }.toSet().size != rows.size) {
-                throw DucklakeCatalogCorruptionException("Duplicate ducklake_table_column_stats rows for table $tableId")
-            }
-        }
-    }
+    override fun getCurrentColumnBounds(tableId: Long): List<DucklakeColumnBounds> =
+        statistics.getCurrentColumnBounds(tableId)
 
     @Deprecated("record_count is the gross row count and is recomputed from the catalog; use analyzeTable(tableId)")
     override fun analyzeTable(tableId: Long, rowCount: Long) {
@@ -1420,92 +1264,10 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                     .and(activeAt(table, tx.getCurrentSnapshotId())))) {
                 throw DucklakeEntityNotFoundException("table", tableId.toString())
             }
-            recomputeTableStats(ctx, tableId, tx.getCurrentSnapshotId(), tx.getSchemaVersion())
-            recomputeTableColumnStats(ctx, tableId, tx.getCurrentSnapshotId(), tx.getSchemaVersion())
+            statistics.recomputeTableStats(ctx, tableId, tx.getCurrentSnapshotId(), tx.getSchemaVersion())
+            statistics.recomputeTableColumnStats(ctx, tableId, tx.getCurrentSnapshotId(), tx.getSchemaVersion())
         }
     }
-
-    private fun hasLiveInlinedRows(ctx: DSLContext, tableId: Long, snapshotId: Long, schemaVersion: Long): Boolean =
-        inlinedTablesForStats(ctx, tableId, schemaVersion).any { inlined ->
-            reads.dynamicTableExists(ctx, inlined.name) &&
-                ctx.fetchExists(ctx.selectOne().from(inlined.table).where(inlined.activeAt(snapshotId)))
-        }
-
-    /** A rewrite's new snapshot row does not exist yet, so its schema ceiling must come from the transaction. */
-    private fun inlinedTablesForStats(ctx: DSLContext, tableId: Long, schemaVersion: Long): List<InlinedDataTable> {
-        if (!reads.dynamicTableExists(ctx, "ducklake_inlined_data_tables")) return emptyList()
-        val inlined = DUCKLAKE_INLINED_DATA_TABLES
-        val versions = mutableListOf<Long>()
-        var after: Long? = null
-        while (true) {
-            val page = ctx.selectDistinct(inlined.SCHEMA_VERSION).from(inlined)
-                .where(inlined.TABLE_ID.eq(tableId)).and(inlined.SCHEMA_VERSION.le(schemaVersion))
-                .and(after?.let { inlined.SCHEMA_VERSION.gt(it) } ?: DSL.noCondition())
-                .orderBy(inlined.SCHEMA_VERSION).limit(256).fetch(inlined.SCHEMA_VERSION).filterNotNull()
-            if (page.isEmpty()) break
-            require(versions.size + page.size <= 65536) { "Statistics inline-schema traversal budget exceeded" }
-            versions.addAll(page)
-            after = page.last()
-        }
-        return versions.map { reads.inlinedDataTable(ctx, tableId, it) }
-    }
-
-    /**
-     * `ducklake_table_stats`: recompute `record_count` as the GROSS row count — every row of every
-     * active data file plus every row ever inlined into the table's live inlined-data tables,
-     * deleted or not (upstream `MergeFileStats` / inlined-insert accounting; deletes never subtract) —
-     * recompute `file_size_bytes` from the active data files, and PRESERVE `next_row_id` (the
-     * row-id allocator high-water mark). No PK/UNIQUE on table_id → explicit probe + INSERT-or-UPDATE
-     * (matches the write path).
-     */
-    private fun recomputeTableStats(ctx: DSLContext, tableId: Long, snapshotId: Long, schemaVersion: Long) {
-        val tabstats = DUCKLAKE_TABLE_STATS.`as`("tabstats")
-        val file = DUCKLAKE_DATA_FILE.`as`("file")
-        val counts = ctx.select(DSL.sum(file.RECORD_COUNT), DSL.sum(file.FILE_SIZE_BYTES))
-            .from(file)
-            .where(file.TABLE_ID.eq(tableId))
-            .and(activeAt(file, snapshotId))
-            .fetchOne()!!
-        val grossRecordCount = (counts.get(0, Long::class.java) ?: 0L) + countGrossInlinedRows(ctx, tableId, snapshotId, schemaVersion)
-        val totalFileSize = counts.get(1, Long::class.java) ?: 0L
-
-        beforeAnalyzePublicationAction.run()
-
-        val existing: DucklakeTableStatsRecord? = ctx.selectFrom(tabstats)
-            .where(tabstats.TABLE_ID.eq(tableId))
-            .limit(2)
-            .fetchOne()
-        if (existing != null) {
-            metadata.execute(ctx, ctx.update(tabstats)
-                .set(tabstats.RECORD_COUNT, grossRecordCount)
-                .set(tabstats.FILE_SIZE_BYTES, totalFileSize)
-                .where(tabstats.TABLE_ID.eq(tableId))
-                )
-        }
-        else {
-            ctx.insertInto(tabstats)
-                .set(tabstats.TABLE_ID, tableId)
-                .set(tabstats.RECORD_COUNT, grossRecordCount)
-                // No prior row (table never went through the insert path): seed the row-id
-                // allocator high-water mark at the gross row count.
-                .set(tabstats.NEXT_ROW_ID, grossRecordCount)
-                .set(tabstats.FILE_SIZE_BYTES, totalFileSize)
-                .execute()
-        }
-    }
-
-    /**
-     * Rows ever inserted into the table's inlined-data tables that are still there (`begin_snapshot <=
-     * S`, deleted or not). Flushed rows have been physically removed and are counted through the
-     * Parquet file they were flushed into instead.
-     */
-    private fun countGrossInlinedRows(ctx: DSLContext, tableId: Long, snapshotId: Long, schemaVersion: Long): Long =
-        inlinedTablesForStats(ctx, tableId, schemaVersion).sumOf { inlined ->
-            if (reads.dynamicTableExists(ctx, inlined.name)) {
-                ctx.fetchCount(ctx.selectOne().from(inlined.table).where(inlined.beginSnapshot.le(snapshotId))).toLong()
-            }
-            else 0L
-        }
 
     override fun getLiveRowCount(tableId: Long, snapshotId: Long): Long {
         val strict = reads.readsSpec11Catalog(dsl)
@@ -1567,118 +1329,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
 
     private fun unsupportedSpec11RowCount(message: String): Nothing = throw DucklakeInvalidOperationException(message)
 
-    /**
-     * `ducklake_table_column_stats`: full replace with aggregates freshly recomputed from the
-     * active data files' authoritative per-file stats. Live inlined values are not covered, so
-     * suppress all global rows rather than publishing file-only bounds or retaining stale extrema.
-     */
-    private fun recomputeTableColumnStats(ctx: DSLContext, tableId: Long, snapshotId: Long, schemaVersion: Long) {
-        val tabcolst = DUCKLAKE_TABLE_COLUMN_STATS.`as`("tabcolst")
-        val rows = if (hasLiveInlinedRows(ctx, tableId, snapshotId, schemaVersion)) emptyList()
-        else aggregateActiveColumnStats(ctx, tableId, snapshotId)
-        // DELETE routed through `metadata` for Quack (matches dropTable's metadata-table delete).
-        metadata.execute(
-            ctx,
-            ctx.deleteFrom(tabcolst).where(tabcolst.TABLE_ID.eq(tableId)),
-        )
-        if (rows.isNotEmpty()) {
-            ctx.batchInsert(rows).execute()
-        }
-    }
-
-    /**
-     * Fold the active data files' per-file column stats (`ducklake_file_column_stats`) into one
-     * `ducklake_table_column_stats` row per column, using typed (numeric, not lexicographic)
-     * min/max comparison. Missing coverage or unreliable bounds suppress the global row; a later
-     * upstream INSERT can otherwise mistake NULL bounds for an empty column and resurrect them.
-     */
-    private fun aggregateActiveColumnStats(
-        ctx: DSLContext,
-        tableId: Long,
-        snapshotId: Long,
-    ): List<DucklakeTableColumnStatsRecord> {
-        val tabcolst = DUCKLAKE_TABLE_COLUMN_STATS.`as`("tabcolst")
-        return aggregateFileColumnStats(ctx, tableId, snapshotId).filterValues { it.canPublish }.map { (columnId, stats) ->
-            ctx.newRecord(tabcolst).apply {
-                setTableId(tableId)
-                setColumnId(columnId)
-                setContainsNull(stats.containsNull)
-                setContainsNan(stats.containsNan)
-                setMinValue(stats.minValue)
-                setMaxValue(stats.maxValue)
-            }
-        }
-    }
-
-    /** Track file coverage in the same query as the stats: an omitted row is not an all-NULL column. */
-    private fun aggregateFileColumnStats(ctx: DSLContext, tableId: Long, snapshotId: Long): Map<Long, AggregatedColumnStats> {
-        val columnTypes: Map<Long, String> = loadColumnTypes(ctx, tableId, snapshotId)
-        val colstats = DUCKLAKE_FILE_COLUMN_STATS.`as`("colstats")
-        val file = DUCKLAKE_DATA_FILE.`as`("file")
-        val nonemptyFiles = mutableSetOf<Long>()
-        val coveredFiles = mutableMapOf<Long, MutableSet<Long>>()
-        val aggregates = linkedMapOf<Long, AggregatedColumnStats>()
-        forEachFileColumnStatistic(ctx, tableId, snapshotId) { r ->
-            val fileId = orZero(r.get(file.DATA_FILE_ID))
-            val recordCount = r.get(file.RECORD_COUNT)
-            if (recordCount != 0L) nonemptyFiles.add(fileId)
-            r.get(colstats.COLUMN_ID)?.let { columnId ->
-                coveredFiles.getOrPut(columnId) { mutableSetOf() }.add(fileId)
-                aggregates.getOrPut(columnId) { AggregatedColumnStats(columnTypes[columnId]) }.merge(
-                    DucklakeFileColumnStats(columnId, orZero(r.get(colstats.COLUMN_SIZE_BYTES)),
-                        r.get(colstats.VALUE_COUNT), r.get(colstats.NULL_COUNT), r.get(colstats.MIN_VALUE),
-                        r.get(colstats.MAX_VALUE), r.get(colstats.CONTAINS_NAN)),
-                    recordCount,
-                )
-            }
-        }
-        for ((columnId, stats) in aggregates) {
-            if (!coveredFiles.getValue(columnId).containsAll(nonemptyFiles)) stats.merge(null, null)
-        }
-        return aggregates
-    }
-
-    /** Shared actual planning query, also exposed internally for prepared-plan regression checks. */
     internal fun fileColumnStatisticsQuery(
         ctx: DSLContext, tableId: Long, snapshotId: Long, after: Pair<Long, Long>? = null,
-    ): org.jooq.ResultQuery<*> {
-        val file = DUCKLAKE_DATA_FILE.`as`("file")
-        val stats = DUCKLAKE_FILE_COLUMN_STATS.`as`("colstats")
-        val conservative = reads.readsSpec11Catalog(ctx)
-        val minValue = if (conservative) DSL.field("NULL", String::class.java).`as`(stats.MIN_VALUE) else stats.MIN_VALUE
-        val maxValue = if (conservative) DSL.field("NULL", String::class.java).`as`(stats.MAX_VALUE) else stats.MAX_VALUE
-        val columnKey = DSL.coalesce(stats.COLUMN_ID, DSL.inline(-1L))
-        val cursor = after?.let { (id, column) ->
-            file.DATA_FILE_ID.gt(id).or(file.DATA_FILE_ID.eq(id).and(columnKey.gt(column)))
-        } ?: DSL.noCondition()
-        return ctx.select(file.DATA_FILE_ID, file.RECORD_COUNT, stats.COLUMN_ID, stats.COLUMN_SIZE_BYTES,
-            stats.VALUE_COUNT, stats.NULL_COUNT, stats.CONTAINS_NAN, minValue, maxValue)
-            .from(file).leftJoin(stats).on(stats.DATA_FILE_ID.eq(file.DATA_FILE_ID).and(stats.TABLE_ID.eq(tableId)))
-            .where(file.TABLE_ID.eq(tableId)).and(activeAt(file, snapshotId)).and(cursor)
-            .orderBy(file.DATA_FILE_ID, columnKey).limit(1025)
-    }
-
-    private fun forEachFileColumnStatistic(ctx: DSLContext, tableId: Long, snapshotId: Long, consume: (Record) -> Unit) {
-        val file = DUCKLAKE_DATA_FILE.`as`("file")
-        val stats = DUCKLAKE_FILE_COLUMN_STATS.`as`("colstats")
-        fun key(row: Record): Pair<Long, Long> = requireNotNull(row.get(file.DATA_FILE_ID)) to (row.get(stats.COLUMN_ID) ?: -1L)
-        var after: Pair<Long, Long>? = null
-        var inspected = 0
-        var more = true
-        while (more) {
-            val page = metadata.fetch(ctx, fileColumnStatisticsQuery(ctx, tableId, snapshotId, after))
-            if (page.zipWithNext().any { (left, right) -> key(left) == key(right) }) {
-                throw DucklakeCatalogCorruptionException("Duplicate file-column statistics for table $tableId")
-            }
-            // One bounded lookahead row detects duplicates at a page boundary; never cap an unbounded fetch.
-            val batch = page.take(1024)
-            inspected += batch.size
-            require(inspected <= 4_194_304) { "Statistics file/column traversal budget exceeded" }
-            batch.forEach(consume)
-            after = batch.lastOrNull()?.let { key(it) }
-            more = page.size > 1024
-        }
-    }
+    ): org.jooq.ResultQuery<*> = statistics.fileColumnStatisticsQuery(ctx, tableId, snapshotId, after)
 
     override fun getPartitionSpecs(tableId: Long, snapshotId: Long): List<DucklakePartitionSpec> {
         val fieldsByPartition: MutableMap<Long, MutableList<DucklakePartitionField>> = linkedMapOf()
@@ -4347,7 +4000,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             )
             .where(tabstats.TABLE_ID.eq(tableId))
             )
-        recomputeTableColumnStats(tx.dsl(), tableId, tx.getNewSnapshotId(), tx.getSchemaVersion())
+        statistics.recomputeTableColumnStats(tx.dsl(), tableId, tx.getNewSnapshotId(), tx.getSchemaVersion())
     }
 
     /**
@@ -4486,108 +4139,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         }
     }
 
-    /**
-     * Upstream `MergeStats` for a boolean statistic: any file that does not carry it makes the
-     * merged value unknown (`null`), otherwise it is the OR of the files' values.
-     */
-    private class TriStateFlag {
-        private var unknown = false
-        private var set = false
-
-        fun merge(fileValue: Boolean?) {
-            when (fileValue) {
-                null -> unknown = true
-                true -> set = true
-                false -> Unit
-            }
-        }
-
-        /** `null` = unknown. */
-        val value: Boolean? get() = if (unknown) null else set
-    }
-
-    private class AggregatedColumnStats(private val columnType: String?) {
-        private val nullFlag = TriStateFlag()
-        private val nanFlag = TriStateFlag()
-        /** Table-level `contains_null` for this commit's files; `null` when a file lacks a null count. */
-        val containsNull: Boolean? get() = nullFlag.value
-        /** Table-level `contains_nan` for this commit's files; `null` when a file lacks the flag. */
-        val containsNan: Boolean? get() = globalContainsNan(columnType, nanFlag.value)
-        private val bounds = DucklakeStatTypes.BoundsAccumulator(columnType)
-        val minValue: String? get() = bounds.min
-        val maxValue: String? get() = bounds.max
-        /** Global numeric stats must not expose a one-sided bound or an unknown-as-empty row. */
-        val canPublish: Boolean get() = !bounds.hasValues || (minValue != null && maxValue != null)
-        var valueCount: Long? = 0L
-            private set
-        var nullCount: Long? = 0L
-            private set
-        var sizeBytes: Long = 0L
-            private set
-
-        fun mergeExisting(stats: DucklakeTableColumnStatsRecord) {
-            nullFlag.merge(stats.containsNull)
-            nanFlag.merge(stats.containsNan)
-            bounds.merge(statText(stats.minValue), statText(stats.maxValue))
-        }
-
-        fun merge(stats: DucklakeFileColumnStats?, recordCount: Long?) {
-            sizeBytes += stats?.columnSizeBytes ?: 0L
-            if (recordCount == 0L) return
-            val countsKnown = stats?.hasCounts == true && stats.valueCount!! >= 0L && stats.nullCount!! >= 0L
-            val values = if (countsKnown) stats.valueCount else null
-            val nulls = if (countsKnown) stats.nullCount else null
-            if (countsKnown) {
-                valueCount = valueCount?.plus(stats.valueCount)
-                nullCount = nullCount?.plus(stats.nullCount)
-            }
-            else {
-                valueCount = null
-                nullCount = null
-            }
-            nullFlag.merge(nulls?.let { it > 0 })
-            nanFlag.merge(stats?.containsNan)
-            val nanFile = DucklakeStatTypes.isFloatType(columnType) && stats?.containsNan == true
-            val fileMin = if (nanFile) null else statText(stats?.minValue)
-            val fileMax = if (nanFile) null else statText(stats?.maxValue)
-            bounds.merge(fileMin, fileMax, values, nulls)
-        }
-    }
-
     override fun close() {
         hikariDataSource.close()
-    }
-
-    private fun parseStatValue(columnType: String, value: String?): Comparable<*>? =
-        DucklakeStatTypes.parseStat(columnType, value)
-
-    private fun isWithinBounds(
-        lowerBound: Comparable<*>?,
-        upperBound: Comparable<*>?,
-        minStat: Comparable<*>?,
-        maxStat: Comparable<*>?,
-    ): Boolean {
-        val lowerVsMax = compareValues(lowerBound, maxStat)
-        if (lowerVsMax.isPresent && lowerVsMax.asInt > 0) {
-            return false
-        }
-
-        val upperVsMin = compareValues(upperBound, minStat)
-        return upperVsMin.isEmpty || upperVsMin.asInt >= 0
-    }
-
-    @Suppress("UNCHECKED_CAST")
-    private fun compareValues(left: Comparable<*>?, right: Comparable<*>?): OptionalInt {
-        if (left == null || right == null) {
-            return OptionalInt.empty()
-        }
-        return try {
-            OptionalInt.of((left as Comparable<Any>).compareTo(right))
-        }
-        catch (e: RuntimeException) {
-            // Type mismatch or non-comparable values: avoid pruning to prevent false negatives.
-            OptionalInt.empty()
-        }
     }
 
     companion object {
@@ -4699,9 +4252,6 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             }
         }
 
-        /** A stat bound as stored: NULL when it contains a NUL byte (upstream `StatsToString`). */
-        private fun statText(value: String?): String? = if (value != null && value.indexOf('\u0000') >= 0) null else value
-
         /**
          * Default storage directory for a new schema/table: `<name>/` when the name is path-safe
          * (`[A-Za-z0-9_-]`), otherwise `<uuid>/` — upstream `DuckLakeCatalog::GeneratePathFromName`.
@@ -4712,18 +4262,6 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             val safe = name.isNotEmpty() && name.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '_' || it == '-' }
             return (if (safe) name else uuid.toString()) + "/"
         }
-
-        /**
-         * `ducklake_table_column_stats.contains_nan` per upstream: for FLOAT/DOUBLE columns an
-         * explicit boolean (`false` when no file has NaN — DuckDB only builds float global stats
-         * when `has_contains_nan && !contains_nan`, so NULL would leave it with no stats at all,
-         * `ducklake_stats.cpp`); for every other type SQL NULL (NaN is not representable).
-         */
-        private fun globalContainsNan(columnType: String?, containsNan: Boolean?): Boolean? =
-            when {
-                !DucklakeStatTypes.isFloatType(columnType) -> null
-                else -> containsNan // TRUE / FALSE / NULL (some file did not report it)
-            }
 
         /** The first [DucklakeException] in the cause chain (typed conflicts, not-found, ...), if any. */
         private fun findDucklakeException(throwable: Throwable): DucklakeException? {
