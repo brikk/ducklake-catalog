@@ -44,7 +44,7 @@ data class DucklakeInterval(val months: Long, val days: Long, val micros: Long)
 
 /**
  * Decodes the PHYSICAL values a DuckLake metadata backend hands back for inlined-data rows into one
- * canonical Java representation per DuckLake type (dev-docs/archive/TODO-rectify-from-eval.md R-D4).
+ * canonical Java representation per DuckLake type.
  *
  * Upstream stores inlined rows in backend-native types that differ from the logical DuckLake types
  * and reinterprets them on read (`postgres_metadata_manager.cpp` `GetColumnTypeInternal` /
@@ -78,19 +78,20 @@ data class DucklakeInterval(val months: Long, val days: Long, val micros: Long)
  * separator, `Z`). Interval text is accepted in both DuckDB (`1 year 2 months 3 days 04:05:06.007`)
  * and PostgreSQL (`1 year 2 mons 3 days 04:05:06.007`, `1 years 2 mons …`) spellings. Anything that
  * cannot be interpreted under its declared type raises [DucklakeCatalogCorruptionException] rather
- * than passing a wrong value through. Unqualified native temporal edges raise
- * [DucklakeInvalidOperationException]; an unknown type name passes the raw value through unchanged.
+ * than passing a wrong value through. Native temporal values Java cannot represent (TIME 24:00:00,
+ * infinities, out-of-range years) raise [DucklakeInvalidOperationException]; an unknown type name
+ * passes the raw value through unchanged.
  */
 object InlinedValues {
 
     /** Builds the [InlinedTypeNode] for [column] from the flat column rows of its table (any snapshot). */
     fun typeTree(column: DucklakeColumn, allColumns: List<DucklakeColumn>): InlinedTypeNode {
-        val byParent = allColumns.filter { it.parentColumn != null }.groupBy { it.parentColumn!! }
+        val byParent = allColumns.groupBy { it.parentColumn }
         fun build(c: DucklakeColumn): InlinedTypeNode =
             InlinedTypeNode(
                 c.columnType.trim().lowercase(Locale.ROOT),
                 c.columnName,
-                (byParent[c.columnId] ?: emptyList()).sortedWith(compareBy({ it.columnOrder }, { it.columnId })).map(::build),
+                byParent[c.columnId].orEmpty().sortedWith(compareBy({ it.columnOrder }, { it.columnId })).map(::build),
             )
         return build(column)
     }
@@ -99,7 +100,7 @@ object InlinedValues {
     fun decode(raw: Any?, type: InlinedTypeNode): Any? = decodeValue(raw, type, false)
 
     /** Text-backed final-1.1 storage has no native STRUCT/leaf domain enforcement. */
-    internal fun decodeQualified(raw: Any?, type: InlinedTypeNode): Any? = decodeValue(raw, type, true)
+    internal fun decodeStrict(raw: Any?, type: InlinedTypeNode): Any? = decodeValue(raw, type, true)
 
     private fun decodeValue(raw: Any?, type: InlinedTypeNode, strict: Boolean): Any? {
         if (raw == null) {
@@ -116,7 +117,8 @@ object InlinedValues {
             // IllegalArgument, ...); all of them mean the same thing here: the stored text does not
             // fit the declared type. Surface that as corruption WITH the cause attached.
             throw DucklakeCatalogCorruptionException(
-                "Inlined value for column '${type.name}' (${type.type}) cannot be decoded from ${raw.javaClass.simpleName} " +
+                "Inlined value for column '${type.name}' (${type.type}) cannot be decoded from " +
+                    "${raw.javaClass.simpleName} " +
                     "'${truncate(raw)}': ${e.message}",
                 e,
             )
@@ -127,47 +129,45 @@ object InlinedValues {
     private fun decodeNonNull(raw: Any, type: InlinedTypeNode, strict: Boolean = false): Any {
         val t = type.type
         if (strict && t == "null") throw DucklakeCatalogCorruptionException("Non-NULL value in logical NULL storage")
-        if (strict && raw is String && t in setOf("timetz", "timestamptz", "timestamptz_ns")) {
-            val nonfinite = raw.trim().lowercase(Locale.ROOT) in setOf("infinity", "+infinity", "-infinity")
+        if (strict && raw is String && t in DucklakeTypeNames.ZONED_TYPES) {
+            val nonfinite = raw.trim().lowercase(Locale.ROOT) in INFINITIES
             require(nonfinite || InlinedTemporalValues.hasExplicitOffset(raw)) { "missing explicit temporal offset" }
         }
         return when {
             t == "boolean" -> toBoolean(raw)
-            t == "int8" || t == "int16" || t == "int32" -> checkedInteger(raw, t).intValueExact()
-            t == "int64" || t == "uint8" || t == "uint16" || t == "uint32" -> checkedInteger(raw, t).longValueExact()
-            t == "uint64" || t == "int128" || t == "uint128" -> checkedInteger(raw, t)
-            t == "float32" -> toDouble(raw).toFloat().also { requireQualifiedFloat(raw, it.isInfinite(), strict) }
-            t == "float64" -> toDouble(raw).also { requireQualifiedFloat(raw, it.isInfinite(), strict) }
+            t in INTEGER_RANGES -> integer(raw, t)
+            t == "float32" -> toDouble(raw).toFloat().also { requireFloatTextInRange(raw, it.isInfinite(), strict) }
+            t == "float64" -> toDouble(raw).also { requireFloatTextInRange(raw, it.isInfinite(), strict) }
             t.startsWith("decimal") -> if (raw is BigDecimal) raw else BigDecimal(text(raw))
-            t == "varchar" || t == "json" -> if (strict && raw is ByteArray) qualifiedUtf8(raw) else text(raw)
+            t == "varchar" || t == "json" -> if (strict && raw is ByteArray) strictUtf8(raw) else text(raw)
             t == "blob" -> toBytes(raw)
             t == "uuid" -> if (raw is UUID) raw else UUID.fromString(text(raw))
-            t == "date" -> if (raw is java.sql.Date) raw.toLocalDate() else if (raw is LocalDate) raw else InlinedTemporalValues.date(text(raw))
+            t == "date" -> toLocalDate(raw)
             t == "time" || t == "time_ns" -> toLocalTime(raw)
             t == "timetz" -> toOffsetTime(raw)
-            t == "timestamptz" || t == "timestamptz_ns" -> toOffsetDateTime(raw)
+            t in DucklakeTypeNames.ZONED_TIMESTAMP_UNITS -> toOffsetDateTime(raw)
             t.startsWith("timestamp") -> toLocalDateTime(raw)
             t == "interval" -> toInterval(raw)
-            t == "struct" || t == "list" || t == "map" -> decodeNested(raw, type, strict)
+            DucklakeTypeNames.isNested(t) -> decodeNested(raw, type, strict)
             else -> raw // unknown / unsupported type: pass through untouched
         }
     }
 
-    private fun qualifiedUtf8(raw: ByteArray): String = try {
+    private fun strictUtf8(raw: ByteArray): String = try {
         Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(raw)).toString()
     } catch (e: CharacterCodingException) {
-        throw DucklakeCatalogCorruptionException("Invalid UTF-8 in qualified inline text storage", e)
+        throw DucklakeCatalogCorruptionException("Invalid UTF-8 in inline text storage", e)
     }
 
-    private fun requireQualifiedFloat(raw: Any, infinite: Boolean, strict: Boolean) {
+    private val INFINITIES = setOf("infinity", "+infinity", "-infinity")
+
+    private fun requireFloatTextInRange(raw: Any, infinite: Boolean, strict: Boolean) {
         if (strict && infinite && raw is String) {
-            require(raw.trim().lowercase(Locale.ROOT) in setOf("inf", "+inf", "-inf", "infinity", "+infinity", "-infinity")) {
+            require(raw.trim().lowercase(Locale.ROOT) in INFINITIES + setOf("inf", "+inf", "-inf")) {
                 "finite floating-point text overflows its declared type"
             }
         }
     }
-
-    // ---- scalar conversions -------------------------------------------------------------------
 
     private fun text(raw: Any): String =
         when (raw) {
@@ -188,18 +188,22 @@ object InlinedValues {
             }
         }
 
-    private val INTEGER_RANGES: Map<String, Pair<BigInteger, BigInteger>> = mapOf(
-        "int8" to (BigInteger.valueOf(Byte.MIN_VALUE.toLong()) to BigInteger.valueOf(Byte.MAX_VALUE.toLong())),
-        "int16" to (BigInteger.valueOf(Short.MIN_VALUE.toLong()) to BigInteger.valueOf(Short.MAX_VALUE.toLong())),
-        "int32" to (BigInteger.valueOf(Int.MIN_VALUE.toLong()) to BigInteger.valueOf(Int.MAX_VALUE.toLong())),
-        "int64" to (BigInteger.valueOf(Long.MIN_VALUE) to BigInteger.valueOf(Long.MAX_VALUE)),
-        "int128" to (BigInteger.TWO.pow(127).negate() to BigInteger.TWO.pow(127).subtract(BigInteger.ONE)),
-        "uint8" to (BigInteger.ZERO to BigInteger.valueOf(255)),
-        "uint16" to (BigInteger.ZERO to BigInteger.valueOf(65535)),
-        "uint32" to (BigInteger.ZERO to BigInteger.TWO.pow(32).subtract(BigInteger.ONE)),
-        "uint64" to (BigInteger.ZERO to BigInteger.TWO.pow(64).subtract(BigInteger.ONE)),
-        "uint128" to (BigInteger.ZERO to BigInteger.TWO.pow(128).subtract(BigInteger.ONE)),
-    )
+    private val INTEGER_RANGES: Map<String, Pair<BigInteger, BigInteger>> =
+        DucklakeTypeNames.SIGNED_INTEGER_BITS.mapValues { (_, bits) ->
+            BigInteger.TWO.pow(bits - 1).negate() to BigInteger.TWO.pow(bits - 1).subtract(BigInteger.ONE)
+        } + DucklakeTypeNames.UNSIGNED_INTEGER_BITS.mapValues { (_, bits) ->
+            BigInteger.ZERO to BigInteger.TWO.pow(bits).subtract(BigInteger.ONE)
+        }
+
+    /** `Int` up to 32 signed bits, `Long` up to 64 signed or 32 unsigned bits, `BigInteger` beyond. */
+    private fun integer(raw: Any, type: String): Any {
+        val value = checkedInteger(raw, type)
+        return when (type) {
+            "int8", "int16", "int32" -> value.intValueExact()
+            "int64", "uint8", "uint16", "uint32" -> value.longValueExact()
+            else -> value
+        }
+    }
 
     /** The integer value of [raw], verified to lie within the declared DuckLake integer type's range. */
     private fun checkedInteger(raw: Any, type: String): BigInteger {
@@ -267,6 +271,13 @@ object InlinedValues {
         }
     }
 
+    private fun toLocalDate(raw: Any): LocalDate =
+        when (raw) {
+            is java.sql.Date -> raw.toLocalDate()
+            is LocalDate -> raw
+            else -> InlinedTemporalValues.date(text(raw))
+        }
+
     private fun toLocalTime(raw: Any): LocalTime =
         when (raw) {
             is LocalTime -> raw
@@ -306,13 +317,11 @@ object InlinedValues {
                 return DucklakeInterval(component("months"), component("days"), component("micros"))
             }
             catch (e: ReflectiveOperationException) {
-                throw DucklakeCatalogCorruptionException("Cannot decode the qualified Quack interval representation", e)
+                throw DucklakeCatalogCorruptionException("Cannot read months/days/micros of a Quack IntervalValue", e)
             }
         }
         return InlinedTemporalValues.interval(text(raw))
     }
-
-    // ---- nested values ------------------------------------------------------------------------
 
     private fun decodeNested(raw: Any, type: InlinedTypeNode, strict: Boolean): Any {
         // Native driver objects (DuckDB backend) first; everything else is DuckDB's text form.
@@ -323,7 +332,9 @@ object InlinedValues {
                         native.forEach { (k, v) -> out[decode(k, type.children[0])] = decode(v, type.children[1]) }
                     }
                 native is Map<*, *> && type.type == "struct" ->
-                    return LinkedHashMap<String, Any?>().also { out -> type.children.forEach { c -> out[c.name] = decode(native[c.name], c) } }
+                    return type.children.associateTo(LinkedHashMap<String, Any?>()) {
+                        it.name to decode(native[it.name], it)
+                    }
                 native is List<*> && type.type == "list" -> return native.map { decode(it, type.children[0]) }
             }
         }
@@ -335,8 +346,8 @@ object InlinedValues {
 
     /**
      * Unwraps the JDBC driver's native nested objects to plain `List` / `Map`: `java.sql.Array`,
-     * standard `java.sql.Struct`, `java.util.Map`, `List`, and DuckDB's `DuckDBStruct` (`getMap()`) / `DuckDBMap` — reached by
-     * reflection so the catalog does not depend on the DuckDB driver at compile time.
+     * standard `java.sql.Struct`, `java.util.Map`, `List`, and DuckDB's `DuckDBStruct` (`getMap()`) /
+     * `DuckDBMap` — reached by reflection so the catalog does not depend on the DuckDB driver at compile time.
      */
     private fun nativeNested(raw: Any, type: InlinedTypeNode): Any? =
         when {
@@ -344,7 +355,8 @@ object InlinedValues {
             raw is Map<*, *> -> raw
             raw is List<*> -> raw
             raw.javaClass.simpleName == "DuckDBStruct" -> raw.javaClass.getMethod("getMap").invoke(raw) as? Map<*, *>
-            raw.javaClass.simpleName == "DuckDBArray" -> (raw.javaClass.getMethod("getArray").invoke(raw) as? Array<*>)?.toList()
+            raw.javaClass.simpleName == "DuckDBArray" ->
+                (raw.javaClass.getMethod("getArray").invoke(raw) as? Array<*>)?.toList()
             raw is java.sql.Struct -> standardStructFields(raw, type)
             else -> null
         }
@@ -438,10 +450,10 @@ object InlinedValues {
                 val key = readScalarToken(stopAtColon = true)
                 skipWs()
                 expect(':')
-                val child = type.children.firstOrNull {
-                    if (strict) Spec11InlineTypes.identifierKey(it.name) == Spec11InlineTypes.identifierKey(key) else it.name == key
+                val child = type.children.firstOrNull { sameField(it.name, key) }
+                requireNotNull(child) {
+                    "struct field '$key' is not declared (fields: ${type.children.map { it.name }})"
                 }
-                    ?: throw IllegalArgumentException("struct field '$key' is not declared (fields: ${type.children.map { it.name }})")
                 require(!strict || !out.containsKey(child.name)) { "duplicate STRUCT field" }
                 out[if (strict) child.name else key] = parseValue(child)
                 skipWs()
@@ -453,6 +465,11 @@ object InlinedValues {
                 expect(',')
             }
         }
+
+        /** Strict reads fold field names the way DuckDB folds identifiers. */
+        private fun sameField(declared: String, key: String): Boolean =
+            if (strict) Spec11InlineTypes.identifierKey(declared) == Spec11InlineTypes.identifierKey(key)
+            else declared == key
 
         private fun parseMap(type: InlinedTypeNode): LinkedHashMap<Any?, Any?> {
             expect('{')
@@ -466,7 +483,7 @@ object InlinedValues {
                 skipWs()
                 val nullKey = peekBareNull() || text.startsWith("NULL=", pos)
                 if (strict && nullKey) throw IllegalArgumentException("NULL MAP key")
-                val key = if (type.children[0].type in setOf("struct", "list", "map")) parseValue(type.children[0])
+                val key = if (DucklakeTypeNames.isNested(type.children[0].type)) parseValue(type.children[0])
                 else readLeaf(type.children[0], key = true)
                 if (strict && out.containsKey(key)) throw IllegalArgumentException("duplicate MAP key")
                 skipWs()

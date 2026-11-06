@@ -14,31 +14,35 @@
 package dev.brikk.ducklake.catalog
 
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SCHEMA
+import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SNAPSHOT
 import org.jooq.DSLContext
+import org.jooq.SQLDialect
 import org.jooq.impl.DSL
+import java.util.Locale
 
 /** Conservative legacy-DTO reader, not an implementation of parent-aware 1.1 envelopes. */
 internal object Spec11ReadCompatibility {
-    private val INLINE_SYSTEM_NAMES = listOf("_ducklake_row_id", "_ducklake_begin_snapshot", "_ducklake_end_snapshot")
+    private val INLINE_METADATA_COLUMNS = InlinedDataTables.PREFIXED_COLUMNS.names
 
     fun visibleSchemaVersion(ctx: DSLContext, snapshot: Long): Long {
-        val s = dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SNAPSHOT
+        val s = DUCKLAKE_SNAPSHOT
         val version = ctx.select(s.SCHEMA_VERSION).from(s).where(s.SNAPSHOT_ID.eq(snapshot)).limit(2)
             .fetchOne()?.value1()
-        if (version == null || version < 0) throw DucklakeCatalogCorruptionException("Missing/negative visible inline schema version")
+        if (version == null || version < 0) {
+            throw DucklakeCatalogCorruptionException("Missing/negative visible inline schema version")
+        }
         return version
     }
 
     fun requireReadableLayout(ctx: DSLContext, version: String?) {
         if (version in setOf("0.4", "1.0")) return
         if (version != "1.1") {
-            throw DucklakeInvalidOperationException("Opt-in final-1.1 reader cannot qualify catalog version $version")
+            throw DucklakeInvalidOperationException("Opt-in final-1.1 reader does not support catalog version $version")
         }
-        if (ctx.dialect().family() == org.jooq.SQLDialect.POSTGRES) {
-            Spec11ReadMetadataQueries.observedLayout(ctx, Spec11ReadRoute.POSTGRES)
-        }
-        if (ctx.dialect().family() == org.jooq.SQLDialect.MYSQL) {
-            Spec11ReadMetadataQueries.observedLayout(ctx, Spec11ReadRoute.MYSQL)
+        when (ctx.dialect().family()) {
+            SQLDialect.POSTGRES -> Spec11ReadMetadataQueries.observedLayout(ctx, Spec11ReadRoute.POSTGRES)
+            SQLDialect.MYSQL -> Spec11ReadMetadataQueries.observedLayout(ctx, Spec11ReadRoute.MYSQL)
+            else -> Unit
         }
         val schema = DUCKLAKE_SCHEMA.`as`("read_schema")
         val parent = DSL.field(DSL.name("read_schema", "parent_schema_id"), Long::class.javaObjectType)
@@ -46,39 +50,50 @@ internal object Spec11ReadCompatibility {
         // never flatten a child, including retired history used by CDC/path enumeration.
         if (ctx.fetchExists(ctx.selectOne().from(schema).where(parent.isNotNull).limit(1))) {
             throw DucklakeInvalidOperationException(
-                "Final-1.1 legacy reader does not support nested-schema history; a parent-aware reader is required")
+                "Final-1.1 legacy reader does not support nested-schema history; a parent-aware reader is required",
+            )
         }
     }
 
     fun requireInlineLayout(ctx: DSLContext, tableName: String) {
-        // The catalog disables generated schema rendering; retain this trusted system qualifier.
-        val columns = DSL.table(DSL.sql("information_schema.columns")).`as`("read_columns")
-        fun text(name: String) = DSL.field(DSL.name("read_columns", name), String::class.java)
-        val names = ctx.select(DSL.substring(text("column_name"), 1, 128), DSL.substring(text("data_type"), 1, 32))
-            .from(columns).where(text("table_catalog").eq(Spec11SqlBackend.catalog(ctx)))
-            .and(text("table_schema").eq(Spec11SqlBackend.schema(ctx))).and(text("table_name").eq(tableName))
-            .orderBy(DSL.field(DSL.name("read_columns", "ordinal_position"))).limit(3)
-            .fetch { listOf(it.value1(), it.value2()) }
+        val prefix = metadataPrefix(ctx, tableName)
         // Lazy/nonmaterialized optional tables remain absent. Existing tables must have the
         // actual metadata prefix, not user fields with matching names later in a legacy layout.
-        val normalized = names.map { listOf(it[0], it[1]?.uppercase(java.util.Locale.ROOT)) }
-        if (normalized.isNotEmpty() && normalized != INLINE_SYSTEM_NAMES.map { listOf(it, "BIGINT") }) {
-            throw DucklakeInvalidOperationException("Unsupported final-1.1 physical inline metadata layout for $tableName")
+        if (prefix.isNotEmpty() && prefix != INLINE_METADATA_COLUMNS.map { listOf(it, "BIGINT") }) {
+            throw DucklakeInvalidOperationException(
+                "Unsupported final-1.1 physical inline metadata layout for $tableName",
+            )
         }
-        if (normalized.isNotEmpty() && ctx.dialect().family() in setOf(org.jooq.SQLDialect.POSTGRES, org.jooq.SQLDialect.MYSQL)) {
-            if (ctx.dialect().family() == org.jooq.SQLDialect.MYSQL) Spec11MySqlLayout.inlinePrefix(ctx, tableName)
-            fun id(name: String) = DSL.field(DSL.quotedName(name), Long::class.javaObjectType)
-            val row = id(INLINE_SYSTEM_NAMES[0])
-            val begin = id(INLINE_SYSTEM_NAMES[1])
-            val end = id(INLINE_SYSTEM_NAMES[2])
-            if (ctx.fetchExists(ctx.selectOne().from(DSL.table(DSL.quotedName(tableName)))
-                    .where(row.isNull.or(row.lt(0L)).or(begin.isNull).or(begin.lt(0L)).or(end.lt(begin))).limit(1))) {
-                throw DucklakeCatalogCorruptionException("Invalid SQL-backend inline row/snapshot identity")
-            }
+        val family = ctx.dialect().family()
+        if (prefix.isEmpty() || family !in setOf(SQLDialect.POSTGRES, SQLDialect.MYSQL)) return
+        if (family == SQLDialect.MYSQL) Spec11MySqlLayout.inlinePrefix(ctx, tableName)
+        fun id(name: String) = DSL.field(DSL.quotedName(name), Long::class.javaObjectType)
+        val (row, begin, end) = INLINE_METADATA_COLUMNS.map(::id)
+        val invalidIdentity = row.isNull.or(row.lt(0L)).or(begin.isNull).or(begin.lt(0L)).or(end.lt(begin))
+        val table = DSL.table(DSL.quotedName(tableName))
+        if (ctx.fetchExists(ctx.selectOne().from(table).where(invalidIdentity).limit(1))) {
+            throw DucklakeCatalogCorruptionException("Invalid SQL-backend inline row/snapshot identity")
         }
     }
 
-    fun projections(ctx: DSLContext, tableName: String, source: List<DucklakeColumn>, target: List<DucklakeColumn>, ids: List<Long>):
-        Map<Long, Spec11InlineProjection.Projection> =
+    private fun metadataPrefix(ctx: DSLContext, tableName: String): List<List<String?>> {
+        // The catalog disables generated schema rendering; retain this trusted system qualifier.
+        val columns = DSL.table(DSL.sql("information_schema.columns")).`as`("read_columns")
+        fun text(name: String) = DSL.field(DSL.name("read_columns", name), String::class.java)
+        return ctx.select(DSL.substring(text("column_name"), 1, 128), DSL.substring(text("data_type"), 1, 32))
+            .from(columns).where(text("table_catalog").eq(Spec11SqlBackend.catalog(ctx)))
+            .and(text("table_schema").eq(Spec11SqlBackend.schema(ctx))).and(text("table_name").eq(tableName))
+            .orderBy(DSL.field(DSL.name("read_columns", "ordinal_position")))
+            .limit(InlinedDataTables.METADATA_COLUMN_COUNT)
+            .fetch { listOf(it.value1(), it.value2()?.uppercase(Locale.ROOT)) }
+    }
+
+    fun projections(
+        ctx: DSLContext,
+        tableName: String,
+        source: List<DucklakeColumn>,
+        target: List<DucklakeColumn>,
+        ids: List<Long>,
+    ): Map<Long, Spec11InlineProjection.Projection> =
         Spec11InlineProjection(ctx, Spec11InlineSchema(source), Spec11InlineSchema(target)).plan(tableName, ids)
 }

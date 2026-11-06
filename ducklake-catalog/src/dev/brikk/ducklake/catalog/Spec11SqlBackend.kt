@@ -20,13 +20,20 @@ import org.jooq.impl.DSL
 import org.jooq.impl.SQLDataType
 
 internal object Spec11SqlBackend {
-    fun catalog(ctx: DSLContext): Field<String> = if (ctx.dialect().family() == SQLDialect.MYSQL) DSL.inline("def")
-        else DSL.field("current_database()", String::class.java)
-    fun schema(ctx: DSLContext): Field<String> = DSL.field(
-        if (ctx.dialect().family() == SQLDialect.MYSQL) "binary database()" else "current_schema()", String::class.java)
-    fun bytes(ctx: DSLContext, value: Field<String>): Field<ByteArray> = DSL.field(when (ctx.dialect().family()) {
-        SQLDialect.MYSQL -> "cast({0} as binary)"
-        SQLDialect.POSTGRES -> "convert_to({0}, 'UTF8')"
-        else -> "encode({0})"
-    }, SQLDataType.VARBINARY, value)
+    fun catalog(ctx: DSLContext): Field<String> =
+        if (isMySql(ctx)) DSL.inline("def") else DSL.field("current_database()", String::class.java)
+
+    fun schema(ctx: DSLContext): Field<String> =
+        DSL.field(if (isMySql(ctx)) "binary database()" else "current_schema()", String::class.java)
+
+    fun bytes(ctx: DSLContext, value: Field<String>): Field<ByteArray> {
+        val sql = when (ctx.dialect().family()) {
+            SQLDialect.MYSQL -> "cast({0} as binary)"
+            SQLDialect.POSTGRES -> "convert_to({0}, 'UTF8')"
+            else -> "encode({0})"
+        }
+        return DSL.field(sql, SQLDataType.VARBINARY, value)
+    }
+
+    private fun isMySql(ctx: DSLContext): Boolean = ctx.dialect().family() == SQLDialect.MYSQL
 }

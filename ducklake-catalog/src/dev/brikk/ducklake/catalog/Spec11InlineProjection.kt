@@ -17,41 +17,58 @@ import org.jooq.DSLContext
 import org.jooq.Field
 import org.jooq.QueryPart
 import org.jooq.impl.DSL
+import org.jooq.impl.SQLDataType
 
 /** Pure read expressions: identity mapping first, strict casts only after physical validation. */
 internal class Spec11InlineProjection(
-    private val ctx: DSLContext, private val source: Spec11InlineSchema, private val target: Spec11InlineSchema,
+    private val ctx: DSLContext,
+    private val source: Spec11InlineSchema,
+    private val target: Spec11InlineSchema,
 ) {
     data class Projection(
-        val field: Field<*>, val type: InlinedTypeNode, val losslessText: Boolean,
+        val field: Field<*>,
+        val type: InlinedTypeNode,
+        val losslessText: Boolean,
         val transform: ((Any?, Boolean) -> Any?)? = null,
         val pageTransform: ((Any?, Int) -> Any?)? = null,
     )
+
     private var variable = 0
 
-    fun plan(tableName: String, ids: List<Long>): Map<Long, Projection> = ids.distinct().associateWith { id ->
-        val destination = target.roots[id] ?: throw DucklakeInvalidOperationException("Unknown final-1.1 requested column $id")
+    fun plan(tableName: String, ids: List<Long>): Map<Long, Projection> =
+        ids.distinct().associateWith { projection(tableName, it) }
+
+    private fun projection(tableName: String, id: Long): Projection {
+        val destination = target.roots[id]
+            ?: throw DucklakeInvalidOperationException("Unknown final-1.1 requested column $id")
         Spec11InlineTypes.validate(destination.type)
-        if (Spec11InlineTypes.identifierKey(destination.column.columnName).startsWith("_ducklake_")) {
-            invalid("inline payload column uses a reserved metadata name")
-        }
+        requireUnreserved(destination)
         val origin = source.roots[id]
         if (origin != null) {
-            if (Spec11InlineTypes.identifierKey(origin.column.columnName).startsWith("_ducklake_")) {
-                invalid("inline payload column uses a reserved metadata name")
-            }
+            requireUnreserved(origin)
             Spec11InlineTypes.validate(origin.type)
-            Spec11InlineTypes.validate(destination.type)
-            requirePhysical(ctx, tableName, origin)
+            requirePhysical(tableName, origin)
         }
         val field = evolve(origin, destination, origin?.let { DSL.field(DSL.quotedName(it.column.columnName)) })
         val losslessText = Spec11InlineTypes.requiresText(destination.type)
-        val projected = if (losslessText) DSL.cast(field, org.jooq.impl.SQLDataType.VARCHAR) else field
-        if (ctx.render(projected).length > MAX_PROJECTION_LENGTH) invalid("inline projection exceeds the qualification budget")
-        Projection(projected, destination.type, losslessText)
+        val projected = if (losslessText) DSL.cast(field, SQLDataType.VARCHAR) else field
+        if (ctx.render(projected).length > MAX_PROJECTION_LENGTH) {
+            invalid("inline projection SQL exceeds the $MAX_PROJECTION_LENGTH-character budget")
+        }
+        return Projection(projected, destination.type, losslessText)
     }
 
-    private fun evolve(origin: Spec11InlineSchema.Node?, destination: Spec11InlineSchema.Node, field: Field<*>?): Field<*> {
+    private fun requireUnreserved(node: Spec11InlineSchema.Node) {
+        if (Spec11InlineTypes.isReservedName(node.column.columnName)) {
+            invalid("inline payload column uses a reserved metadata name")
+        }
+    }
+
+    private fun evolve(
+        origin: Spec11InlineSchema.Node?,
+        destination: Spec11InlineSchema.Node,
+        field: Field<*>?,
+    ): Field<*> {
         if (origin == null) {
             if (destination.column.columnId in source.byId) invalid("field identity moved between parents")
             return missing(destination)
@@ -59,8 +76,8 @@ internal class Spec11InlineProjection(
         val value = requireNotNull(field)
         val oldType = origin.type.type
         val newType = destination.type.type
-        if (oldType in CONTAINERS || newType in CONTAINERS) {
-            if (oldType != newType) invalid("container-kind conversion $oldType to $newType is not qualified")
+        if (DucklakeTypeNames.isNested(oldType) || DucklakeTypeNames.isNested(newType)) {
+            if (oldType != newType) invalid("container-kind conversion $oldType to $newType is not supported")
             return when (oldType) {
                 "struct" -> structure(origin, destination, value)
                 "list" -> list(origin, destination, value)
@@ -76,7 +93,11 @@ internal class Spec11InlineProjection(
         return if (value == null) DSL.inline(null as Any?) else cast(DSL.`val`(value), destination.type)
     }
 
-    private fun structure(origin: Spec11InlineSchema.Node, destination: Spec11InlineSchema.Node, field: Field<*>): Field<*> {
+    private fun structure(
+        origin: Spec11InlineSchema.Node,
+        destination: Spec11InlineSchema.Node,
+        field: Field<*>,
+    ): Field<*> {
         val old = origin.children.associateBy { it.column.columnId }
         val arguments = mutableListOf<QueryPart>()
         val members = destination.children.map { child ->
@@ -97,7 +118,8 @@ internal class Spec11InlineProjection(
         requireRole(old, child)
         val name = "_catalog_read_element_${variable++}"
         val converted = evolve(old, child, DSL.field(DSL.quotedName(name)))
-        return cast(DSL.field("list_transform({0}, lambda {1}: {2})", field, DSL.quotedName(name), converted), destination.type)
+        val transformed = DSL.field("list_transform({0}, lambda {1}: {2})", field, DSL.quotedName(name), converted)
+        return cast(transformed, destination.type)
     }
 
     private fun map(origin: Spec11InlineSchema.Node, destination: Spec11InlineSchema.Node, field: Field<*>): Field<*> {
@@ -106,8 +128,10 @@ internal class Spec11InlineProjection(
         val entry = DSL.field(DSL.quotedName(name))
         val key = evolve(origin.children[0], destination.children[0], extract(entry, "key"))
         val value = evolve(origin.children[1], destination.children[1], extract(entry, "value"))
-        val entries = DSL.field("list_transform(map_entries({0}), lambda {1}: struct_pack(key := {2}, value := {3}))",
-            field, DSL.quotedName(name), key, value)
+        val entries = DSL.field(
+            "list_transform(map_entries({0}), lambda {1}: struct_pack(key := {2}, value := {3}))",
+            field, DSL.quotedName(name), key, value,
+        )
         return cast(DSL.field("map_from_entries({0})", entries), destination.type)
     }
 
@@ -115,29 +139,32 @@ internal class Spec11InlineProjection(
         if (origin.column.columnId != destination.column.columnId) invalid("list/map element identity changed")
     }
 
-    private fun requirePhysical(ctx: DSLContext, tableName: String, origin: Spec11InlineSchema.Node) {
+    private fun requirePhysical(tableName: String, origin: Spec11InlineSchema.Node) {
+        val name = origin.column.columnName
         val columns = DSL.table(DSL.sql("information_schema.columns")).`as`("payload_columns")
-        fun text(name: String) = DSL.field(DSL.name("payload_columns", name), String::class.java)
+        fun text(column: String) = DSL.field(DSL.name("payload_columns", column), String::class.java)
+        val ordinal = DSL.field(DSL.name("payload_columns", "ordinal_position"), Int::class.javaObjectType)
         val rows = ctx.select(DSL.substring(text("data_type"), 1, Spec11InlineTypes.MAX_TYPE_LENGTH + 1))
             .from(columns).where(text("table_catalog").eq(DSL.field("current_database()", String::class.java)))
             .and(text("table_schema").eq(DSL.field("current_schema()", String::class.java)))
-            .and(text("table_name").eq(tableName)).and(text("column_name").eq(origin.column.columnName))
-            .and(DSL.field(DSL.name("payload_columns", "ordinal_position"), Int::class.javaObjectType).ge(4))
+            .and(text("table_name").eq(tableName)).and(text("column_name").eq(name))
+            .and(ordinal.ge(InlinedDataTables.FIRST_PAYLOAD_ORDINAL))
             .limit(2).fetch { it.value1() }
-        if (rows.size != 1 || rows.single() == null || !Spec11InlineTypes.samePhysical(origin.type,
-                Spec11InlineTypes.parsePhysical(requireNotNull(rows.single())))) {
-            invalid("Unsupported final-1.1 physical payload type for column ${origin.column.columnName}")
+        val physical = rows.singleOrNull()?.let(Spec11InlineTypes::parsePhysical)
+        if (physical == null || !Spec11InlineTypes.samePhysical(origin.type, physical)) {
+            invalid("unsupported physical payload type for column $name")
         }
     }
 
-    private fun extract(field: Field<*>, name: String): Field<*> = DSL.field("struct_extract({0}, {1})", field, DSL.inline(name))
+    private fun extract(field: Field<*>, name: String): Field<*> =
+        DSL.field("struct_extract({0}, {1})", field, DSL.inline(name))
+
     private fun cast(field: Field<*>, type: InlinedTypeNode): Field<*> =
         DSL.field("CAST({0} AS {1})", field, DSL.sql(Spec11InlineTypes.physicalSql(type)))
 
     private fun invalid(detail: String): Nothing = throw DucklakeInvalidOperationException("Final-1.1 $detail")
 
     companion object {
-        private val CONTAINERS = setOf("struct", "list", "map")
         private const val MAX_PROJECTION_LENGTH = 1_048_576
     }
 }

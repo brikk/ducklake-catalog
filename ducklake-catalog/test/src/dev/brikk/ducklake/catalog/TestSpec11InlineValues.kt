@@ -18,28 +18,28 @@ import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import java.time.LocalDate
 
-class TestSpec11PostgresValues {
+class TestSpec11InlineValues {
     private fun leaf(type: String) = InlinedTypeNode(type, "v")
-    private fun decode(raw: Any?, type: String) = Spec11PostgresValues.decode(raw, leaf(type))
+    private fun decode(raw: Any?, type: String) = Spec11InlineValues.decode(raw, leaf(type))
 
     @Test
     fun strictStructTextIsByNameCompleteAndDuplicateFree() {
         val type = InlinedTypeNode("struct", "s", listOf(InlinedTypeNode("int32", "a"), InlinedTypeNode("varchar", "b")))
-        assertThat(Spec11PostgresValues.decode("{'B':'NULL','A':1}", type)).isEqualTo(linkedMapOf("a" to 1, "b" to "NULL"))
+        assertThat(Spec11InlineValues.decode("{'B':'NULL','A':1}", type)).isEqualTo(linkedMapOf("a" to 1, "b" to "NULL"))
         for (text in listOf("{}", "{'a':1}", "{'a':1,'b':NULL,'a':2}", "{'a':1,'A':2,'b':NULL}", "{'a':1,'b':NULL,'extra':9}")) {
-            assertThatThrownBy { Spec11PostgresValues.decode(text, type) }.isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            assertThatThrownBy { Spec11InlineValues.decode(text, type) }.isInstanceOf(DucklakeCatalogCorruptionException::class.java)
         }
     }
 
     @Test
     fun duplicateAndNullMapKeysCannotDisappearDuringDecodeOrDecimalNormalization() {
         val map = InlinedTypeNode("map", "m", listOf(leaf("varchar"), leaf("int32")))
-        assertThat(Spec11PostgresValues.decode("{'NULL'=1}", map)).isEqualTo(mapOf("NULL" to 1))
+        assertThat(Spec11InlineValues.decode("{'NULL'=1}", map)).isEqualTo(mapOf("NULL" to 1))
         for (text in listOf("{NULL=1}", "{x=1,x=2}")) {
-            assertThatThrownBy { Spec11PostgresValues.decode(text, map) }.isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            assertThatThrownBy { Spec11InlineValues.decode(text, map) }.isInstanceOf(DucklakeCatalogCorruptionException::class.java)
         }
         val decimal = InlinedTypeNode("map", "m", listOf(leaf("decimal(4,2)"), leaf("int32")))
-        assertThatThrownBy { Spec11PostgresValues.decode("{1.0=1,1.00=2}", decimal) }.isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy { Spec11InlineValues.decode("{1.0=1,1.00=2}", decimal) }.isInstanceOf(DucklakeCatalogCorruptionException::class.java)
     }
 
     @Test
@@ -96,10 +96,10 @@ class TestSpec11PostgresValues {
 
     @Test
     fun valueAndNodeBudgetsRejectRatherThanTruncate() {
-        assertThatThrownBy { decode("x".repeat(Spec11PostgresValues.MAX_BYTES + 1), "varchar") }
+        assertThatThrownBy { decode("x".repeat(Spec11InlineValues.MAX_BYTES + 1), "varchar") }
             .isInstanceOf(DucklakeInvalidOperationException::class.java)
         val list = InlinedTypeNode("list", "l", listOf(leaf("int32")))
-        assertThatThrownBy { Spec11PostgresValues.decode(List(65537) { "0" }.joinToString(",", "[", "]"), list) }
+        assertThatThrownBy { Spec11InlineValues.decode(List(65537) { "0" }.joinToString(",", "[", "]"), list) }
             .isInstanceOf(DucklakeInvalidOperationException::class.java)
     }
 

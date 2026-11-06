@@ -18,38 +18,50 @@ import java.util.Locale
 /** Snapshot-local field identities, independent of names and physical STRUCT ordering. */
 internal class Spec11InlineSchema(columns: List<DucklakeColumn>) {
     data class Node(val column: DucklakeColumn, val children: List<Node>) {
-        val type: InlinedTypeNode = InlinedTypeNode(column.columnType.trim().lowercase(Locale.ROOT), column.columnName, children.map { it.type })
+        val type: InlinedTypeNode = InlinedTypeNode(
+            column.columnType.trim().lowercase(Locale.ROOT), column.columnName, children.map { it.type },
+        )
     }
 
     val roots: Map<Long, Node>
     val byId: Map<Long, Node>
 
     init {
-        if (columns.size > Spec11InlineTypes.MAX_NODES) corrupt("column count exceeds the qualification budget")
+        if (columns.size > Spec11InlineTypes.MAX_NODES) corrupt("column count exceeds the node budget")
         val columnsById = columns.associateBy { it.columnId }
         if (columnsById.size != columns.size) corrupt("duplicate column IDs")
         if (columns.map { it.tableId }.distinct().size > 1) corrupt("columns from multiple tables")
-        columns.forEach { if (it.parentColumn != null && it.parentColumn !in columnsById) corrupt("missing column parent ${it.parentColumn}") }
+        columns.firstOrNull { it.parentColumn != null && it.parentColumn !in columnsById }
+            ?.let { corrupt("missing column parent ${it.parentColumn}") }
         val children = columns.groupBy { it.parentColumn }
-        if (children[null].orEmpty().map { Spec11InlineTypes.identifierKey(it.columnName) }.distinct().size != children[null].orEmpty().size) {
-            corrupt("ambiguous top-level names")
-        }
+        if (!uniqueNames(children[null].orEmpty())) corrupt("ambiguous top-level names")
+        val builder = TreeBuilder(children)
+        roots = children[null].orEmpty().associate { it.columnId to builder.build(it, 0) }
+        if (builder.nodes.size != columns.size) corrupt("cycle in column parentage")
+        byId = builder.nodes
+    }
+
+    private class TreeBuilder(private val children: Map<Long?, List<DucklakeColumn>>) {
         val nodes = mutableMapOf<Long, Node>()
-        val visiting = mutableSetOf<Long>()
+        private val visiting = mutableSetOf<Long>()
+
         fun build(column: DucklakeColumn, depth: Int): Node {
-            if (depth > Spec11InlineTypes.MAX_DEPTH) corrupt("column depth exceeds the qualification budget")
+            if (depth > Spec11InlineTypes.MAX_DEPTH) corrupt("column depth exceeds the depth budget")
             if (!visiting.add(column.columnId)) corrupt("cycle in column parentage")
             val nested = children[column.columnId].orEmpty().sortedWith(compareBy({ it.columnOrder }, { it.columnId }))
-            if (nested.map { Spec11InlineTypes.identifierKey(it.columnName) }.distinct().size != nested.size) corrupt("ambiguous sibling names")
+            if (!uniqueNames(nested)) corrupt("ambiguous sibling names")
             val node = Node(column, nested.map { build(it, depth + 1) })
             nodes[column.columnId] = node
             visiting.remove(column.columnId)
             return node
         }
-        roots = children[null].orEmpty().associate { it.columnId to build(it, 0) }
-        if (nodes.size != columns.size) corrupt("cycle in column parentage")
-        byId = nodes
     }
 
-    private fun corrupt(detail: String): Nothing = throw DucklakeCatalogCorruptionException("Invalid final-1.1 inline schema: $detail")
+    private companion object {
+        fun uniqueNames(columns: List<DucklakeColumn>): Boolean =
+            columns.map { Spec11InlineTypes.identifierKey(it.columnName) }.distinct().size == columns.size
+
+        fun corrupt(detail: String): Nothing =
+            throw DucklakeCatalogCorruptionException("Invalid final-1.1 inline schema: $detail")
+    }
 }

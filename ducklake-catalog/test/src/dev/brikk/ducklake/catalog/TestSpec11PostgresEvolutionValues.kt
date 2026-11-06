@@ -58,7 +58,7 @@ class TestSpec11PostgresEvolutionValues {
         val value = linkedMapOf("quote'\\field" to "NULL 'é'\\\u0000", "b" to byteArrayOf(0, 0x5c, 0xff.toByte()),
             "j" to "{\"x\":null}", "bc" to LocalDate.of(0, 1, 1), "n" to null)
         val text = Spec11PostgresText().encode(value, type)
-        val decoded = Spec11PostgresValues.decode(text, type) as Map<*, *>
+        val decoded = Spec11InlineValues.decode(text, type) as Map<*, *>
         assertThat(decoded["quote'\\field"]).isEqualTo(value["quote'\\field"])
         assertThat(decoded["b"] as ByteArray).containsExactly(0, 0x5c, 0xff.toByte())
         assertThat(decoded["j"]).isEqualTo(value["j"])
@@ -67,7 +67,7 @@ class TestSpec11PostgresEvolutionValues {
         val sqlText = "CAST('literal; DROP TABLE t' AS VARCHAR)"
         val mapType = InlinedTypeNode("map", "m", listOf(InlinedTypeNode("varchar", "key"), InlinedTypeNode("varchar", "value")))
         val encoded = Spec11PostgresText().encode(mapOf(sqlText to sqlText), mapType)
-        assertThat(Spec11PostgresValues.decode(encoded, mapType)).isEqualTo(mapOf(sqlText to sqlText))
+        assertThat(Spec11InlineValues.decode(encoded, mapType)).isEqualTo(mapOf(sqlText to sqlText))
     }
 
     @Test
@@ -123,7 +123,7 @@ class TestSpec11PostgresEvolutionValues {
         val target = Spec11InlineSchema(listOf(column(1, "v", "timestamp_ns")))
         val plan = Spec11PostgresEvolution(context(), source).plan(source.roots[1], target.roots.getValue(1))
         assertThatThrownBy { plan.apply(LocalDate.of(3000, 1, 1)) }.isInstanceOf(DucklakeInvalidOperationException::class.java)
-            .hasMessageContaining("qualified target domain")
+            .hasMessageContaining("does not fit the target domain")
     }
 
     @Test
@@ -131,7 +131,7 @@ class TestSpec11PostgresEvolutionValues {
         for ((key, text) in listOf("blob" to "{'\\\\x00'=1,'\\\\x00'=2}", "float64" to "{0.0=1,-0.0=2}",
             "interval" to "{'1 month'=1,'30 days'=2}")) {
             val type = InlinedTypeNode("map", "m", listOf(InlinedTypeNode(key, "key"), InlinedTypeNode("int32", "value")))
-            assertThatThrownBy { Spec11PostgresValues.decode(text, type) }.isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            assertThatThrownBy { Spec11InlineValues.decode(text, type) }.isInstanceOf(DucklakeCatalogCorruptionException::class.java)
                 .hasRootCauseMessage("duplicate normalized MAP key")
         }
     }
@@ -168,7 +168,7 @@ class TestSpec11PostgresEvolutionValues {
                 c.prepareStatement("SELECT CAST(CAST(? AS $sqlType) AS ${if (single) "FLOAT" else "DOUBLE"})").use { statement ->
                     for (text in values) {
                         statement.setString(1, text)
-                        val value = Spec11PostgresValues.decode(text, InlinedTypeNode(source, "v")) as Number
+                        val value = Spec11InlineValues.decode(text, InlinedTypeNode(source, "v")) as Number
                         val converted = Spec11PostgresNumericCasts.floating(value, source, single)
                         statement.executeQuery().use { result ->
                             check(result.next())

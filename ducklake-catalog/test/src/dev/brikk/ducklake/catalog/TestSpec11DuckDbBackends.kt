@@ -285,7 +285,7 @@ internal class TestSpec11DuckDbBackends {
                     f.metadata("UPDATE ducklake_metadata SET value='$version' WHERE key='version'")
                     f.reader().use { c -> read(c) {
                         assertThatThrownBy { c.currentSnapshotId }.isInstanceOf(DucklakeInvalidOperationException::class.java)
-                            .hasMessageContaining("cannot qualify catalog version")
+                            .hasMessageContaining("does not support catalog version")
                         assertThatThrownBy { c.readMetadata().getReadMetadataCapabilities() }
                             .isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining("only for final 1.1")
                     } }

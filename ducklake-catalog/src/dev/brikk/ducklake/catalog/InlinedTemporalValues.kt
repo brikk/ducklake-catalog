@@ -31,8 +31,10 @@ internal object InlinedTemporalValues {
     private val NONFINITE = setOf("infinity", "+infinity", "-infinity")
     private val CLOCK = Regex("([+-]?)([0-9]+):([0-9]{2}):([0-9]{2})(?:\\.([0-9]{1,6}))?")
     private val UNITS = mapOf(
-        "year" to Pair(0, 12L), "years" to Pair(0, 12L), "yr" to Pair(0, 12L), "yrs" to Pair(0, 12L), "y" to Pair(0, 12L),
-        "month" to Pair(0, 1L), "months" to Pair(0, 1L), "mon" to Pair(0, 1L), "mons" to Pair(0, 1L), "mo" to Pair(0, 1L),
+        "year" to Pair(0, 12L), "years" to Pair(0, 12L), "yr" to Pair(0, 12L), "yrs" to Pair(0, 12L),
+        "y" to Pair(0, 12L),
+        "month" to Pair(0, 1L), "months" to Pair(0, 1L), "mon" to Pair(0, 1L), "mons" to Pair(0, 1L),
+        "mo" to Pair(0, 1L),
         "day" to Pair(1, 1L), "days" to Pair(1, 1L), "d" to Pair(1, 1L),
         "hour" to Pair(2, 3_600_000_000L), "hours" to Pair(2, 3_600_000_000L), "h" to Pair(2, 3_600_000_000L),
         "minute" to Pair(2, 60_000_000L), "minutes" to Pair(2, 60_000_000L), "min" to Pair(2, 60_000_000L),
@@ -42,15 +44,19 @@ internal object InlinedTemporalValues {
         "millisecond" to Pair(2, 1_000L), "milliseconds" to Pair(2, 1_000L), "ms" to Pair(2, 1_000L),
         "microsecond" to Pair(2, 1L), "microseconds" to Pair(2, 1L), "us" to Pair(2, 1L),
     )
-    private val UNIT = Regex("([+-]?[0-9]+)\\s*(" + UNITS.keys.sortedByDescending { it.length }.joinToString("|") + ")\\b",
-        RegexOption.IGNORE_CASE)
+    private val UNIT = Regex(
+        "([+-]?[0-9]+)\\s*(" + UNITS.keys.sortedByDescending { it.length }.joinToString("|") + ")\\b",
+        RegexOption.IGNORE_CASE,
+    )
 
     fun date(text: String): LocalDate {
         val value = finite(text, "DATE")
         val match = DATE.matchEntire(value) ?: throw IllegalArgumentException("invalid native date")
         val year = BigInteger(match.groupValues[1])
         val signedYear = if (match.groupValues[4].isEmpty()) year else BigInteger.ONE.subtract(year)
-        if (signedYear.abs() > BigInteger.valueOf(999999999L)) unsupported("DATE year is outside the Java calendar range")
+        if (signedYear.abs() > BigInteger.valueOf(999999999L)) {
+            unsupported("DATE year is outside the Java calendar range")
+        }
         return LocalDate.of(signedYear.intValueExact(), match.groupValues[2].toInt(), match.groupValues[3].toInt())
     }
 
@@ -96,7 +102,9 @@ internal object InlinedTemporalValues {
         val minutes = if (digits.length >= 4) digits.substring(2, 4).toInt() else 0
         val seconds = if (digits.length == 6) digits.substring(4, 6).toInt() else 0
         require(minutes < 60 && seconds < 60) { "invalid offset minutes/seconds" }
-        if (hours > 18 || (hours == 18 && minutes + seconds != 0)) unsupported("temporal offset is outside the Java ZoneOffset range")
+        if (hours > 18 || (hours == 18 && minutes + seconds != 0)) {
+            unsupported("temporal offset is outside the Java ZoneOffset range")
+        }
         return prefix to ZoneOffset.ofHoursMinutesSeconds(sign * hours, sign * minutes, sign * seconds)
     }
 
@@ -114,7 +122,7 @@ internal object InlinedTemporalValues {
                 require(value.substring(clock.range.last + 1).isBlank()) { "trailing interval text" }
                 position = value.length
             } else {
-                val unit = UNIT.matchAt(value, position) ?: throw IllegalArgumentException("invalid interval token at $position")
+                val unit = requireNotNull(UNIT.matchAt(value, position)) { "invalid interval token at $position" }
                 val (part, multiplier) = UNITS.getValue(unit.groupValues[2].lowercase(Locale.ROOT))
                 parts[part] += BigInteger(unit.groupValues[1]).multiply(BigInteger.valueOf(multiplier))
                 position = unit.range.last + 1
@@ -122,7 +130,8 @@ internal object InlinedTemporalValues {
             }
         }
         // Native interval_t stores int32 months/days and int64 micros. Never wrap or normalize away components.
-        return DucklakeInterval(parts[0].intValueExact().toLong(), parts[1].intValueExact().toLong(), parts[2].longValueExact())
+        val (months, days, micros) = parts
+        return DucklakeInterval(months.intValueExact().toLong(), days.intValueExact().toLong(), micros.longValueExact())
     }
 
     private fun clockMicros(clock: MatchResult): BigInteger {
@@ -139,7 +148,7 @@ internal object InlinedTemporalValues {
     private fun finite(text: String, type: String): String {
         require(text.length <= MAX_TEXT_LENGTH) { "temporal text exceeds the representation budget" }
         val value = text.trim()
-        if (value.lowercase(Locale.ROOT) in NONFINITE) unsupported("non-finite $type is not qualified as a Java temporal value")
+        if (value.lowercase(Locale.ROOT) in NONFINITE) unsupported("non-finite $type has no Java temporal value")
         return value
     }
 

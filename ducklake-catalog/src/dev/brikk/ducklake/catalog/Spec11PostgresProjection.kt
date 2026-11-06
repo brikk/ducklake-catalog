@@ -13,15 +13,20 @@
  */
 package dev.brikk.ducklake.catalog
 
+import dev.brikk.ducklake.catalog.InlinedDataTables.PostgresStorage
 import org.jooq.DSLContext
 import org.jooq.Field
 import org.jooq.impl.DSL
+import org.jooq.impl.SQLDataType
 
 /** Validate native physical storage, then evolve decoded values by stable field identity. */
 internal class Spec11PostgresProjection(
-    private val ctx: DSLContext, private val source: Spec11InlineSchema, private val target: Spec11InlineSchema,
+    private val ctx: DSLContext,
+    private val source: Spec11InlineSchema,
+    private val target: Spec11InlineSchema,
 ) {
-    fun plan(table: String, ids: List<Long>): Map<Long, Spec11InlineProjection.Projection> = ids.distinct().associateWith { projection(table, it) }
+    fun plan(table: String, ids: List<Long>): Map<Long, Spec11InlineProjection.Projection> =
+        ids.distinct().associateWith { projection(table, it) }
 
     private fun projection(table: String, id: Long): Spec11InlineProjection.Projection {
         val destination = target.roots[id] ?: invalid("unknown requested field $id")
@@ -30,110 +35,127 @@ internal class Spec11PostgresProjection(
         if (origin == null && id in source.byId) invalid("field identity moved between parents")
         if (origin != null) supportedType(origin.type)
         val plan = Spec11PostgresEvolution(ctx, source).plan(origin, destination)
-        val storage = origin?.let { physical(ctx, table, it) }
-        val field = if (origin == null) DSL.inline(null as Any?) else selectValue(origin, storage!!)
+        val field = if (origin == null) DSL.inline(null as Any?) else selectValue(origin, physical(table, origin))
         val values = Values(origin, destination, plan)
-        return Spec11InlineProjection.Projection(field, destination.type, Spec11InlineTypes.requiresText(destination.type), values::apply, values::page)
+        val losslessText = Spec11InlineTypes.requiresText(destination.type)
+        return Spec11InlineProjection.Projection(field, destination.type, losslessText, values::apply, values::page)
     }
 
     private class Values(
-        private val origin: Spec11InlineSchema.Node?, private val destination: Spec11InlineSchema.Node,
+        private val origin: Spec11InlineSchema.Node?,
+        private val destination: Spec11InlineSchema.Node,
         private val plan: Spec11PostgresEvolution.Plan,
     ) {
-        fun page(raw: Any?, maximumDefaultBytes: Int): Any? = plan.applyPage(origin?.let { Spec11PostgresValues.decode(raw, it.type) }, maximumDefaultBytes)
+        fun page(raw: Any?, maximumDefaultBytes: Int): Any? = plan.applyPage(decodeOrigin(raw), maximumDefaultBytes)
 
         fun apply(raw: Any?, decode: Boolean): Any? {
-            val old = origin?.let { Spec11PostgresValues.decode(raw, it.type) }
-            val value = plan.apply(old)
+            val value = plan.apply(decodeOrigin(raw))
+            val type = destination.type
             return when {
                 decode -> value
                 value == null -> null
                 plan.unchanged -> raw
-                destination.type.type in TEXT || Spec11InlineTypes.requiresText(destination.type) -> Spec11PostgresText().encode(value, destination.type)
-                else -> storageValue(value, destination.type)
+                storage(type.type) == PostgresStorage.TEXT || Spec11InlineTypes.requiresText(type) ->
+                    Spec11PostgresText().encode(value, type)
+                else -> storageValue(value, type.type)
             }
         }
+
+        private fun decodeOrigin(raw: Any?): Any? = origin?.let { Spec11InlineValues.decode(raw, it.type) }
     }
 
-    private fun selectValue(origin: Spec11InlineSchema.Node, storage: String): Field<*> {
+    private fun selectValue(origin: Spec11InlineSchema.Node, storage: PostgresStorage?): Field<*> {
         val raw = DSL.field(DSL.quotedName(origin.column.columnName))
         return when {
-            storage == "bytea" || storage == "character varying" ->
-                DSL.field("substring({0} from 1 for {1})", raw, DSL.inline(Spec11PostgresValues.MAX_BYTES + 1))
-            Spec11InlineTypes.requiresText(origin.type) -> DSL.cast(raw, org.jooq.impl.SQLDataType.VARCHAR)
+            storage == PostgresStorage.BYTES || storage == PostgresStorage.TEXT ->
+                substring(raw, Spec11InlineValues.MAX_BYTES)
+            Spec11InlineTypes.requiresText(origin.type) -> DSL.cast(raw, SQLDataType.VARCHAR)
             else -> raw
         }
     }
 
-    private fun physical(ctx: DSLContext, table: String, origin: Spec11InlineSchema.Node): String {
+    private fun physical(table: String, origin: Spec11InlineSchema.Node): PostgresStorage? {
+        val name = origin.column.columnName
+        val row = physicalColumns(table, name).singleOrNull()
+            ?: invalid("missing/ambiguous physical payload column $name")
+        val storage = storage(origin.type.type)
+        if (row.domain != null) invalid("domain-typed PostgreSQL inline storage is not supported")
+        if (row.dataType != dataType(origin.type.type)) invalid("mismatched PostgreSQL physical payload type for $name")
+        if (storage == PostgresStorage.TEXT && row.maximumLength != null) {
+            invalid("bounded VARCHAR is not native PostgreSQL inline storage")
+        }
+        if (storage in MICROSECOND_STORAGE && row.datetimePrecision != 6) invalid("temporal storage precision mismatch")
+        val decimal = DucklakeTypeNames.parseDecimal(origin.type.type)
+        if (decimal != null && (row.precision != decimal.precision || row.scale != decimal.scale)) {
+            invalid("decimal storage precision/scale mismatch")
+        }
+        return storage
+    }
+
+    private fun physicalColumns(table: String, column: String): List<PhysicalColumn> {
         val columns = DSL.table(DSL.sql("information_schema.columns")).`as`("p")
         fun text(name: String) = DSL.field(DSL.name("p", name), String::class.java)
         fun number(name: String) = DSL.field(DSL.name("p", name), Int::class.javaObjectType)
-        val rows = ctx.select(text("data_type"), number("numeric_precision"), number("numeric_scale"), number("datetime_precision"),
-            number("character_maximum_length"), text("domain_name")).from(columns)
+        return ctx.select(
+            text("data_type"), number("numeric_precision"), number("numeric_scale"), number("datetime_precision"),
+            number("character_maximum_length"), text("domain_name"),
+        ).from(columns)
             .where(text("table_catalog").eq(DSL.field("current_database()", String::class.java)))
             .and(text("table_schema").eq(DSL.field("current_schema()", String::class.java)))
-            .and(text("table_name").eq(table)).and(text("column_name").eq(origin.column.columnName))
-            .and(number("ordinal_position").ge(4)).limit(2).fetch()
-        val row = rows.singleOrNull() ?: invalid("missing/ambiguous physical payload column ${origin.column.columnName}")
-        val expected = storageType(origin.type.type)
-        if (row.value6() != null) invalid("domain-typed PostgreSQL inline storage is not qualified")
-        if (row.value1() != expected) invalid("mismatched PostgreSQL physical payload type for ${origin.column.columnName}")
-        if (expected == "character varying" && row.value5() != null) invalid("bounded VARCHAR is not native PostgreSQL inline storage")
-        if (expected in setOf("time without time zone", "time with time zone", "interval") && row.value4() != 6) invalid("temporal storage precision mismatch")
-        if (expected == "numeric") {
-            val decimal = Regex("decimal\\(\\s*([0-9]+)\\s*,\\s*([0-9]+)\\s*\\)").matchEntire(origin.type.type)!!
-            if (row.value2() != decimal.groupValues[1].toInt() || row.value3() != decimal.groupValues[2].toInt()) {
-                invalid("decimal storage precision/scale mismatch")
-            }
-        }
-        return expected
+            .and(text("table_name").eq(table)).and(text("column_name").eq(column))
+            .and(number("ordinal_position").ge(InlinedDataTables.FIRST_PAYLOAD_ORDINAL))
+            .limit(2)
+            .fetch { PhysicalColumn(it.value1(), it.value2(), it.value3(), it.value4(), it.value5(), it.value6()) }
     }
+
+    private data class PhysicalColumn(
+        val dataType: String?,
+        val precision: Int?,
+        val scale: Int?,
+        val datetimePrecision: Int?,
+        val maximumLength: Int?,
+        val domain: String?,
+    )
 
     private fun supportedType(type: InlinedTypeNode) {
         Spec11InlineTypes.validate(type)
-        if (Spec11InlineTypes.identifierKey(type.name).startsWith("_ducklake_")) invalid("reserved metadata payload name")
-        fun visit(node: InlinedTypeNode) {
-            if (node.type == "map" && node.children[0].type in setOf("struct", "list", "map")) {
-                invalid("composite MAP keys have no qualified Java equality contract")
-            }
-            node.children.forEach(::visit)
+        if (Spec11InlineTypes.isReservedName(type.name)) invalid("reserved metadata payload name")
+        if (Spec11InlineTypes.hasCompositeMapKey(type)) {
+            invalid("composite MAP keys have no Java equality that matches DuckDB")
         }
-        visit(type)
     }
 
     companion object {
-        private val TEXT = setOf("struct", "list", "map", "date", "time_ns", "timestamp", "timestamp_us", "timestamp_s", "timestamp_ms",
-            "timestamp_ns", "timestamptz", "timestamptz_ns", "uint64", "int128", "uint128")
+        private val MICROSECOND_STORAGE = setOf(PostgresStorage.TIME, PostgresStorage.TIMETZ, PostgresStorage.INTERVAL)
 
         /** Bound the physical representation without changing the evolution transform's bytea/text contract. */
         fun boundedPageField(field: Field<*>, origin: Spec11InlineSchema.Node?, maximum: Int): Field<*> {
             if (origin == null) return field // Missing fields are decoded by the already-validated literal plan.
-            val variable = storageType(origin.type.type) in setOf("character varying", "bytea") || Spec11InlineTypes.requiresText(origin.type)
-            return if (variable) DSL.field("substring({0} from 1 for {1})", field, DSL.inline(maximum + 1)) else field
+            val storage = storage(origin.type.type)
+            val variable = storage == PostgresStorage.TEXT || storage == PostgresStorage.BYTES ||
+                Spec11InlineTypes.requiresText(origin.type)
+            return if (variable) substring(field, maximum) else field
         }
-        private fun storageType(type: String): String = when {
-            type in TEXT -> "character varying"
-            type in setOf("varchar", "blob", "json") -> "bytea"
-            type in setOf("int8", "int16") -> "smallint"
-            type in setOf("int32", "uint8", "uint16", "null") -> "integer"
-            type in setOf("int64", "uint32") -> "bigint"
-            type == "boolean" -> "boolean"
-            type == "float32" -> "real"
-            type == "float64" -> "double precision"
-            type.startsWith("decimal") -> "numeric"
-            type == "time" -> "time without time zone"
-            type == "timetz" -> "time with time zone"
-            else -> type
+
+        private fun substring(field: Field<*>, maximum: Int): Field<*> =
+            DSL.field("substring({0} from 1 for {1})", field, DSL.inline(maximum + 1))
+
+        private fun storage(type: String): PostgresStorage? = InlinedDataTables.postgresStorage(type)
+
+        /** The `information_schema.columns.data_type` PostgreSQL reports for the inline column. */
+        private fun dataType(type: String): String = when {
+            DucklakeTypeNames.parseDecimal(type) != null -> "numeric"
+            else -> storage(type)?.dataType ?: type
         }
-        private fun storageValue(value: Any?, type: InlinedTypeNode): Any? = when {
-            value == null -> null
-            type.type in setOf("varchar", "json") -> (value as String).toByteArray(Charsets.UTF_8)
-            type.type in setOf("int8", "int16") -> (value as Number).toShort()
-            type.type in setOf("int32", "uint8", "uint16") -> (value as Number).toInt()
-            type.type in setOf("int128", "uint128", "uint64") -> value.toString()
+
+        private fun storageValue(value: Any, type: String): Any = when (storage(type)) {
+            PostgresStorage.BYTES -> if (value is String) value.toByteArray(Charsets.UTF_8) else value
+            PostgresStorage.SMALLINT -> (value as Number).toShort()
+            PostgresStorage.INTEGER -> (value as Number).toInt()
             else -> value
         }
-        private fun invalid(message: String): Nothing = throw DucklakeInvalidOperationException("Final-1.1 PostgreSQL $message")
+
+        private fun invalid(message: String): Nothing =
+            throw DucklakeInvalidOperationException("Final-1.1 PostgreSQL $message")
     }
 }

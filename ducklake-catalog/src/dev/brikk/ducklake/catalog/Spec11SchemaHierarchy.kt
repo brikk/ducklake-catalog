@@ -24,18 +24,25 @@ internal class Spec11SchemaHierarchy(rows: List<DucklakeSchemaMetadata>, private
     init {
         if (rows.size > MAX_NODES) invalid("schema node budget exceeded")
         if (byId.size != rows.size) corrupt("duplicate schema identity")
-        if (rows.map { it.parentSchemaId to key(it.schema.schemaName) }.distinct().size != rows.size) corrupt("ambiguous sibling schema names")
-        rows.forEach { row ->
-            requireIdentity(row.schema.schemaId)
-            row.parentSchemaId?.let(::requireIdentity)
-            if (row.schema.schemaName.isEmpty()) corrupt("empty schema name")
-            if (row.parentSchemaId != null && row.parentSchemaId !in byId) corrupt("missing parent schema ${row.parentSchemaId}")
+        if (rows.map { it.parentSchemaId to key(it.schema.schemaName) }.distinct().size != rows.size) {
+            corrupt("ambiguous sibling schema names")
         }
+        rows.forEach(::requireValidRow)
         rows.forEach { resolve(it.schema.schemaId) }
     }
 
+    private fun requireValidRow(row: DucklakeSchemaMetadata) {
+        requireIdentity(row.schema.schemaId)
+        row.parentSchemaId?.let(::requireIdentity)
+        if (row.schema.schemaName.isEmpty()) corrupt("empty schema name")
+        val parent = row.parentSchemaId
+        if (parent != null && parent !in byId) corrupt("missing parent schema $parent")
+    }
+
     fun all(): List<DucklakeQualifiedSchema> = byId.keys.sorted().map { resolved.getValue(it) }
+
     fun get(id: Long): DucklakeQualifiedSchema? = resolved[id]
+
     fun find(components: List<String>): DucklakeQualifiedSchema? {
         validateComponents(components)
         val keys = components.map(::key)
@@ -44,6 +51,16 @@ internal class Spec11SchemaHierarchy(rows: List<DucklakeSchemaMetadata>, private
 
     private fun resolve(id: Long): DucklakeQualifiedSchema {
         resolved[id]?.let { return it }
+        val ordered = ancestry(id).asReversed()
+        if (ordered.sumOf { it.schema.schemaName.length } > MAX_TEXT) invalid("qualified name budget exceeded")
+        val row = byId.getValue(id)
+        val path = path(row.schema.path, row.schema.pathIsRelative, root)
+        val ids = ordered.map { it.schema.schemaId }
+        return DucklakeQualifiedSchema(row, ids, ordered.map { it.schema.schemaName }, path).also { resolved[id] = it }
+    }
+
+    /** [id] and its ancestors, nearest first. */
+    private fun ancestry(id: Long): List<DucklakeSchemaMetadata> {
         val chain = mutableListOf<DucklakeSchemaMetadata>()
         val seen = mutableSetOf<Long>()
         var current: Long? = id
@@ -54,20 +71,19 @@ internal class Spec11SchemaHierarchy(rows: List<DucklakeSchemaMetadata>, private
             chain.add(row)
             current = row.parentSchemaId
         }
-        val ordered = chain.asReversed()
-        if (ordered.sumOf { it.schema.schemaName.length } > MAX_TEXT) invalid("qualified name budget exceeded")
-        val row = byId.getValue(id)
-        return DucklakeQualifiedSchema(row, ordered.map { it.schema.schemaId }, ordered.map { it.schema.schemaName },
-            path(row.schema.path, row.schema.pathIsRelative, root)).also { resolved[id] = it }
+        return chain
     }
 
     companion object {
         const val MAX_NODES = 4096
         const val MAX_DEPTH = 64
         const val MAX_TEXT = 16384
+
         fun key(name: String): String = Spec11InlineTypes.identifierKey(name)
+
         fun validateComponents(parts: List<String>) {
-            require(parts.isNotEmpty() && parts.size <= MAX_DEPTH && parts.all { it.isNotEmpty() } && parts.sumOf { it.length } <= MAX_TEXT) {
+            val withinBudget = parts.size <= MAX_DEPTH && parts.sumOf { it.length } <= MAX_TEXT
+            require(parts.isNotEmpty() && withinBudget && parts.all { it.isNotEmpty() }) {
                 "Schema components exceed the name/depth budget or contain an empty identifier"
             }
         }
@@ -79,14 +95,24 @@ internal class Spec11SchemaHierarchy(rows: List<DucklakeSchemaMetadata>, private
             if (relative == null) corrupt("missing path_is_relative for non-NULL path")
             return checkedText(if (relative) base?.let { it + path } else path)
         }
-        fun checkedText(text: String?): String? = text?.also { if (it.length > MAX_TEXT) invalid("path/text budget exceeded") }
+
+        fun checkedText(text: String?): String? =
+            text?.also { if (it.length > MAX_TEXT) invalid("path/text budget exceeded") }
+
         fun decodedPath(bytes: ByteArray): String = try {
             Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString().also(::checkedText)
         } catch (e: CharacterCodingException) {
             throw DucklakeCatalogCorruptionException("Final-1.1 hierarchy: invalid UTF-8 path bytes", e)
         }
-        fun requireIdentity(id: Long) { if (id < 0) corrupt("negative hierarchy identity") }
-        fun invalid(message: String): Nothing = throw DucklakeInvalidOperationException("Final-1.1 hierarchy: $message")
-        fun corrupt(message: String): Nothing = throw DucklakeCatalogCorruptionException("Final-1.1 hierarchy: $message")
+
+        fun requireIdentity(id: Long) {
+            if (id < 0) corrupt("negative hierarchy identity")
+        }
+
+        fun invalid(message: String): Nothing =
+            throw DucklakeInvalidOperationException("Final-1.1 hierarchy: $message")
+
+        fun corrupt(message: String): Nothing =
+            throw DucklakeCatalogCorruptionException("Final-1.1 hierarchy: $message")
     }
 }

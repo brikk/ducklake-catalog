@@ -47,6 +47,45 @@ object DucklakeTypeNames {
         "struct", "map", "list",
     )
 
+    internal val NESTED_TYPES: Set<String> = setOf("struct", "list", "map")
+
+    internal val FLOATING_TYPES: Set<String> = setOf("float32", "float64")
+
+    internal val SIGNED_INTEGER_BITS: Map<String, Int> =
+        mapOf("int8" to 8, "int16" to 16, "int32" to 32, "int64" to 64, "int128" to 128)
+
+    internal val UNSIGNED_INTEGER_BITS: Map<String, Int> =
+        mapOf("uint8" to 8, "uint16" to 16, "uint32" to 32, "uint64" to 64, "uint128" to 128)
+
+    /** Ticks per second of each timestamp type without a time zone; `timestamp_us` is an alias of `timestamp`. */
+    internal val LOCAL_TIMESTAMP_UNITS: Map<String, Long> = mapOf(
+        "timestamp_s" to 1L, "timestamp_ms" to 1_000L, "timestamp" to 1_000_000L, "timestamp_us" to 1_000_000L,
+        "timestamp_ns" to 1_000_000_000L,
+    )
+
+    internal val ZONED_TIMESTAMP_UNITS: Map<String, Long> =
+        mapOf("timestamptz" to 1_000_000L, "timestamptz_ns" to 1_000_000_000L)
+
+    internal val TIMESTAMP_UNITS: Map<String, Long> = LOCAL_TIMESTAMP_UNITS + ZONED_TIMESTAMP_UNITS
+
+    /** Types whose values carry a UTC offset. */
+    internal val ZONED_TYPES: Set<String> = ZONED_TIMESTAMP_UNITS.keys + "timetz"
+
+    /** Dates, times of day and timestamps; `interval` is a duration and not included. */
+    internal val TEMPORAL_TYPES: Set<String> = setOf("date", "time", "time_ns", "timetz") + TIMESTAMP_UNITS.keys
+
+    internal fun isNested(type: String): Boolean = type in NESTED_TYPES
+
+    /**
+     * Precision and scale of a stored `decimal(p,s)` with one- or two-digit components, or null for
+     * any other type. Unlike [canonical], this does not accept user spellings.
+     */
+    internal fun parseDecimal(type: String): DecimalType? = STORED_DECIMAL.matchEntire(type)?.let {
+        DecimalType(it.groupValues[1].toInt(), it.groupValues[2].toInt())
+    }
+
+    private val STORED_DECIMAL = Regex("decimal\\(\\s*([0-9]{1,2})\\s*,\\s*([0-9]{1,2})\\s*\\)")
+
     private val DECIMAL = Regex("decimal\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)")
     private const val DECIMAL_MAX_WIDTH = 38
 
@@ -62,7 +101,8 @@ object DucklakeTypeNames {
             lower.startsWith("decimal") -> canonicalDecimal(type, trimmed)
             else -> throw DucklakeInvalidOperationException(
                 "Invalid DuckLake type '$type' — not a DuckLake type name (DuckDB would fail to load the catalog: " +
-                    "\"Failed to parse DuckLake type - unsupported type\"). Use the DuckLake vocabulary, e.g. int32/int64 " +
+                    "\"Failed to parse DuckLake type - unsupported type\"). Use the DuckLake vocabulary, " +
+                    "e.g. int32/int64 " +
                     "instead of integer/bigint, float64 instead of double, decimal(w,s), varchar, blob, timestamp, " +
                     "timestamptz, date, struct/list/map with children.",
             )
@@ -76,7 +116,8 @@ object DucklakeTypeNames {
         val valid = width != null && scale != null && width in 1..DECIMAL_MAX_WIDTH && scale <= width
         if (!valid) {
             throw DucklakeInvalidOperationException(
-                "Invalid DuckLake type '$original': decimals must be written exactly as lowercase decimal(width,scale) " +
+                "Invalid DuckLake type '$original': decimals must be written exactly as lowercase " +
+                    "decimal(width,scale) " +
                     "with width 1..$DECIMAL_MAX_WIDTH and scale <= width",
             )
         }
@@ -89,8 +130,12 @@ object DucklakeTypeNames {
         val children = spec.children.size
         when (canonical) {
             "struct" -> require(children >= 1) { "struct column $path must have at least one field" }
-            "list" -> require(children == 1) { "list column $path must have exactly one child (the element), got $children" }
-            "map" -> require(children == 2) { "map column $path must have exactly two children (key, value), got $children" }
+            "list" -> require(children == 1) {
+                "list column $path must have exactly one child (the element), got $children"
+            }
+            "map" -> require(children == 2) {
+                "map column $path must have exactly two children (key, value), got $children"
+            }
             else -> require(children == 0) { "scalar column $path of type $canonical cannot have children" }
         }
         for (child in spec.children) {
@@ -104,3 +149,5 @@ object DucklakeTypeNames {
         }
     }
 }
+
+internal data class DecimalType(val precision: Int, val scale: Int)

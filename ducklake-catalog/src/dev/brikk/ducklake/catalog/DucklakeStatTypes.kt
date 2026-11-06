@@ -55,10 +55,8 @@ object DucklakeStatTypes {
     /** How stored min/max text of a column type must be compared. */
     enum class ComparisonClass { NUMERIC, TEMPORAL, BOOLEAN, TEXT, UNCOMPARABLE }
 
-    private val TEMPORAL_TYPES = setOf(
-        "date", "time", "timetz", "time_ns",
-        "timestamp", "timestamptz", "timestamp_s", "timestamp_ms", "timestamp_ns",
-    )
+    /** `timestamp_us` and `timestamptz_ns` stats are not compared as values, so they never drive pruning. */
+    private val TEMPORAL_TYPES = DucklakeTypeNames.TEMPORAL_TYPES - setOf("timestamp_us", "timestamptz_ns")
 
     fun comparisonClass(canonicalType: String?): ComparisonClass {
         if (canonicalType == null) {
@@ -83,12 +81,9 @@ object DucklakeStatTypes {
         if (canonicalType == null) {
             return false
         }
-        return when (normalize(canonicalType)) {
-            "int8", "int16", "int32", "int64", "int128",
-            "uint8", "uint16", "uint32", "uint64", "uint128",
-            "float32", "float64" -> true
-            else -> normalize(canonicalType).startsWith("decimal")
-        }
+        val type = normalize(canonicalType)
+        return type in DucklakeTypeNames.SIGNED_INTEGER_BITS || type in DucklakeTypeNames.UNSIGNED_INTEGER_BITS ||
+            type in DucklakeTypeNames.FLOATING_TYPES || type.startsWith("decimal")
     }
 
     /**
@@ -98,17 +93,14 @@ object DucklakeStatTypes {
      * statistics **exclude** `NaN`. Because `NaN` sorts above every non-NaN
      * value, a float file whose `contains_nan` is `TRUE` (or unknown) has a
      * stored `max` that is NOT its true upper bound, so the stored `max` cannot
-     * be used to prune `col > C` / `col >= C` predicates. Callers gate the
-     * max-side prune on this predicate; see `JdbcDucklakeCatalog.rangePruneRetainsFile`.
+     * be used to prune `col > C` / `col >= C` predicates. Callers skip the
+     * max-side prune when this is true; see `JdbcDucklakeCatalog.rangePruneRetainsFile`.
      */
     fun isFloatType(canonicalType: String?): Boolean {
         if (canonicalType == null) {
             return false
         }
-        return when (normalize(canonicalType)) {
-            "float32", "float64" -> true
-            else -> false
-        }
+        return normalize(canonicalType) in DucklakeTypeNames.FLOATING_TYPES
     }
 
     /**
@@ -264,11 +256,13 @@ object DucklakeStatTypes {
                 max = validMax
                 return
             }
-            min = if (min != null && validMin != null) {
-                compareOrNull(min!!, validMin, canonicalType)?.let { if (it > 0) validMin else min }
+            val currentMin = min
+            val currentMax = max
+            min = if (currentMin != null && validMin != null) {
+                compareOrNull(currentMin, validMin, canonicalType)?.let { if (it > 0) validMin else currentMin }
             } else null
-            max = if (max != null && validMax != null) {
-                compareOrNull(max!!, validMax, canonicalType)?.let { if (it < 0) validMax else max }
+            max = if (currentMax != null && validMax != null) {
+                compareOrNull(currentMax, validMax, canonicalType)?.let { if (it < 0) validMax else currentMax }
             } else null
         }
     }
@@ -362,7 +356,11 @@ object DucklakeStatTypes {
 
     private fun timeOfDayNanos(body: String, offsetSeconds: Long): BigDecimal {
         // DuckDB permits exactly 24:00:00; LocalTime's SMART resolver silently rolls it to midnight.
-        val nanos = if (END_OF_DAY.matches(body)) NANOS_PER_DAY else BigDecimal(LocalTime.parse(body, TIME_FORMATTER).toNanoOfDay())
+        val nanos = if (END_OF_DAY.matches(body)) {
+            NANOS_PER_DAY
+        } else {
+            BigDecimal(LocalTime.parse(body, TIME_FORMATTER).toNanoOfDay())
+        }
         return nanos.subtract(BigDecimal(offsetSeconds).multiply(NANOS_PER_SECOND))
     }
 

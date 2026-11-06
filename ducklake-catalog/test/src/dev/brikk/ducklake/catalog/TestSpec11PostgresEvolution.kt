@@ -105,7 +105,7 @@ class TestSpec11PostgresEvolution {
                 val all = c.getAllColumnsWithParentage(id, snapshot)
                 columns.forEachIndexed { index, column ->
                     val node = all.single { it.columnId == column.columnId }
-                    assertThat(Spec11PostgresValues.decode(raw[0][index], InlinedValues.typeTree(node, all))).isEqualTo(rows[0][index])
+                    assertThat(Spec11InlineValues.decode(raw[0][index], InlinedValues.typeTree(node, all))).isEqualTo(rows[0][index])
                 }
             }
         }
