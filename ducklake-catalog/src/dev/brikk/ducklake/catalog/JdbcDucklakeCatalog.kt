@@ -103,6 +103,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     private val pooledDsl: DSLContext
     private val formatAdmission: DucklakeFormatAdmission
     private val reads: JdbcDucklakeReadContext
+    private val columnReads: JdbcDucklakeColumnReads
+    private val inlinedRows: JdbcDucklakeInlinedRows
+    private val inlinedDeletes: JdbcDucklakeInlinedDeletes
     private val readSessionControl: ThreadLocal<DucklakeReadSessionControl?> = ThreadLocal()
 
     /** The context reads use: the thread's read session if one is open, else the pool. */
@@ -207,6 +210,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         this.reads = JdbcDucklakeReadContext(dialect, metadataQuery, pooledDsl, formatAdmission, spec11ReadRoute) {
             getSnapshot(it) != null
         }
+        this.columnReads = JdbcDucklakeColumnReads(reads)
+        this.inlinedRows = JdbcDucklakeInlinedRows(reads, columnReads)
+        this.inlinedDeletes = JdbcDucklakeInlinedDeletes(reads)
 
         log.log(
             System.Logger.Level.INFO,
@@ -522,42 +528,11 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             ?.let { toDucklakeTable(it) }
     }
 
-    override fun getTableColumns(tableId: Long, snapshotId: Long): List<DucklakeColumn> {
-        val allColumns = fetchTableColumns(tableId, snapshotId)
+    override fun getTableColumns(tableId: Long, snapshotId: Long): List<DucklakeColumn> =
+        columnReads.tableColumns(tableId, snapshotId)
 
-        val childrenByParent: MutableMap<Long, MutableList<DucklakeColumn>> = mutableMapOf()
-        for (column in allColumns) {
-            column.parentColumn?.let { parent ->
-                childrenByParent.getOrPut(parent) { mutableListOf() }.add(column)
-            }
-        }
-
-        val topLevelColumns: MutableList<DucklakeColumn> = mutableListOf()
-        for (column in allColumns) {
-            if (column.parentColumn == null) {
-                topLevelColumns.add(
-                    DucklakeColumn(
-                        column.columnId,
-                        column.beginSnapshot,
-                        column.endSnapshot,
-                        column.tableId,
-                        column.columnOrder,
-                        column.columnName,
-                        resolveColumnType(column, childrenByParent),
-                        column.nullsAllowed,
-                        null,
-                        column.initialDefault,
-                    ),
-                )
-            }
-        }
-
-        return topLevelColumns
-    }
-
-    override fun getAllColumnsWithParentage(tableId: Long, snapshotId: Long): List<DucklakeColumn> {
-        return fetchTableColumns(tableId, snapshotId)
-    }
+    override fun getAllColumnsWithParentage(tableId: Long, snapshotId: Long): List<DucklakeColumn> =
+        columnReads.columnsWithParentage(tableId, snapshotId)
 
     override fun resolveSchemaVersionSnapshot(tableId: Long, schemaVersion: Long, snapshotId: Long): Long? {
         return getSnapshotIdForSchemaVersion(tableId, schemaVersion, snapshotId)
@@ -579,44 +554,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         if (getSnapshot(snapshotId) == null || getTableById(tableId, snapshotId) == null) {
             invalidRichMetadata("File initial-default target table/snapshot is not visible in this read session")
         }
-        val target = Spec11InlineSchema(fetchTableColumns(tableId, snapshotId))
+        val target = Spec11InlineSchema(columnReads.columnsWithParentage(tableId, snapshotId))
         val field = target.byId[columnId] ?: invalidRichMetadata("Unknown file initial-default field $columnId at target snapshot")
         return Spec11PostgresEvolution(ctx, Spec11InlineSchema(emptyList())).plan(null, field).apply(null)
-    }
-
-    private fun fetchTableColumns(
-        tableId: Long, snapshotId: Long, bounded: Boolean = reads.readsSpec11Catalog(dsl),
-    ): List<DucklakeColumn> {
-        val col = DUCKLAKE_COLUMN.`as`("col")
-        val ctx = dsl
-        val fields = col.fields().map { field ->
-            if (bounded && field.dataType.isString) {
-                DSL.substring(field.coerce(String::class.java), 1, Spec11ReadMetadataQueries.MAX_TEXT + 1).`as`(field.name)
-            } else field
-        }
-        val query = ctx.select(fields).from(col)
-            .where(col.TABLE_ID.eq(tableId))
-            .and(activeAt(col, snapshotId))
-            .orderBy(col.COLUMN_ORDER, col.COLUMN_ID)
-        val rows = if (bounded) query.limit(Spec11InlineTypes.MAX_NODES + 1).fetch { row ->
-            if (row.intoArray().any { it is String && it.length > Spec11ReadMetadataQueries.MAX_TEXT }) {
-                invalidRichMetadata("Final-1.1 column text exceeds the qualification budget")
-            }
-            val record = row.into(col)
-            requireSpec11ColumnIdentity(record)
-            toDucklakeColumn(record)
-        }
-            else query.fetch { toDucklakeColumn(it.into(col)) }
-        // Validate before legacy type-string reconstruction can recurse through corrupt metadata.
-        if (bounded) Spec11InlineSchema(rows)
-        return rows
-    }
-
-    private fun requireSpec11ColumnIdentity(row: DucklakeColumnRecord) {
-        val required = listOf(row.columnId, row.tableId, row.beginSnapshot, row.columnOrder, row.columnName, row.columnType, row.nullsAllowed)
-        if (required.any { it == null }) {
-            throw DucklakeCatalogCorruptionException("NULL required identity/type/nullability in final-1.1 column metadata")
-        }
     }
 
     override fun getDataFiles(tableId: Long, snapshotId: Long): List<DucklakeDataFile> =
@@ -1904,158 +1844,20 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         return result
     }
 
-    override fun getInlinedDataInfos(tableId: Long, snapshotId: Long): List<DucklakeInlinedDataInfo> {
-        if (!reads.dynamicTableExists(dsl, "ducklake_inlined_data_tables")) return emptyList()
-        // A table can have multiple inlined data tables (one per schema version).
-        val inlined = DUCKLAKE_INLINED_DATA_TABLES.`as`("inlined")
-        val snap = DUCKLAKE_SNAPSHOT.`as`("snap")
-        try {
-            return dsl.select(
-                inlined.TABLE_ID,
-                inlined.TABLE_NAME,
-                inlined.SCHEMA_VERSION,
-            )
-                .from(inlined)
-                .where(inlined.TABLE_ID.eq(tableId))
-                .and(
-                    inlined.SCHEMA_VERSION.le(
-                        DSL.select(snap.SCHEMA_VERSION)
-                            .from(snap)
-                            .where(snap.SNAPSHOT_ID.eq(snapshotId)),
-                    ),
-                )
-                .orderBy(inlined.SCHEMA_VERSION)
-                .fetch()
-                .asSequence()
-                .mapNotNull { r ->
-                    val rowTableId = orZero(r.get(inlined.TABLE_ID))
-                    val rowSchemaVersion = orZero(r.get(inlined.SCHEMA_VERSION))
-                    val inlinedTable = reads.inlinedDataTable(dsl, rowTableId, rowSchemaVersion)
-                    if (!reads.dynamicTableExists(dsl, inlinedTable.name)) return@mapNotNull null
-                    // After the non-failing physical-table probe, EXISTS tells whether rows
-                    // are live at this snapshot. Expected absence must not abort a read session;
-                    // unexpected failures (including a concurrent disappearance) propagate there.
-                    // Carrying hasLiveRows here lets split planning avoid
-                    // the redundant second per-table probe they used to make.
-                    val hasLiveRows: Boolean = try {
-                        dsl.fetchExists(
-                            DSL.selectOne()
-                                .from(inlinedTable.table)
-                                .where(inlinedTable.activeAt(snapshotId)),
-                        )
-                    }
-                    catch (e: DataAccessException) {
-                        reads.rethrowUnlessMissingTable(e, inlinedTable.name, "probe inlined data table")
-                        return@mapNotNull null
-                    }
-                    DucklakeInlinedDataInfo(
-                        rowTableId,
-                        r.get(inlined.TABLE_NAME),
-                        rowSchemaVersion,
-                        hasLiveRows,
-                    )
-                }
-                .toList()
-        }
-        catch (e: DataAccessException) {
-            // ducklake_inlined_data_tables may not exist in pre-0.3 catalogs that never used inlining
-            reads.rethrowUnlessMissingTable(e, "ducklake_inlined_data_tables", "list inlined data tables")
-            return emptyList()
-        }
-    }
+    override fun getInlinedDataInfos(tableId: Long, snapshotId: Long): List<DucklakeInlinedDataInfo> =
+        inlinedRows.getInlinedDataInfos(tableId, snapshotId)
 
-    override fun hasInlinedRows(tableId: Long, schemaVersion: Long, snapshotId: Long): Boolean {
-        val inlined = reads.inlinedDataTable(dsl, tableId, schemaVersion)
-        if (!reads.dynamicTableExists(dsl, inlined.name)) return false
-        return try {
-            dsl.fetchExists(
-                DSL.selectOne()
-                    .from(inlined.table)
-                    .where(inlined.activeAt(snapshotId)),
-            )
-        }
-        catch (e: DataAccessException) {
-            reads.rethrowUnlessMissingTable(e, inlined.name, "probe inlined rows")
-            false
-        }
-    }
+    override fun hasInlinedRows(tableId: Long, schemaVersion: Long, snapshotId: Long): Boolean =
+        inlinedRows.hasInlinedRows(tableId, schemaVersion, snapshotId)
 
-    override fun countInlinedRows(tableId: Long, schemaVersion: Long, snapshotId: Long): Long {
-        val inlined = reads.inlinedDataTable(dsl, tableId, schemaVersion)
-        if (!reads.dynamicTableExists(dsl, inlined.name)) return 0
-        return try {
-            dsl.fetchCount(
-                DSL.selectOne()
-                    .from(inlined.table)
-                    .where(inlined.activeAt(snapshotId)),
-            ).toLong()
-        }
-        catch (e: DataAccessException) {
-            reads.rethrowUnlessMissingTable(e, inlined.name, "count inlined rows")
-            0L
-        }
-    }
+    override fun countInlinedRows(tableId: Long, schemaVersion: Long, snapshotId: Long): Long =
+        inlinedRows.countInlinedRows(tableId, schemaVersion, snapshotId)
 
-    override fun hasInlinedDeletes(tableId: Long, snapshotId: Long): Boolean {
-        // ducklake_inlined_delete_<tableId> is created lazily by DuckDB the first
-        // time DATA_INLINING_ROW_LIMIT causes a deletion to be inlined; before
-        // that it doesn't exist at all. The probe catches the
-        // table-doesn't-exist case and returns false.
-        // Schema (per upstream data_inlining.md): file_id, row_id, begin_snapshot.
-        // No end_snapshot — once an inlined delete row exists for a snapshot, it's
-        // permanent until compaction rewrites the data file.
-        val inlinedDeleteName = "ducklake_inlined_delete_$tableId"
-        if (!reads.dynamicTableExists(dsl, inlinedDeleteName)) return false
-        val tab: Table<*> = DSL.table(DSL.name(inlinedDeleteName))
-        val beginSnapshot: Field<Long> = DSL.field(DSL.name("begin_snapshot"), Long::class.java)
-        return try {
-            dsl.fetchExists(
-                DSL.selectOne()
-                    .from(tab)
-                    .where(beginSnapshot.le(snapshotId)),
-            )
-        }
-        catch (e: DataAccessException) {
-            reads.rethrowUnlessMissingTable(e, inlinedDeleteName, "probe inlined deletions")
-            false
-        }
-    }
+    override fun hasInlinedDeletes(tableId: Long, snapshotId: Long): Boolean =
+        inlinedDeletes.hasInlinedDeletes(tableId, snapshotId)
 
-    override fun getInlinedDeletes(tableId: Long, snapshotId: Long): Map<Long, Set<Long>> {
-        // Schema (per upstream data_inlining.md):
-        //   ducklake_inlined_delete_<tableId>(file_id BIGINT, row_id BIGINT, begin_snapshot BIGINT)
-        // file_id = ducklake_data_file.data_file_id
-        // row_id  = deleted row's file-local position
-        // No end_snapshot — rows accumulate until compaction rewrites the data file.
-        // Table is created lazily by DuckDB the first time DATA_INLINING_ROW_LIMIT
-        // causes a deletion to be inlined; absence is the common case.
-        val inlinedDeleteName = "ducklake_inlined_delete_$tableId"
-        if (!reads.dynamicTableExists(dsl, inlinedDeleteName)) return emptyMap()
-        val tab: Table<*> = DSL.table(DSL.name(inlinedDeleteName))
-        val fileId: Field<Long> = DSL.field(DSL.name("file_id"), Long::class.java)
-        val rowId: Field<Long> = DSL.field(DSL.name("row_id"), Long::class.java)
-        val beginSnapshot: Field<Long> = DSL.field(DSL.name("begin_snapshot"), Long::class.java)
-        return try {
-            val result = dsl.select(fileId, rowId)
-                .from(tab)
-                .where(beginSnapshot.le(snapshotId))
-                .fetch()
-            val grouped: MutableMap<Long, MutableSet<Long>> = mutableMapOf()
-            for (rec in result) {
-                val fid = rec.get(fileId)
-                val rid = rec.get(rowId)
-                if (fid == null || rid == null) {
-                    continue
-                }
-                grouped.getOrPut(fid) { mutableSetOf() }.add(rid)
-            }
-            grouped
-        }
-        catch (e: DataAccessException) {
-            reads.rethrowUnlessMissingTable(e, inlinedDeleteName, "read inlined deletions")
-            emptyMap()
-        }
-    }
+    override fun getInlinedDeletes(tableId: Long, snapshotId: Long): Map<Long, Set<Long>> =
+        inlinedDeletes.getInlinedDeletes(tableId, snapshotId)
 
     override fun getInlinedChangesBetween(
         tableId: Long,
@@ -2064,7 +1866,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         endSnapshot: Long,
         columnIds: List<Long>,
     ): List<DucklakeInlinedChangeRow> =
-        inlinedChangesBetweenInternal(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds, decode = false)
+        inlinedRows.changesBetween(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds, decode = false)
 
     override fun getInlinedChangesBetweenDecoded(
         tableId: Long,
@@ -2073,164 +1875,36 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         endSnapshot: Long,
         columnIds: List<Long>,
     ): List<DucklakeInlinedChangeRow> =
-        inlinedChangesBetweenInternal(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds, decode = true)
+        inlinedRows.changesBetween(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds, decode = true)
 
-    /** SQL-paged decoded CDC row versions, including rows both inserted/deleted in the window. */
+    /** SQL-paged decoded CDC row versions, including rows both inserted and deleted in the window. */
     fun getInlinedChangesBetweenDecodedPage(
         tableId: Long, schemaVersion: Long, startSnapshot: Long, endSnapshot: Long, columnIds: List<Long>,
         after: DucklakeInlineCursor?, limit: Int,
     ): List<DucklakeInlinedChangeRow> {
         require(startSnapshot in 0..endSnapshot) { "Invalid inline CDC snapshot window" }
-        return decodedInlinePage(tableId, schemaVersion, endSnapshot, startSnapshot, columnIds, after, limit)
+        return inlinedRows.decodedPage(tableId, schemaVersion, endSnapshot, startSnapshot, columnIds, after, limit)
     }
 
-    /** SQL-paged live rows with actual identity/metadata; empty projection is a bounded identity-only read. */
+    /** SQL-paged live rows with their identity and metadata; an empty projection reads identity only. */
     fun readInlinedDataDecodedPage(
-        tableId: Long, schemaVersion: Long, snapshotId: Long, columnIds: List<Long>, after: DucklakeInlineCursor?, limit: Int,
-    ): List<DucklakeInlinedChangeRow> = decodedInlinePage(tableId, schemaVersion, snapshotId, null, columnIds, after, limit)
+        tableId: Long, schemaVersion: Long, snapshotId: Long, columnIds: List<Long>,
+        after: DucklakeInlineCursor?, limit: Int,
+    ): List<DucklakeInlinedChangeRow> =
+        inlinedRows.decodedPage(tableId, schemaVersion, snapshotId, null, columnIds, after, limit)
 
-    private fun decodedInlinePage(
-        tableId: Long, schemaVersion: Long, snapshot: Long, start: Long?, ids: List<Long>, after: DucklakeInlineCursor?, limit: Int,
-    ): List<DucklakeInlinedChangeRow> {
-        reads.requireReadPage(tableId, snapshot, limit)
-        require(schemaVersion >= 0 && ids.size <= Spec11InlineTypes.MAX_NODES && ids.all { it >= 0 } && ids.distinct().size == ids.size) {
-            "Invalid inline schema/projection IDs"
-        }
-        require(after == null || (after.rowId >= 0 && after.beginSnapshot >= 0)) { "Negative inline page cursor" }
-        if (schemaVersion > Spec11ReadCompatibility.visibleSchemaVersion(dsl, snapshot)) {
-            invalidRichMetadata("Inline schema version is not visible at the target snapshot")
-        }
-        requireMySqlPayloadTypes(tableId, snapshot, ids)
-        val inlined = reads.inlinedDataTable(dsl, tableId, schemaVersion)
-        if (!reads.dynamicTableExists(dsl, inlined.name)) return emptyList()
-        val sourceSnapshot = sourceSchemaSnapshot(inlined, tableId, schemaVersion, snapshot) ?: return emptyList()
-        val source = getAllColumnsWithParentage(tableId, sourceSnapshot)
-        val projected = spec11InlineProjections(inlined.name, tableId, snapshot, source, ids)
-        val page = Spec11InlinePage(ids.map { projected.getValue(it) }, Spec11InlineSchema(source), ids, requireNotNull(reads.spec11ReadRoute), limit)
-        val seek = after?.let { inlined.rowId.gt(it.rowId).or(inlined.rowId.eq(it.rowId).and(inlined.beginSnapshot.gt(it.beginSnapshot))) }
-            ?: DSL.trueCondition()
-        val window = if (start == null) inlined.activeAt(snapshot) else inlined.beginSnapshot.between(start, snapshot)
-            .or(inlined.endSnapshot.between(start, snapshot))
-        val rows = dsl.select(listOf(inlined.rowId, inlined.beginSnapshot, inlined.endSnapshot) + page.fields)
-            .from(inlined.table).where(window).and(seek).orderBy(inlined.rowId, inlined.beginSnapshot).limit(limit + 1).fetch()
-        return page.decode(rows)
-    }
-
-    private fun inlinedChangesBetweenInternal(
+    override fun getInlinedFileDeletesBetween(
         tableId: Long,
-        schemaVersion: Long,
         startSnapshot: Long,
         endSnapshot: Long,
-        columnIds: List<Long>,
-        decode: Boolean,
-    ): List<DucklakeInlinedChangeRow> {
-        requireMySqlPayloadTypes(tableId, endSnapshot, columnIds)
-        val inlined = reads.inlinedDataTable(dsl, tableId, schemaVersion)
-        if (!reads.dynamicTableExists(dsl, inlined.name)) return emptyList()
-        val sourceSchemaSnapshot = sourceSchemaSnapshot(inlined, tableId, schemaVersion, endSnapshot)
-            ?: return emptyList()
-        val allSourceColumns = getAllColumnsWithParentage(tableId, sourceSchemaSnapshot)
-        val sourceColumnsById: Map<Long, DucklakeColumn> = allSourceColumns.filter { it.parentColumn == null }.associateBy { it.columnId }
-        val readProjections = spec11InlineProjections(inlined.name, tableId, endSnapshot, allSourceColumns, columnIds)
-        val rowIdField = inlined.rowId
-        val projection = inlinedProjection(sourceColumnsById, allSourceColumns, columnIds, "c", decode, readProjections)
-
-        val projected: MutableList<Field<*>> = ArrayList(columnIds.size + 3)
-        projected.add(rowIdField)
-        projected.add(inlined.beginSnapshot)
-        projected.add(inlined.endSnapshot)
-        projected.addAll(projection.fields)
-        return try {
-            dsl.select(projected)
-                .from(inlined.table)
-                .where(inlined.beginSnapshot.between(startSnapshot, endSnapshot)
-                    .or(inlined.endSnapshot.between(startSnapshot, endSnapshot)))
-                .orderBy(rowIdField)
-                .fetch()
-                .map { rec ->
-                    val values: MutableList<Any?> = ArrayList(columnIds.size)
-                    for (i in columnIds.indices) {
-                        val raw = rec.get(3 + i)
-                        val node = projection.types[i]
-                        values.add(inlineProjectedValue(raw, node, decode, projection.transforms[i]))
-                    }
-                    DucklakeInlinedChangeRow(
-                        orZero(rec.get(0, Long::class.java)),
-                        orZero(rec.get(1, Long::class.java)),
-                        // Boxed Long is required: primitive `long` maps SQL NULL to 0, which makes
-                        // every live inlined row look deleted at snapshot zero.
-                        rec.get(2, Long::class.javaObjectType),
-                        values,
-                    )
-                }
-        }
-        catch (e: DataAccessException) {
-            reads.rethrowUnlessMissingTable(e, inlined.name, "read inlined changes")
-            emptyList()
-        }
-    }
-
-    override fun getInlinedFileDeletesBetween(tableId: Long, startSnapshot: Long, endSnapshot: Long): List<DucklakeInlinedFileDelete> {
-        val inlinedDeleteName = "ducklake_inlined_delete_$tableId"
-        if (!reads.dynamicTableExists(dsl, inlinedDeleteName)) return emptyList()
-        val tab: Table<*> = DSL.table(DSL.name(inlinedDeleteName))
-        val fileId: Field<Long> = DSL.field(DSL.name("file_id"), Long::class.java)
-        val rowId: Field<Long> = DSL.field(DSL.name("row_id"), Long::class.java)
-        val beginSnapshot: Field<Long> = DSL.field(DSL.name("begin_snapshot"), Long::class.java)
-        return try {
-            dsl.select(fileId, rowId, beginSnapshot)
-                .from(tab)
-                .where(beginSnapshot.between(startSnapshot, endSnapshot))
-                .fetch()
-                .mapNotNull { rec ->
-                    val fid = rec.get(fileId)
-                    val pos = rec.get(rowId)
-                    val snap = rec.get(beginSnapshot)
-                    if (fid == null || pos == null || snap == null) null else DucklakeInlinedFileDelete(fid, pos, snap)
-                }
-        }
-        catch (e: DataAccessException) {
-            reads.rethrowUnlessMissingTable(e, inlinedDeleteName, "read inlined file-deletes")
-            emptyList()
-        }
-    }
+    ): List<DucklakeInlinedFileDelete> =
+        inlinedDeletes.getInlinedFileDeletesBetween(tableId, startSnapshot, endSnapshot)
 
     /** SQL-limited positional metadata, not absolute row IDs or decoded CDC events. */
     fun getInlinedFileDeletesBetweenPage(
         tableId: Long, startSnapshot: Long, endSnapshot: Long, after: DucklakeInlinedFileDeleteCursor?, limit: Int,
-    ): List<DucklakeInlinedFileDelete> {
-        reads.requireReadPage(tableId, endSnapshot, limit)
-        require(startSnapshot in 0..endSnapshot) { "Invalid inlined file-delete window" }
-        require(after == null || listOf(after.dataFileId, after.position, after.snapshotId).all { it >= 0 }) { "Invalid inlined file-delete cursor" }
-        val name = "ducklake_inlined_delete_$tableId"
-        if (!reads.dynamicTableExists(dsl, name)) return emptyList()
-        requirePositionDeleteLayout(name)
-        val file = DSL.field(DSL.quotedName("file_id"), Long::class.javaObjectType)
-        val position = DSL.field(DSL.quotedName("row_id"), Long::class.javaObjectType)
-        val snapshot = DSL.field(DSL.quotedName("begin_snapshot"), Long::class.javaObjectType)
-        val seek = after?.let { file.gt(it.dataFileId).or(file.eq(it.dataFileId).and(position.gt(it.position)))
-            .or(file.eq(it.dataFileId).and(position.eq(it.position)).and(snapshot.gt(it.snapshotId))) } ?: DSL.trueCondition()
-        val rows = dsl.select(file, position, snapshot).from(DSL.table(DSL.quotedName(name)))
-            .where(snapshot.between(startSnapshot, endSnapshot)).and(seek).orderBy(file, position, snapshot).limit(limit + 1).fetch { r ->
-                reads.requireReadDescriptor(listOf(r.value1(), r.value2(), r.value3()))
-                DucklakeInlinedFileDelete(r.value1()!!, r.value2()!!, r.value3()!!)
-            }
-        if (rows.zipWithNext().any { (left, right) -> left == right }) {
-            throw DucklakeCatalogCorruptionException("Duplicate inlined file-delete cursor")
-        }
-        return rows.take(limit)
-    }
-
-    private fun requirePositionDeleteLayout(table: String) {
-        val c = DSL.table(DSL.sql("information_schema.columns")).`as`("c")
-        fun text(name: String) = DSL.field(DSL.name("c", name), String::class.java)
-        val rows = dsl.select(DSL.substring(text("column_name"), 1, 129), DSL.substring(text("data_type"), 1, 129)).from(c)
-            .where(text("table_catalog").eq(Spec11SqlBackend.catalog(dsl))).and(text("table_schema").eq(Spec11SqlBackend.schema(dsl)))
-            .and(text("table_name").eq(table)).orderBy(text("column_name")).limit(4).fetch { it.value1() to it.value2()?.uppercase(Locale.ROOT) }
-        if (rows != listOf("begin_snapshot" to "BIGINT", "file_id" to "BIGINT", "row_id" to "BIGINT")) {
-            invalidRichMetadata("Unsupported positional inline-delete physical layout")
-        }
-    }
+    ): List<DucklakeInlinedFileDelete> =
+        inlinedDeletes.getInlinedFileDeletesBetweenPage(tableId, startSnapshot, endSnapshot, after, limit)
 
     /** Exact bounded lookup of retained file identities used by positional CDC; absence is incomplete metadata, not a dropped event. */
     fun getDataFilesByIdsBatch(tableId: Long, dataFileIds: Collection<Long>): List<DucklakeDataFile> {
@@ -2267,225 +1941,23 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         schemaVersion: Long,
         snapshotId: Long,
         columns: List<DucklakeColumn>,
-    ): List<List<Any?>> = readInlinedDataInternal(tableId, schemaVersion, snapshotId, columns, decode = false)
+    ): List<List<Any?>> = inlinedRows.readInlinedData(tableId, schemaVersion, snapshotId, columns, decode = false)
 
     override fun readInlinedDataDecoded(
         tableId: Long,
         schemaVersion: Long,
         snapshotId: Long,
         columns: List<DucklakeColumn>,
-    ): List<List<Any?>> = readInlinedDataInternal(tableId, schemaVersion, snapshotId, columns, decode = true)
+    ): List<List<Any?>> = inlinedRows.readInlinedData(tableId, schemaVersion, snapshotId, columns, decode = true)
 
-    /**
-     * The per-column projection for an inlined read, resolved against the source schema version's
-     * column tree. When [decode] is requested, types whose native JDBC mapping loses information on
-     * text-backed backends (`time` → `java.sql.Time` drops microseconds, `timetz` also its offset,
-     * `interval` → a driver class) are read as text via [textCastIfNeeded]; [InlinedValues] then
-     * parses them. Absent columns use a checked initial-default projection when supplied;
-     * unplanned missing fields (including legacy CDC) retain SQL NULL.
-     */
-    private class InlinedProjection(
-        val fields: List<Field<*>>, val types: List<InlinedTypeNode?>,
-        val transforms: List<((Any?, Boolean) -> Any?)?>,
-    )
+    override fun readInlinedBeginSnapshots(tableId: Long, schemaVersion: Long, snapshotId: Long): List<Long> =
+        inlinedRows.readInlinedBeginSnapshots(tableId, schemaVersion, snapshotId)
 
-    private fun inlinedProjection(
-        sourceColumnsById: Map<Long, DucklakeColumn>,
-        allSourceColumns: List<DucklakeColumn>,
-        columnIds: List<Long>,
-        aliasPrefix: String,
-        decode: Boolean,
-        readProjections: Map<Long, Spec11InlineProjection.Projection>,
-    ): InlinedProjection {
-        val fields = ArrayList<Field<*>>(columnIds.size)
-        val types = ArrayList<InlinedTypeNode?>(columnIds.size)
-        val transforms = ArrayList<((Any?, Boolean) -> Any?)?>(columnIds.size)
-        for (index in columnIds.indices) {
-            val alias = "$aliasPrefix$index"
-            val evolved = readProjections[columnIds[index]]
-            transforms.add(evolved?.transform)
-            val sourceColumn = sourceColumnsById[columnIds[index]]
-            if (evolved != null) {
-                fields.add(evolved.field.`as`(alias))
-                types.add(if (decode || evolved.losslessText) evolved.type else null)
-            }
-            else if (sourceColumn == null) {
-                fields.add(DSL.inline(null as Any?).`as`(alias))
-                types.add(null)
-            }
-            else {
-                val node = if (decode) InlinedValues.typeTree(sourceColumn, allSourceColumns) else null
-                var field: Field<*> = DSL.field(DSL.quotedName(sourceColumn.columnName))
-                if (decode && node != null) field = textCastIfNeeded(field, node.type)
-                fields.add(field.`as`(alias))
-                types.add(node)
-            }
-        }
-        return InlinedProjection(fields, types, transforms)
-    }
-
-    private fun textCastIfNeeded(field: Field<*>, type: String): Field<*> =
-        if (dialect != SQLDialect.DUCKDB && type in TEXT_CAST_TYPES) DSL.cast(field, org.jooq.impl.SQLDataType.VARCHAR) else field
-
-    private fun inlineProjectedValue(raw: Any?, type: InlinedTypeNode?, decode: Boolean, transform: ((Any?, Boolean) -> Any?)?): Any? {
-        if (transform != null) return transform(raw, decode)
-        if (type == null) return raw
-        // Raw final-1.1 temporal text still passes value validation: no edge-value bypass.
-        val value = InlinedValues.decode(raw, type)
-        return if (decode) value else raw
-    }
-
-    private fun spec11InlineProjections(
-        tableName: String, tableId: Long, snapshotId: Long, source: List<DucklakeColumn>, ids: List<Long>,
-    ): Map<Long, Spec11InlineProjection.Projection> {
-        val ctx = dsl
-        if (!reads.readsSpec11Catalog(ctx)) return emptyMap()
-        val allTargetColumns = getAllColumnsWithParentage(tableId, snapshotId)
-        if (reads.spec11ReadRoute == Spec11ReadRoute.POSTGRES) {
-            return Spec11PostgresProjection(ctx, Spec11InlineSchema(source), Spec11InlineSchema(allTargetColumns)).plan(tableName, ids)
-        }
-        if (reads.spec11ReadRoute == Spec11ReadRoute.MYSQL) {
-            return Spec11MySqlProjection(ctx, Spec11InlineSchema(source), Spec11InlineSchema(allTargetColumns)).plan(tableName, ids)
-        }
-        return Spec11ReadCompatibility.projections(ctx, tableName, source, allTargetColumns, ids)
-    }
-
-    private fun requireMySqlPayloadTypes(tableId: Long, snapshot: Long, ids: List<Long>) {
-        if (reads.spec11ReadRoute == Spec11ReadRoute.MYSQL && reads.readsSpec11Catalog(dsl)) {
-            Spec11MySqlProjection.requireTargetTypes(Spec11InlineSchema(getAllColumnsWithParentage(tableId, snapshot)), ids)
-        }
-    }
-
-    /** Only ordinary legacy reads fill missing roots; legacy CDC deliberately retains NULL-fill. */
-    private fun ordinaryInlineProjections(
-        tableName: String, tableId: Long, snapshot: Long, source: List<DucklakeColumn>, ids: List<Long>,
-    ): Map<Long, Spec11InlineProjection.Projection> {
-        if (reads.readsSpec11Catalog(dsl)) return spec11InlineProjections(tableName, tableId, snapshot, source, ids)
-        val roots = source.filter { it.parentColumn == null }.map { it.columnId }.toSet()
-        val missing = ids.distinct().filter { it !in roots }
-        if (missing.isEmpty()) return emptyMap()
-        // Fetch the requested snapshot's real defaults/types, never trust caller-supplied DTO values.
-        val target = Spec11InlineSchema(fetchTableColumns(tableId, snapshot, bounded = true))
-        val origin = Spec11InlineSchema(source)
-        return when (dialect) {
-            SQLDialect.DUCKDB -> Spec11InlineProjection(dsl, origin, target).plan(tableName, missing)
-            SQLDialect.POSTGRES -> Spec11PostgresProjection(dsl, origin, target).plan(tableName, missing)
-            else -> throw DucklakeInvalidOperationException(
-                "Legacy missing-column defaults have no qualified ${if (dialect == SQLDialect.MYSQL) "MySQL" else dialect.name} read path",
-            )
-        }
-    }
-
-    private fun readInlinedDataInternal(
-        tableId: Long,
-        schemaVersion: Long,
-        snapshotId: Long,
-        columns: List<DucklakeColumn>,
-        decode: Boolean,
-    ): List<List<Any?>> {
-        if (columns.isEmpty() && reads.strictReads) {
-            throw DucklakeInvalidOperationException("Opt-in reader requires a nonempty projection; use countInlinedRows for counts")
-        }
-
-        requireMySqlPayloadTypes(tableId, snapshotId, columns.map { it.columnId })
-
-        val inlined = reads.inlinedDataTable(dsl, tableId, schemaVersion)
-
-        if (!reads.dynamicTableExists(dsl, inlined.name)) return emptyList()
-        val sourceSchemaSnapshot = sourceSchemaSnapshot(inlined, tableId, schemaVersion, snapshotId)
-            ?: return emptyList()
-
-        val allSourceColumns = getAllColumnsWithParentage(tableId, sourceSchemaSnapshot)
-        val sourceColumnsById: Map<Long, DucklakeColumn> = allSourceColumns.filter { it.parentColumn == null }.associateBy { it.columnId }
-        val readProjections = ordinaryInlineProjections(inlined.name, tableId, snapshotId, allSourceColumns, columns.map { it.columnId })
-        val projection = inlinedProjection(sourceColumnsById, allSourceColumns, columns.map { it.columnId }, "c", decode, readProjections)
-
-        return try {
-            // A zero-column legacy projection still selects row identity to preserve cardinality.
-            val result = dsl.select(projection.fields.ifEmpty { listOf(inlined.rowId) })
-                .from(inlined.table)
-                .where(inlined.activeAt(snapshotId))
-                .orderBy(inlined.rowId)
-                .fetch()
-
-            val columnCount = columns.size
-            val rows: MutableList<List<Any?>> = ArrayList(result.size)
-            for (rec in result) {
-                val row: MutableList<Any?> = ArrayList(columnCount)
-                for (i in 0 until columnCount) {
-                    val raw = rec.get(i)
-                    val node = projection.types[i]
-                    row.add(inlineProjectedValue(raw, node, decode, projection.transforms[i]))
-                }
-                rows.add(row)
-            }
-            rows
-        }
-        catch (e: DataAccessException) {
-            // The inlined data table may not exist if the table was created but never had data inserted,
-            // or if the inlined data was flushed to Parquet files. Only THAT case is "no rows".
-            reads.rethrowUnlessMissingTable(e, inlined.name, "read inlined data")
-            emptyList()
-        }
-    }
-
-    override fun readInlinedBeginSnapshots(
-        tableId: Long,
-        schemaVersion: Long,
-        snapshotId: Long,
-    ): List<Long> {
-        val inlined = reads.inlinedDataTable(dsl, tableId, schemaVersion)
-        if (!reads.dynamicTableExists(dsl, inlined.name)) return emptyList()
-        return try {
-            // Same filter + row_id ordering as readInlinedData, so the returned begin_snapshots
-            // line up positionally with that method's rows.
-            dsl.select(inlined.beginSnapshot)
-                .from(inlined.table)
-                .where(inlined.activeAt(snapshotId))
-                .orderBy(inlined.rowId)
-                .fetch()
-                .map { it.get(inlined.beginSnapshot) }
-        }
-        catch (e: DataAccessException) {
-            reads.rethrowUnlessMissingTable(e, inlined.name, "read inlined begin_snapshots")
-            emptyList()
-        }
-    }
-
-    override fun readInlinedRowIds(
-        tableId: Long,
-        schemaVersion: Long,
-        snapshotId: Long,
-    ): List<Long> {
-        val inlined = reads.inlinedDataTable(dsl, tableId, schemaVersion)
-        if (!reads.dynamicTableExists(dsl, inlined.name)) return emptyList()
-        val rowId = inlined.rowId
-        return try {
-            // Same filter + row_id ordering as readInlinedData, so the returned ids line up
-            // positionally with that method's rows.
-            dsl.select(rowId)
-                .from(inlined.table)
-                .where(inlined.activeAt(snapshotId))
-                .orderBy(rowId)
-                .fetch()
-                .map { it.get(rowId) }
-        }
-        catch (e: DataAccessException) {
-            reads.rethrowUnlessMissingTable(e, inlined.name, "read inlined row_ids")
-            emptyList()
-        }
-    }
+    override fun readInlinedRowIds(tableId: Long, schemaVersion: Long, snapshotId: Long): List<Long> =
+        inlinedRows.readInlinedRowIds(tableId, schemaVersion, snapshotId)
 
     private fun getSnapshotIdForSchemaVersion(tableId: Long, schemaVersion: Long, snapshotId: Long): Long? {
         return JdbcDucklakeSchemaVersionQueries(dsl, metadata).resolve(tableId, schemaVersion, snapshotId)
-    }
-
-    private fun sourceSchemaSnapshot(inlined: InlinedDataTable, tableId: Long, version: Long, snapshot: Long): Long? {
-        val resolved = getSnapshotIdForSchemaVersion(tableId, version, snapshot)
-        if (resolved == null && metadata.fetchOne(dsl, dsl.selectOne().from(inlined.table).limit(1)) != null) {
-            throw DucklakeCatalogCorruptionException("Cannot resolve inline schema $version for table $tableId: snapshot boundary evidence is missing")
-        }
-        return resolved
     }
 
     // Snapshot-change recording lives on the typed `WriteChange` hierarchy.
@@ -5086,34 +4558,6 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         hikariDataSource.close()
     }
 
-    private fun resolveColumnType(column: DucklakeColumn, childrenByParent: Map<Long, List<DucklakeColumn>>): String {
-        val columnType = column.columnType
-        return when (columnType.lowercase(Locale.ROOT)) {
-            "list" -> {
-                val children = childrenByParent.getOrDefault(column.columnId, emptyList())
-                if (children.size != 1) {
-                    throw DucklakeCatalogCorruptionException("List column must have exactly one child column: ${column.columnName}")
-                }
-                "list<" + resolveColumnType(children[0], childrenByParent) + ">"
-            }
-            "struct" -> {
-                val children = childrenByParent.getOrDefault(column.columnId, emptyList())
-                val fields = children.joinToString(",") { child ->
-                    DucklakeTypeSignature.fieldName(child.columnName) + ":" + resolveColumnType(child, childrenByParent)
-                }
-                "struct<$fields>"
-            }
-            "map" -> {
-                val children = childrenByParent.getOrDefault(column.columnId, emptyList())
-                if (children.size != 2) {
-                    throw DucklakeCatalogCorruptionException("Map column must have exactly two child columns: ${column.columnName}")
-                }
-                "map<" + resolveColumnType(children[0], childrenByParent) + "," + resolveColumnType(children[1], childrenByParent) + ">"
-            }
-            else -> columnType
-        }
-    }
-
     private fun parseStatValue(columnType: String, value: String?): Comparable<*>? =
         DucklakeStatTypes.parseStat(columnType, value)
 
@@ -5163,8 +4607,6 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         // (`ducklake_max_retry_count` / `retry_wait_ms` / `retry_backoff` in
         // src/storage/ducklake_transaction.cpp), so behavior under contention matches
         // what callers familiar with upstream expect.
-        /** Inlined types whose native JDBC mapping loses information on text-backed backends (see [textCastIfNeeded]). */
-        private val TEXT_CAST_TYPES: Set<String> = setOf("time", "time_ns", "timetz", "interval")
         private const val LEAK_DETECTION_THRESHOLD_MS: Long = 120_000
         /** First statement of a PostgreSQL read session's transaction (pgjdbc opens it implicitly). */
         internal const val POSTGRES_READ_SESSION_ISOLATION = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
