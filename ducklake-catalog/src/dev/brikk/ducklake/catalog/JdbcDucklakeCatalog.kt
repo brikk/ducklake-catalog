@@ -108,6 +108,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     private val inlinedDeletes: JdbcDucklakeInlinedDeletes
     private val statistics: JdbcDucklakeStatistics
     private val rangePruning: JdbcDucklakeRangePruning
+    private val dataFiles: JdbcDucklakeDataFileReads
+    private val deletions: JdbcDucklakeDeletionReads
     private val readSessionControl: ThreadLocal<DucklakeReadSessionControl?> = ThreadLocal()
 
     /** The context reads use: the thread's read session if one is open, else the pool. */
@@ -217,6 +219,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         this.inlinedDeletes = JdbcDucklakeInlinedDeletes(reads)
         this.statistics = JdbcDucklakeStatistics(reads) { beforeAnalyzePublicationAction.run() }
         this.rangePruning = JdbcDucklakeRangePruning(reads)
+        this.dataFiles = JdbcDucklakeDataFileReads(reads)
+        this.deletions = JdbcDucklakeDeletionReads(reads, dataFiles)
 
         log.log(
             System.Logger.Level.INFO,
@@ -432,11 +436,13 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         reads.requireReadPage(0, currentSnapshotId, limit)
         require(afterSnapshotId == null || afterSnapshotId >= 0) { "Invalid snapshot-change page cursor" }
         val s = DUCKLAKE_SNAPSHOT_CHANGES.`as`("change_page")
-        val maximum = associationPageTextLimit(limit)
-        val rows = dsl.select(boundedRecordFields(s, "c", maximum)).from(s)
-            .where(afterSnapshotId?.let { s.SNAPSHOT_ID.gt(it) } ?: DSL.trueCondition()).orderBy(s.SNAPSHOT_ID).limit(limit + 1).fetch { row ->
-                requirePageText(row, maximum)
-                val record = recordSlice(dsl, s, row, 0)
+        val maximum = ReadPageText.associationLimit(limit)
+        val rows = dsl.select(ReadPageText.boundedRecordFields(s, "c", maximum)).from(s)
+            .where(afterSnapshotId?.let { s.SNAPSHOT_ID.gt(it) } ?: DSL.trueCondition())
+            .orderBy(s.SNAPSHOT_ID).limit(limit + 1)
+            .fetch { row ->
+                ReadPageText.requirePageText(row, maximum)
+                val record = ReadPageText.recordSlice(dsl, s, row, 0)
                 reads.requireReadDescriptor(listOf(record.snapshotId))
                 toDucklakeSnapshotChange(record)
             }
@@ -564,453 +570,36 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     }
 
     override fun getDataFiles(tableId: Long, snapshotId: Long): List<DucklakeDataFile> =
-        fetchDataFilePageEntries(tableId, snapshotId, null, null).map { it.dataFile }
+        dataFiles.getDataFiles(tableId, snapshotId)
 
-    /** SQL-limited active associations. Drain in one owned view; empty page means end, not a file lease. */
-    fun getDataFilesPage(tableId: Long, snapshotId: Long, after: DucklakeDataFileCursor?, limit: Int): List<DucklakeDataFilePageEntry> {
-        reads.requireReadPage(tableId, snapshotId, limit)
-        require(after == null || (after.dataFileId >= 0 && (after.deleteFileId == null || after.deleteFileId >= 0))) { "Invalid active-file cursor" }
-        return fetchDataFilePageEntries(tableId, snapshotId, after, limit)
-    }
-
-    private fun fetchDataFilePageEntries(
-        tableId: Long, snapshotId: Long, after: DucklakeDataFileCursor?, limit: Int?,
-    ): List<DucklakeDataFilePageEntry> {
-        val fields = DataFilePageFields(limit)
-        val file = fields.file
-        val delfile = fields.delfile
-        val deleteOrder = DSL.coalesce(delfile.DELETE_FILE_ID, DSL.inline(-1L))
-        val afterCondition = if (after == null) DSL.trueCondition() else file.DATA_FILE_ID.gt(after.dataFileId)
-            .or(file.DATA_FILE_ID.eq(after.dataFileId).and(deleteOrder.gt(after.deleteFileId ?: -1L)))
-        val query = dsl.select(fields.projection).from(file).leftJoin(delfile)
-            .on(file.DATA_FILE_ID.eq(delfile.DATA_FILE_ID)).and(activeAt(delfile, snapshotId))
-            .where(file.TABLE_ID.eq(tableId)).and(activeAt(file, snapshotId)).and(afterCondition)
-            .orderBy(file.DATA_FILE_ID, deleteOrder)
-        return metadata.fetch(dsl, if (limit == null) query else query.limit(limit)) { r ->
-            if (limit != null) requirePageText(r)
-            fields.entry(r)
-        }
-    }
-
-    private inner class DataFilePageFields(limit: Int?) {
-        private val paged = limit != null
-        val file = DUCKLAKE_DATA_FILE.`as`("file")
-        val delfile = DUCKLAKE_DELETE_FILE.`as`("delfile")
-        // PATH / PATH_IS_RELATIVE / FOOTER_SIZE exist on BOTH sides of the LEFT
-        // JOIN. jOOQ's Record field lookup is name-based, so without explicit
-        // aliases the second occurrence of each name resolves to the first
-        // column with that name — silently returning the data-file's PATH for
-        // r.get(delfile.PATH) etc. This was invisible on PG (which renders
-        // qualifier-aware result-set metadata) but surfaced under the Quack
-        // wrapper's coerce step, where the resulting Records carry only the
-        // coerced Fields and name collisions become unambiguous wrong-result
-        // bugs. Alias the duplicates so each projected Field has a unique
-        // name; the mapper accesses through these aliased Field locals.
-        val dataFilePath = pageText(file.PATH, limit).`as`("data_file_path")
-        val dataFilePathIsRelative = file.PATH_IS_RELATIVE.`as`("data_file_path_is_relative")
-        val dataFileFooterSize = file.FOOTER_SIZE.`as`("data_file_footer_size")
-        val deleteFilePath = pageText(delfile.PATH, limit).`as`("delete_file_path")
-        val deleteFilePathIsRelative = delfile.PATH_IS_RELATIVE.`as`("delete_file_path_is_relative")
-        val deleteFileFooterSize = delfile.FOOTER_SIZE.`as`("delete_file_footer_size")
-        val deleteFilePartialMax = delfile.PARTIAL_MAX.`as`("delete_file_partial_max")
-        // Multi-table JOIN — routed through `metadata` for Quack compatibility.
-        val projection = listOf(
-                file.DATA_FILE_ID,
-                file.TABLE_ID,
-                file.BEGIN_SNAPSHOT,
-                file.END_SNAPSHOT,
-                file.FILE_ORDER,
-                dataFilePath,
-                dataFilePathIsRelative,
-                pageText(file.FILE_FORMAT, limit).`as`(file.FILE_FORMAT.name),
-                file.RECORD_COUNT,
-                file.FILE_SIZE_BYTES,
-                dataFileFooterSize,
-                file.ROW_ID_START,
-                file.PARTITION_ID,
-                file.MAPPING_ID,
-                file.PARTIAL_MAX,
-                deleteFilePath,
-                deleteFilePathIsRelative,
-                deleteFileFooterSize,
-                pageText(delfile.FORMAT, limit).`as`(delfile.FORMAT.name),
-                deleteFilePartialMax,
-                delfile.DELETE_FILE_ID,
-            )
-
-        fun entry(r: org.jooq.Record): DucklakeDataFilePageEntry {
-            reads.requireReadDescriptor(listOf(r.get(file.DATA_FILE_ID), r.get(file.TABLE_ID), r.get(file.BEGIN_SNAPSHOT),
-                r.get(dataFilePath), r.get(dataFilePathIsRelative), r.get(file.FILE_FORMAT), r.get(file.RECORD_COUNT),
-                r.get(file.FILE_SIZE_BYTES), r.get(dataFileFooterSize)))
-            if (r.get(delfile.DELETE_FILE_ID) != null) reads.requireReadDescriptor(listOf(
-                r.get(delfile.DELETE_FILE_ID), r.get(deleteFilePath), r.get(deleteFilePathIsRelative), r.get(deleteFileFooterSize), r.get(delfile.FORMAT),
-            ))
-            if (paged) requirePagedDataIdentity(r.get(file.BEGIN_SNAPSHOT)!!, r.get(file.END_SNAPSHOT),
-                listOf(r.get(file.ROW_ID_START), r.get(file.PARTITION_ID), r.get(file.MAPPING_ID), r.get(file.PARTIAL_MAX)))
-            val descriptor = DucklakeDataFile(
-                orZero(r.get(file.DATA_FILE_ID)),
-                orZero(r.get(file.TABLE_ID)),
-                orZero(r.get(file.BEGIN_SNAPSHOT)),
-                r.get(file.END_SNAPSHOT),
-                orZero(r.get(file.FILE_ORDER)),
-                r.get(dataFilePath),
-                r.get(dataFilePathIsRelative) == true,
-                CatalogFileFormat.fromStoredRequired(r.get(file.FILE_FORMAT)),
-                orZero(r.get(file.RECORD_COUNT)),
-                orZero(r.get(file.FILE_SIZE_BYTES)),
-                orZero(r.get(dataFileFooterSize)),
-                r.get(file.ROW_ID_START),
-                r.get(file.PARTITION_ID),
-                r.get(deleteFilePath),
-                r.get(deleteFilePathIsRelative),
-                r.get(deleteFileFooterSize),
-                r.get(delfile.FORMAT),
-                r.get(file.MAPPING_ID),
-                r.get(file.PARTIAL_MAX),
-                r.get(deleteFilePartialMax),
-            )
-            return DucklakeDataFilePageEntry(DucklakeDataFileCursor(descriptor.dataFileId, r.get(delfile.DELETE_FILE_ID)), descriptor)
-        }
-    }
-
-    private fun pageText(field: Field<String>, limit: Int?): Field<String> =
-        if (limit == null) field else DSL.substring(field, 1, Spec11ReadMetadataQueries.MAX_TEXT + 1)
-
-    private fun requirePageText(row: org.jooq.Record, maximum: Int = Spec11ReadMetadataQueries.MAX_TEXT) {
-        if (row.intoArray().any { it is String && it.length > maximum }) {
-            invalidRichMetadata("Read-page text exceeds the qualification budget")
-        }
-    }
+    /** SQL-limited active associations. Drain in one owned view; an empty page means the end, not a file lease. */
+    fun getDataFilesPage(
+        tableId: Long,
+        snapshotId: Long,
+        after: DucklakeDataFileCursor?,
+        limit: Int,
+    ): List<DucklakeDataFilePageEntry> = dataFiles.getDataFilesPage(tableId, snapshotId, after, limit)
 
     /** SQL-limited CDC insertion candidates; embedded DATA tags still require row filtering. */
     fun getDataFilesAddedBetweenPage(
         tableId: Long, startSnapshot: Long, endSnapshot: Long, after: DucklakeAddedFileCursor?, limit: Int,
-    ): List<DucklakeAddedFilePageEntry> {
-        reads.requireReadPage(tableId, endSnapshot, limit)
-        require(startSnapshot in 0..endSnapshot) { "Invalid added-file snapshot window" }
-        require(after == null || (after.beginSnapshot >= 0 && after.dataFileId >= 0)) { "Invalid added-file cursor" }
-        val file = DUCKLAKE_DATA_FILE.`as`("file")
-        val afterCondition = if (after == null) DSL.trueCondition() else file.BEGIN_SNAPSHOT.gt(after.beginSnapshot)
-            .or(file.BEGIN_SNAPSHOT.eq(after.beginSnapshot).and(file.DATA_FILE_ID.gt(after.dataFileId)))
-        val fields = file.fields().map { field ->
-            if (field.dataType.isString) pageText(field.coerce(String::class.java), limit).`as`(field.name) else field
-        }
-        return dsl.select(fields).from(file).where(file.TABLE_ID.eq(tableId))
-            .and(file.BEGIN_SNAPSHOT.le(endSnapshot))
-            .and(file.BEGIN_SNAPSHOT.ge(startSnapshot).or(file.PARTIAL_MAX.ge(startSnapshot)))
-            .and(afterCondition).orderBy(file.BEGIN_SNAPSHOT, file.DATA_FILE_ID).limit(limit).fetch { row ->
-                requirePageText(row)
-                val descriptor = toPagedDataFileNoDelete(row.into(file))
-                DucklakeAddedFilePageEntry(DucklakeAddedFileCursor(descriptor.beginSnapshot, descriptor.dataFileId), descriptor)
-            }
-    }
+    ): List<DucklakeAddedFilePageEntry> =
+        dataFiles.getDataFilesAddedBetweenPage(tableId, startSnapshot, endSnapshot, after, limit)
 
-    override fun getDataFilesAddedBetween(tableId: Long, startSnapshot: Long, endSnapshot: Long): List<DucklakeDataFile> {
-        val file = DUCKLAKE_DATA_FILE.`as`("file")
-        // Single-table read (no delete join): the insert side reads ALL rows of each file, so
-        // delete-file columns are irrelevant here and left null on the returned DucklakeDataFile.
-        //
-        // A file is in-window if it could hold a row whose ORIGIN snapshot falls in [start, end]:
-        //   - begin_snapshot <= end  (its earliest row is not after the window), AND
-        //   - (begin_snapshot >= start OR partial_max >= start).
-        // For an ordinary file begin_snapshot == the row origin, so this reduces to
-        // begin_snapshot in [start, end]. For a cross-snapshot COMPACTED ("partial") file,
-        // begin_snapshot is only the MIN origin and partial_max the MAX; such a file can begin
-        // BEFORE the window yet still carry in-window rows (partial_max >= start). Widening the
-        // predicate to catch those is the first half of the fix — the page-source side then reads
-        // `_ducklake_internal_snapshot_id` and attributes each row to its true origin snapshot,
-        // dropping rows outside the window. Mirrors upstream DuckLake / datafusion-ducklake #185.
-        return dsl.selectFrom(file)
-            .where(file.TABLE_ID.eq(tableId))
-            .and(file.BEGIN_SNAPSHOT.le(endSnapshot))
-            .and(file.BEGIN_SNAPSHOT.ge(startSnapshot).or(file.PARTIAL_MAX.ge(startSnapshot)))
-            .orderBy(file.BEGIN_SNAPSHOT, file.DATA_FILE_ID)
-            .fetch { r -> toDataFileNoDelete(r) }
-    }
+    override fun getDataFilesAddedBetween(tableId: Long, startSnapshot: Long, endSnapshot: Long): List<DucklakeDataFile> =
+        dataFiles.getDataFilesAddedBetween(tableId, startSnapshot, endSnapshot)
 
-    override fun getDeletionsBetween(tableId: Long, startSnapshot: Long, endSnapshot: Long): List<DucklakeChangeFeedDeletion> {
-        val file = DUCKLAKE_DATA_FILE.`as`("file")
-        val delf = DUCKLAKE_DELETE_FILE.`as`("delf")
-        // All data files of the table (any snapshot) and all delete files of the table (any
-        // snapshot). Bounded by the table's file/delete-operation history; the diff (which delete
-        // file superseded which) is computed in memory, which is Quack-safe (no lateral join) and
-        // keeps the SQL to two single-table scans.
-        val dataFilesById: Map<Long, DucklakeDataFileRecord> = dsl.selectFrom(file)
-            .where(file.TABLE_ID.eq(tableId))
-            .fetch()
-            .associateBy { orZero(it.dataFileId) }
-        val deletesByDataFileId: Map<Long, List<DucklakeDeleteFileRecord>> = dsl.selectFrom(delf)
-            .where(delf.TABLE_ID.eq(tableId))
-            .fetch()
-            .groupBy { orZero(it.dataFileId) }
-            .mapValues { (_, rows) -> rows.sortedBy { orZero(it.beginSnapshot) } }
-
-        val window = startSnapshot..endSnapshot
-        val result = mutableListOf<DucklakeChangeFeedDeletion>()
-        result.addAll(incrementalDeletions(window, deletesByDataFileId, dataFilesById))
-        result.addAll(fullFileDeletions(window, deletesByDataFileId, dataFilesById))
-        return result.sortedWith(compareBy({ it.snapshotId }, { it.dataFilePath }))
-    }
+    override fun getDeletionsBetween(
+        tableId: Long,
+        startSnapshot: Long,
+        endSnapshot: Long,
+    ): List<DucklakeChangeFeedDeletion> = deletions.getDeletionsBetween(tableId, startSnapshot, endSnapshot)
 
     /** SQL-bounded deletion candidates; drain both cursor phases in one owned view before declaring completeness. */
     fun getDeletionsBetweenPage(
         tableId: Long, startSnapshot: Long, endSnapshot: Long, after: DucklakeDeletionCursor?, limit: Int,
-    ): List<DucklakeDeletionPageEntry> {
-        reads.requireReadPage(tableId, endSnapshot, limit)
-        require(startSnapshot in 0..endSnapshot) { "Invalid deletion candidate window" }
-        require(after == null || (after.snapshotId >= 0 && after.dataFileId >= 0 &&
-            if (after.fullFileDelete) after.deleteFileId == null else after.deleteFileId != null && after.deleteFileId >= 0)) {
-            "Invalid deletion candidate cursor"
-        }
-        return DeletionPageQueries(tableId, startSnapshot, endSnapshot).page(after, limit)
-    }
-
-    private inner class DeletionPageQueries(private val tableId: Long, private val start: Long, private val end: Long) {
-        private val ctx = dsl
-        private val file = DUCKLAKE_DATA_FILE.`as`("candidate_file")
-        private val delete = DUCKLAKE_DELETE_FILE.`as`("candidate_delete")
-
-        fun page(after: DucklakeDeletionCursor?, limit: Int): List<DucklakeDeletionPageEntry> {
-            val maximum = associationPageTextLimit(limit)
-            val incremental = if (after?.fullFileDelete == true) emptyList() else incremental(after, limit, maximum)
-            if (incremental.size == limit) return incremental
-            return incremental + full(after?.takeIf { it.fullFileDelete }, limit - incremental.size, maximum)
-        }
-
-        private fun incremental(after: DucklakeDeletionCursor?, limit: Int, maximum: Int): List<DucklakeDeletionPageEntry> {
-            val seek = after?.let { delete.BEGIN_SNAPSHOT.gt(it.snapshotId)
-                .or(delete.BEGIN_SNAPSHOT.eq(it.snapshotId).and(delete.DATA_FILE_ID.gt(it.dataFileId)))
-                .or(delete.BEGIN_SNAPSHOT.eq(it.snapshotId).and(delete.DATA_FILE_ID.eq(it.dataFileId)).and(delete.DELETE_FILE_ID.gt(it.deleteFileId))) }
-                ?: DSL.trueCondition()
-            val query = ctx.select(boundedRecordFields(file, "f", maximum) + boundedRecordFields(delete, "d", maximum)).from(delete).leftJoin(file)
-                .on(file.DATA_FILE_ID.eq(delete.DATA_FILE_ID)).where(delete.TABLE_ID.eq(tableId))
-                .and(delete.BEGIN_SNAPSHOT.le(end)).and(delete.END_SNAPSHOT.isNull.or(delete.END_SNAPSHOT.gt(start)))
-                .and(delete.PARTIAL_MAX.isNull.or(delete.PARTIAL_MAX.ge(start))).and(seek)
-                .orderBy(delete.BEGIN_SNAPSHOT, delete.DATA_FILE_ID, delete.DELETE_FILE_ID).limit(limit + 1)
-            val rows = metadata.fetch(ctx, query) { row ->
-                requirePageText(row, maximum)
-                val data = recordSlice(ctx, file, row, 0)
-                val current = recordSlice(ctx, delete, row, file.fields().size)
-                validateData(data)
-                validateDelete(current, data.dataFileId)
-                data to current
-            }
-            val keys = rows.map { (data, current) -> DucklakeDeletionCursor(false, current.beginSnapshot!!, data.dataFileId, current.deleteFileId) }
-            rejectDuplicateKeys(keys)
-            return rows.take(limit).mapIndexed { index, (data, current) ->
-                val begin = current.beginSnapshot!!
-                val previous = if (begin < start) current else previous(data.dataFileId, begin, maximum)
-                DucklakeDeletionPageEntry(keys[index], buildDeletion(begin, data, false, current, previous))
-            }
-        }
-
-        private fun full(after: DucklakeDeletionCursor?, limit: Int, maximum: Int): List<DucklakeDeletionPageEntry> {
-            val seek = after?.let { file.END_SNAPSHOT.gt(it.snapshotId)
-                .or(file.END_SNAPSHOT.eq(it.snapshotId).and(file.DATA_FILE_ID.gt(it.dataFileId))) } ?: DSL.trueCondition()
-            val query = ctx.select(boundedRecordFields(file, "f", maximum)).from(file).where(file.TABLE_ID.eq(tableId))
-                .and(file.END_SNAPSHOT.between(start, end)).and(seek).orderBy(file.END_SNAPSHOT, file.DATA_FILE_ID).limit(limit + 1)
-            val rows = metadata.fetch(ctx, query) { row ->
-                requirePageText(row, maximum)
-                recordSlice(ctx, file, row, 0).also(::validateData)
-            }
-            val keys = rows.map { DucklakeDeletionCursor(true, requireNotNull(it.endSnapshot), it.dataFileId, null) }
-            rejectDuplicateKeys(keys)
-            return rows.take(limit).mapIndexed { index, data ->
-                val snapshot = requireNotNull(data.endSnapshot)
-                DucklakeDeletionPageEntry(keys[index], buildDeletion(snapshot, data, true, null, previous(data.dataFileId, snapshot, maximum)))
-            }
-        }
-
-        private fun previous(dataFileId: Long, before: Long, maximum: Int): DucklakeDeleteFileRecord? {
-            val query = ctx.select(boundedRecordFields(delete, "p", maximum)).from(delete)
-                .where(delete.TABLE_ID.eq(tableId)).and(delete.DATA_FILE_ID.eq(dataFileId)).and(delete.BEGIN_SNAPSHOT.lt(before))
-                .orderBy(delete.BEGIN_SNAPSHOT.desc(), delete.DELETE_FILE_ID.desc()).limit(2)
-            val rows = metadata.fetch(ctx, query) { row ->
-                requirePageText(row, maximum)
-                recordSlice(ctx, delete, row, 0).also { validateDelete(it, dataFileId) }
-            }
-            if (rows.size == 2 && rows[0].beginSnapshot == rows[1].beginSnapshot) corrupt("Ambiguous previous delete snapshot")
-            return rows.firstOrNull()
-        }
-
-        private fun validateData(row: DucklakeDataFileRecord) {
-            toPagedDataFileNoDelete(row)
-            if (row.tableId != tableId) corrupt("Deletion candidate has a foreign data-file owner")
-        }
-
-        private fun validateDelete(row: DucklakeDeleteFileRecord, dataFileId: Long) {
-            reads.requireReadDescriptor(listOf(row.deleteFileId, row.tableId, row.dataFileId, row.beginSnapshot,
-                row.path, row.pathIsRelative, row.format, row.footerSize))
-            if (row.tableId != tableId || row.dataFileId != dataFileId) corrupt("Deletion candidate has a foreign delete-file owner")
-            if (listOf(row.endSnapshot, row.deleteCount, row.fileSizeBytes, row.partialMax).filterNotNull().any { it < 0 } ||
-                (row.endSnapshot != null && row.endSnapshot!! < row.beginSnapshot!!)) corrupt("Invalid delete-file identity/count/lifetime")
-        }
-
-        private fun rejectDuplicateKeys(keys: List<DucklakeDeletionCursor>) {
-            if (keys.zipWithNext().any { (left, right) -> left == right }) corrupt("Duplicate deletion candidate cursor")
-        }
-
-        private fun corrupt(detail: String): Nothing = throw DucklakeCatalogCorruptionException(detail)
-    }
-
-    private fun associationPageTextLimit(limit: Int): Int = minOf(Spec11ReadMetadataQueries.MAX_TEXT, 16_777_216 / ((limit + 1) * 6))
-
-    private fun boundedRecordFields(table: Table<*>, prefix: String, maximum: Int): List<Field<*>> = table.fields().mapIndexed { index, field ->
-        val bounded = when {
-            field.name == "encryption_key" -> DSL.inline(null as String?) // Not in these DTOs; never transfer unused secret material.
-            field.dataType.isString -> DSL.substring(field.coerce(String::class.java), 1, maximum + 1)
-            else -> field
-        }
-        bounded.`as`("${prefix}_$index")
-    }
-
-    private fun <R : Record> recordSlice(ctx: DSLContext, table: Table<R>, row: Record, offset: Int): R =
-        ctx.newRecord(table).apply { fromArray(*row.intoArray().copyOfRange(offset, offset + table.fields().size)) }
-
-    private fun requirePagedDataIdentity(begin: Long, end: Long?, optional: List<Long?>) {
-        if (optional.filterNotNull().any { it < 0 } || (end != null && end < begin)) {
-            throw DucklakeCatalogCorruptionException("Invalid paged data-file identity/lifetime")
-        }
-    }
-
-    private fun toPagedDataFileNoDelete(row: DucklakeDataFileRecord): DucklakeDataFile {
-        val descriptor = toDataFileNoDelete(row)
-        requirePagedDataIdentity(descriptor.beginSnapshot, descriptor.endSnapshot,
-            listOf(descriptor.rowIdStart, descriptor.partitionId, descriptor.mappingId, descriptor.partialMax))
-        return descriptor
-    }
-
-    /** The delete file of [dataFileId] active just before [before] (largest begin < before). */
-    private fun previousDelete(
-        deletesByDataFileId: Map<Long, List<DucklakeDeleteFileRecord>>,
-        dataFileId: Long,
-        before: Long,
-    ): DucklakeDeleteFileRecord? =
-        deletesByDataFileId[dataFileId]?.lastOrNull { orZero(it.beginSnapshot) < before }
-
-    /** Incremental arm: delete files that may hold deletions recorded within [window].
-     *
-     * A delete file's `begin_snapshot` is only a LOWER bound on the deletion snapshots it holds:
-     * upstream writes 3-column files `(file_path, pos, _ducklake_internal_snapshot_id)` whose rows
-     * span several snapshots — delete consolidation AND `flush_inlined_data`, the latter leaving
-     * `partial_max` NULL — so neither `begin_snapshot in window` nor a `partial_max` gate is a safe
-     * filter (see [DucklakeDataFile.deleteFilePartialMax]). Like upstream `GetTableDeletions`
-     * (`begin_snapshot <= end`), every file that began at or before the window end is a candidate;
-     * the caller then attributes each position to its true deletion snapshot from the embedded
-     * column, or — for a 2-column file — takes `current − previous`. Two prunings ARE sound at the
-     * catalog level: a file retired before the window (`end_snapshot <= start`; all its deletions
-     * predate its retirement) and a recorded `partial_max < start` (upstream's MAX embedded id).
-     *
-     * For a file that began BEFORE the window, [DucklakeChangeFeedDeletion.previousDelete*] is the
-     * file ITSELF: a 2-column file then contributes `current − previous = ∅` (all of its deletions
-     * predate the window — the same self-cancellation upstream's `previous_delete` lateral yields),
-     * while a 3-column file is windowed per row regardless of `previous`. Files that begin inside
-     * the window keep the per-file predecessor (largest `begin < begin_snapshot`). */
-    private fun incrementalDeletions(
-        window: LongRange,
-        deletesByDataFileId: Map<Long, List<DucklakeDeleteFileRecord>>,
-        dataFilesById: Map<Long, DucklakeDataFileRecord>,
-    ): List<DucklakeChangeFeedDeletion> =
-        deletesByDataFileId.values.flatten()
-            .filter { deleteFileMayHoldDeletionsInWindow(it, window) }
-            .mapNotNull { current ->
-                val dataFile = dataFilesById[orZero(current.dataFileId)] ?: return@mapNotNull null
-                val begin = orZero(current.beginSnapshot)
-                val previous =
-                    if (begin < window.first) current
-                    else previousDelete(deletesByDataFileId, orZero(current.dataFileId), begin)
-                buildDeletion(begin, dataFile, fullFileDelete = false, current = current, previous = previous)
-            }
-
-    /** Whether a delete file can hold a deletion whose snapshot falls in [window] — see
-     * [incrementalDeletions] for why `begin_snapshot` alone cannot decide this. */
-    private fun deleteFileMayHoldDeletionsInWindow(delete: DucklakeDeleteFileRecord, window: LongRange): Boolean {
-        val begin = orZero(delete.beginSnapshot)
-        if (begin > window.last) {
-            return false
-        }
-        val end = delete.endSnapshot
-        if (end != null && end <= window.first) {
-            return false // retired before the window: every embedded deletion snapshot < end <= start
-        }
-        val partialMax = delete.partialMax
-        if (partialMax != null && partialMax < window.first) {
-            return false // upstream-recorded MAX embedded snapshot predates the window
-        }
-        return true
-    }
-
-    /** Full-file arm: data files retired within [window] (TRUNCATE / DROP / a DELETE that removed
-     * the last live rows / compaction) — every position not already deleted is retired. */
-    private fun fullFileDeletions(
-        window: LongRange,
-        deletesByDataFileId: Map<Long, List<DucklakeDeleteFileRecord>>,
-        dataFilesById: Map<Long, DucklakeDataFileRecord>,
-    ): List<DucklakeChangeFeedDeletion> =
-        dataFilesById.values
-            .filter { (it.endSnapshot ?: return@filter false) in window }
-            .map { dataFile ->
-                val end = orZero(dataFile.endSnapshot)
-                buildDeletion(end, dataFile, fullFileDelete = true, current = null,
-                    previous = previousDelete(deletesByDataFileId, orZero(dataFile.dataFileId), end))
-            }
-
-    private fun toDataFileNoDelete(r: DucklakeDataFileRecord): DucklakeDataFile {
-        reads.requireReadDescriptor(listOf(r.dataFileId, r.tableId, r.beginSnapshot, r.path, r.pathIsRelative,
-            r.fileFormat, r.recordCount, r.fileSizeBytes, r.footerSize))
-        return DucklakeDataFile(
-            orZero(r.dataFileId),
-            orZero(r.tableId),
-            orZero(r.beginSnapshot),
-            r.endSnapshot,
-            orZero(r.fileOrder),
-            r.path!!,
-            r.pathIsRelative == true,
-            CatalogFileFormat.fromStoredRequired(r.fileFormat),
-            orZero(r.recordCount),
-            orZero(r.fileSizeBytes),
-            orZero(r.footerSize),
-            r.rowIdStart,
-            r.partitionId,
-            null,
-            null,
-            null,
-            null,
-            r.mappingId,
-            r.partialMax,
-            null,
-        )
-    }
-
-    private fun buildDeletion(
-        snapshotId: Long,
-        dataFile: DucklakeDataFileRecord,
-        fullFileDelete: Boolean,
-        current: DucklakeDeleteFileRecord?,
-        previous: DucklakeDeleteFileRecord?,
-    ): DucklakeChangeFeedDeletion =
-        DucklakeChangeFeedDeletion(
-            snapshotId,
-            orZero(dataFile.beginSnapshot),
-            dataFile.path!!,
-            dataFile.pathIsRelative == true,
-            CatalogFileFormat.fromStoredRequired(dataFile.fileFormat),
-            orZero(dataFile.footerSize),
-            orZero(dataFile.fileSizeBytes),
-            dataFile.rowIdStart,
-            orZero(dataFile.recordCount),
-            fullFileDelete,
-            current?.path,
-            current?.pathIsRelative,
-            current?.format,
-            current?.footerSize,
-            current?.partialMax,
-            previous?.path,
-            previous?.pathIsRelative,
-            previous?.format,
-            previous?.footerSize,
-            previous?.partialMax,
-        )
+    ): List<DucklakeDeletionPageEntry> =
+        deletions.getDeletionsBetweenPage(tableId, startSnapshot, endSnapshot, after, limit)
 
     override fun hasPartialDeleteFilesRequiringSnapshotFilter(tableId: Long, snapshotId: Long): Boolean {
         val delf = DUCKLAKE_DELETE_FILE.`as`("delf")
@@ -1559,35 +1148,21 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     ): List<DucklakeInlinedFileDelete> =
         inlinedDeletes.getInlinedFileDeletesBetweenPage(tableId, startSnapshot, endSnapshot, after, limit)
 
-    /** Exact bounded lookup of retained file identities used by positional CDC; absence is incomplete metadata, not a dropped event. */
+    /**
+     * Exact bounded lookup of retained file identities used by positional CDC; absence is incomplete
+     * metadata, not a dropped event.
+     */
     fun getDataFilesByIdsBatch(tableId: Long, dataFileIds: Collection<Long>): List<DucklakeDataFile> {
-        require(dataFileIds.size <= 1024 && dataFileIds.all { it >= 0 }) { "File lookup batch requires at most1024 nonnegative IDs" }
+        require(dataFileIds.size <= 1024 && dataFileIds.all { it >= 0 }) {
+            "File lookup batch requires at most1024 nonnegative IDs"
+        }
         reads.requireReadPage(tableId, currentSnapshotId, dataFileIds.size.coerceAtLeast(1))
         if (dataFileIds.isEmpty()) return emptyList()
-        val ids = dataFileIds.toSet()
-        val file = DUCKLAKE_DATA_FILE.`as`("lookup_file")
-        val maximum = associationPageTextLimit(ids.size)
-        val rows = dsl.select(boundedRecordFields(file, "f", maximum)).from(file).where(file.TABLE_ID.eq(tableId))
-            .and(file.DATA_FILE_ID.`in`(ids)).orderBy(file.DATA_FILE_ID).limit(ids.size + 1).fetch { row ->
-                requirePageText(row, maximum)
-                toPagedDataFileNoDelete(recordSlice(dsl, file, row, 0))
-            }
-        if (rows.size != ids.size || rows.map { it.dataFileId }.toSet() != ids) {
-            throw DucklakeCatalogCorruptionException("File lookup batch has missing/duplicate required identities")
-        }
-        return rows
+        return dataFiles.getDataFilesByIdsBatch(tableId, dataFileIds.toSet())
     }
 
-    override fun getDataFilesByIds(tableId: Long, dataFileIds: Collection<Long>): List<DucklakeDataFile> {
-        if (dataFileIds.isEmpty()) {
-            return emptyList()
-        }
-        val file = DUCKLAKE_DATA_FILE.`as`("file")
-        return dsl.selectFrom(file)
-            .where(file.TABLE_ID.eq(tableId))
-            .and(file.DATA_FILE_ID.`in`(dataFileIds))
-            .fetch { r -> toDataFileNoDelete(r) }
-    }
+    override fun getDataFilesByIds(tableId: Long, dataFileIds: Collection<Long>): List<DucklakeDataFile> =
+        dataFiles.getDataFilesByIds(tableId, dataFileIds)
 
     override fun readInlinedData(
         tableId: Long,
