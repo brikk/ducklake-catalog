@@ -1706,56 +1706,23 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         }
     }
 
-    // ==================== Schema DDL ====================
-
     override fun createSchema(schemaName: String) {
-        val sch = DUCKLAKE_SCHEMA.`as`("sch")
         executeWriteTransaction("create schema $schemaName") { tx ->
-            val schemaId = tx.allocateCatalogId()
-            tx.recordChange(WriteChange.CreatedSchema(schemaName))
-            tx.namespaces.requireSchemaAvailable(schemaName)
-            val schemaUuid = UUID.fromString(newCatalogUuid())
-
-            tx.dsl().insertInto(sch)
-                .set(sch.SCHEMA_ID, schemaId)
-                .set(sch.SCHEMA_UUID, schemaUuid)
-                .set(sch.BEGIN_SNAPSHOT, tx.getNewSnapshotId())
-                .set(sch.SCHEMA_NAME, schemaName)
-                .set(sch.PATH, pathFromName(schemaUuid, schemaName))
-                .set(sch.PATH_IS_RELATIVE, true)
-                .execute()
-
-            tx.incrementSchemaVersion()
+            JdbcDucklakeSchemaDdl(tx, metadata).createSchema(schemaName)
         }
     }
 
     override fun dropSchema(schemaName: String) {
-        val sch = DUCKLAKE_SCHEMA.`as`("sch")
         executeWriteTransaction("drop schema $schemaName") { tx ->
-            val schemaId = tx.resolveSchemaId(schemaName)
-
-            // Refuse on ANY active object, not just tables: upstream's loader throws
-            // ("could not find schema that corresponds to the view entry") when a live view or
-            // macro points at an end-snapshotted schema, taking the whole catalog down for
-            // DuckDB. Mirrors DuckLakeSchemaEntry::TryDropSchema without CASCADE.
-            val stillOwns = tx.activeObjectKindsInSchema(schemaId)
-            if (stillOwns.isNotEmpty()) {
-                throw DucklakeSchemaNotEmptyException(schemaName, stillOwns)
-            }
-
-            tx.recordChange(WriteChange.DroppedSchema(schemaId, schemaName))
-
-            metadata.execute(tx.dsl(), tx.dsl().update(sch)
-                .set(sch.END_SNAPSHOT, tx.getNewSnapshotId())
-                .where(sch.SCHEMA_ID.eq(schemaId))
-                .and(sch.END_SNAPSHOT.isNull)
-                )
-
-            tx.incrementSchemaVersion()
+            JdbcDucklakeSchemaDdl(tx, metadata).dropSchema(schemaName)
         }
     }
 
-    // ==================== Table DDL ====================
+    override fun renameSchema(schemaName: String, newName: String) {
+        executeWriteTransaction("rename schema $schemaName to $newName") { tx ->
+            JdbcDucklakeSchemaDdl(tx, metadata).renameSchema(schemaName, newName)
+        }
+    }
 
     override fun createTable(
         schemaName: String,
@@ -1766,86 +1733,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         dataFileFormat: String?,
     ) {
         columns.forEach { InlinedDataTables.requireNonSystemColumn(it.name) }
-        val tab = DUCKLAKE_TABLE.`as`("tab")
-        val partinfo = DUCKLAKE_PARTITION_INFO.`as`("partinfo")
-        val partcol = DUCKLAKE_PARTITION_COLUMN.`as`("partcol")
-        val pathIsRelative: Boolean = location?.isRelative ?: true
+        val definition = TableDefinition(columns, partitionSpec, location, dataFileFormat)
         executeWriteTransaction("create table $schemaName.$tableName") { tx ->
-            val schemaId = tx.resolveSchemaId(schemaName)
-            tx.recordChange(WriteChange.CreatedTable(schemaId, schemaName, tableName))
-            tx.namespaces.requireRelationAvailable(schemaId, tableName)
-            CatalogNamespaces.requireDistinctColumns(columns)
-            val tableId = tx.allocateCatalogId()
-            val ctx = tx.dsl()
-            val tableUuid = UUID.fromString(newCatalogUuid())
-            val tablePath: String = location?.path ?: pathFromName(tableUuid, tableName)
-
-            // 1. Insert table row
-            ctx.insertInto(tab)
-                .set(tab.TABLE_ID, tableId)
-                .set(tab.TABLE_UUID, tableUuid)
-                .set(tab.BEGIN_SNAPSHOT, tx.getNewSnapshotId())
-                .set(tab.SCHEMA_ID, schemaId)
-                .set(tab.TABLE_NAME, tableName)
-                .set(tab.PATH, tablePath)
-                .set(tab.PATH_IS_RELATIVE, pathIsRelative)
-                .execute()
-
-            // 2. Insert column rows (flattening nested types with parent links)
-            val topLevelColumnIds: MutableMap<String, Long> = linkedMapOf()
-            for (column in columns) {
-                val columnId = insertColumnTree(tx, tableId, column, OptionalLong.empty())
-                topLevelColumnIds[Spec11InlineTypes.identifierKey(column.name)] = columnId
-            }
-
-            // 3. Table stats are NOT created at CREATE TABLE time — DuckDB creates them
-            // only when data is first inserted. Creating them here with zeros causes
-            // DuckDB's GetGlobalTableStats to crash (GetValueInternal on NULL).
-
-            // 4. Insert partition spec if provided
-            if (partitionSpec != null && partitionSpec.isNotEmpty()) {
-                val partitionId = tx.allocateCatalogId()
-
-                ctx.insertInto(partinfo)
-                    .set(partinfo.PARTITION_ID, partitionId)
-                    .set(partinfo.TABLE_ID, tableId)
-                    .set(partinfo.BEGIN_SNAPSHOT, tx.getNewSnapshotId())
-                    .execute()
-
-                var keyIndex: Long = 0
-                for (field in partitionSpec) {
-                    val columnId = topLevelColumnIds[Spec11InlineTypes.identifierKey(field.columnName)]
-                        ?: throw DucklakeEntityNotFoundException("partition column", field.columnName)
-                    ctx.insertInto(partcol)
-                        .set(partcol.PARTITION_ID, partitionId)
-                        .set(partcol.TABLE_ID, tableId)
-                        .set(partcol.PARTITION_KEY_INDEX, keyIndex++)
-                        .set(partcol.COLUMN_ID, columnId)
-                        .set(
-                            partcol.TRANSFORM,
-                            field.transform.toCatalogString(
-                                field.arity?.let { OptionalInt.of(it) } ?: OptionalInt.empty(),
-                            ),
-                        )
-                        .execute()
-                }
-            }
-
-            // 5. Persist the declared data file format as a table-scoped setting. Unversioned
-            // (no snapshot range) like upstream's set_option rows; upstream DuckDB loads
-            // table-scoped settings into an untyped options map at ATTACH, so the key is
-            // interop-safe even though only this connector consumes it.
-            if (dataFileFormat != null) {
-                val meta = DUCKLAKE_METADATA.`as`("meta")
-                ctx.insertInto(meta)
-                    .set(meta.KEY, TABLE_DATA_FILE_FORMAT_KEY)
-                    .set(meta.VALUE, CatalogFileFormat.toStored(dataFileFormat))
-                    .set(meta.SCOPE, TABLE_SETTING_SCOPE)
-                    .set(meta.SCOPE_ID, tableId)
-                    .execute()
-            }
-
-            tx.incrementSchemaVersion(tableId)
+            JdbcDucklakeTableDdl(tx, reads).createTable(schemaName, tableName, definition)
         }
     }
 
@@ -1854,218 +1744,21 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         return CatalogFileFormat.fromStored(
             dsl.select(meta.VALUE)
                 .from(meta)
-                .where(meta.KEY.eq(TABLE_DATA_FILE_FORMAT_KEY))
-                .and(meta.SCOPE.eq(TABLE_SETTING_SCOPE))
+                .where(meta.KEY.eq(JdbcDucklakeTableDdl.TABLE_DATA_FILE_FORMAT_KEY))
+                .and(meta.SCOPE.eq(JdbcDucklakeTableDdl.TABLE_SETTING_SCOPE))
                 .and(meta.SCOPE_ID.eq(tableId))
                 .fetchOne(meta.VALUE))
     }
 
-    /**
-     * Recursively inserts a column and its children into ducklake_column.
-     * Returns the column_id of the inserted column.
-     */
-    private fun insertColumnTree(
-        tx: DucklakeWriteTransaction,
-        tableId: Long,
-        column: TableColumnSpec,
-        parentColumnId: OptionalLong,
-    ): Long {
-        if (!parentColumnId.isPresent) {
-            // Validate the whole subtree once at the root: a type DuckDB cannot parse makes the
-            // catalog unloadable for every DuckDB reader (DucklakeTypeNames).
-            DucklakeTypeNames.validate(column)
-        }
-        val columnId = tx.allocateCatalogId()
-
-        // `default_value = 'NULL'` (the four-char string, not SQL NULL) is upstream's "no
-        // default" sentinel; `default_value_type = 'literal'` is mandatory per upstream's
-        // migration (ducklake_metadata_manager.cpp backfills NULL → 'literal'). `initial_default`
-        // and `default_value_dialect` are left unset (SQL NULL): the dialect is informational
-        // and only meaningful when there's a real expression to interpret. If we ever wire up
-        // user-written Trino DEFAULT expressions, set 'trino' here — the dialect names the SQL
-        // syntax of the expression, which would be plain Trino SQL.
-        val col = DUCKLAKE_COLUMN.`as`("col")
-        tx.dsl().insertInto(col)
-            .set(col.COLUMN_ID, columnId)
-            .set(col.BEGIN_SNAPSHOT, tx.getNewSnapshotId())
-            .set(col.TABLE_ID, tableId)
-            // Upstream stores the globally unique field id here, not a sibling ordinal.
-            .set(col.COLUMN_ORDER, columnId)
-            .set(col.COLUMN_NAME, column.name)
-            .set(col.COLUMN_TYPE, DucklakeTypeNames.canonical(column.ducklakeType))
-            .set(col.DEFAULT_VALUE, "NULL")
-            .set(col.NULLS_ALLOWED, column.nullable)
-            .set(col.PARENT_COLUMN, if (parentColumnId.isPresent) parentColumnId.asLong else null)
-            .set(col.DEFAULT_VALUE_TYPE, "literal")
-            // Upstream writes 'duckdb' on every column row it creates; the 'NULL' sentinel is a
-            // literal in any dialect, so this is purely for row-shape parity.
-            .set(col.DEFAULT_VALUE_DIALECT, "duckdb")
-            .execute()
-
-        for (child in column.children) {
-            insertColumnTree(tx, tableId, child, OptionalLong.of(columnId))
-        }
-
-        return columnId
-    }
-
     override fun dropTable(schemaName: String, tableName: String) {
-        val tab = DUCKLAKE_TABLE.`as`("tab")
-        val col = DUCKLAKE_COLUMN.`as`("col")
-        val file = DUCKLAKE_DATA_FILE.`as`("file")
-        val delfile = DUCKLAKE_DELETE_FILE.`as`("delfile")
-        val partinfo = DUCKLAKE_PARTITION_INFO.`as`("partinfo")
         executeWriteTransaction("drop table $schemaName.$tableName") { tx ->
-            val schemaId = tx.resolveSchemaId(schemaName)
-            val tableId = tx.resolveTableId(schemaId, tableName)
-            val ctx = tx.dsl()
-            val newSnapshotId = tx.getNewSnapshotId()
-
-            // End-snapshot the table row. Routed through `metadata` because the
-            // Quack RPC binder rejects UPDATE on attached-metadata tables with
-            // "Can only update base table". Pass-through on PG / local DuckDB.
-            metadata.execute(
-                ctx,
-                ctx.update(tab)
-                    .set(tab.END_SNAPSHOT, newSnapshotId)
-                    .where(tab.TABLE_ID.eq(tableId))
-                    .and(tab.END_SNAPSHOT.isNull),
-            )
-
-            // End-snapshot all active columns
-            metadata.execute(
-                ctx,
-                ctx.update(col)
-                    .set(col.END_SNAPSHOT, newSnapshotId)
-                    .where(col.TABLE_ID.eq(tableId))
-                    .and(col.END_SNAPSHOT.isNull),
-            )
-
-            // End-snapshot all active data files
-            metadata.execute(
-                ctx,
-                ctx.update(file)
-                    .set(file.END_SNAPSHOT, newSnapshotId)
-                    .where(file.TABLE_ID.eq(tableId))
-                    .and(file.END_SNAPSHOT.isNull),
-            )
-
-            // End-snapshot all active delete files (matched via data_file subquery)
-            metadata.execute(
-                ctx,
-                ctx.update(delfile)
-                    .set(delfile.END_SNAPSHOT, newSnapshotId)
-                    .where(
-                        delfile.DATA_FILE_ID.`in`(
-                            DSL.select(file.DATA_FILE_ID)
-                                .from(file)
-                                .where(file.TABLE_ID.eq(tableId)),
-                        ),
-                    )
-                    .and(delfile.END_SNAPSHOT.isNull),
-            )
-
-            // End-snapshot partition info
-            metadata.execute(
-                ctx,
-                ctx.update(partinfo)
-                    .set(partinfo.END_SNAPSHOT, newSnapshotId)
-                    .where(partinfo.TABLE_ID.eq(tableId))
-                    .and(partinfo.END_SNAPSHOT.isNull),
-            )
-            // Upstream DropTables also retires the table's tags, column tags and sort spec.
-            val tag = DUCKLAKE_TAG.`as`("tag")
-            metadata.execute(
-                ctx,
-                ctx.update(tag).set(tag.END_SNAPSHOT, newSnapshotId)
-                    .where(tag.OBJECT_ID.eq(tableId)).and(tag.END_SNAPSHOT.isNull),
-            )
-            val coltag = DUCKLAKE_COLUMN_TAG.`as`("coltag")
-            metadata.execute(
-                ctx,
-                ctx.update(coltag).set(coltag.END_SNAPSHOT, newSnapshotId)
-                    .where(coltag.TABLE_ID.eq(tableId)).and(coltag.END_SNAPSHOT.isNull),
-            )
-            val sortinfo = DUCKLAKE_SORT_INFO.`as`("sortinfo")
-            metadata.execute(
-                ctx,
-                ctx.update(sortinfo).set(sortinfo.END_SNAPSHOT, newSnapshotId)
-                    .where(sortinfo.TABLE_ID.eq(tableId)).and(sortinfo.END_SNAPSHOT.isNull),
-            )
-
-            // Table-scoped settings rows are unversioned, so remove them outright (table ids
-            // are never reused; a leftover row would be junk, not a time-travel artifact).
-            val meta = DUCKLAKE_METADATA.`as`("meta")
-            metadata.execute(
-                ctx,
-                ctx.deleteFrom(meta)
-                    .where(meta.SCOPE.eq(TABLE_SETTING_SCOPE))
-                    .and(meta.SCOPE_ID.eq(tableId)),
-            )
-
-            // Table-level statistics are likewise unversioned ("describe the latest committed
-            // snapshot" per the spec); a dropped table has no latest state, time travel never
-            // reads these rows, and the spec allows them to be absent. Removing them here rather
-            // than at snapshot expiry stops dropped-table rows from dominating the stats tables
-            // under create/drop-heavy workloads, where they would otherwise be scanned by every
-            // insert's per-table stats probe until the next expiry pass.
-            val tabstats = DUCKLAKE_TABLE_STATS.`as`("tabstats")
-            metadata.execute(ctx, ctx.deleteFrom(tabstats).where(tabstats.TABLE_ID.eq(tableId)))
-            val tabcolst = DUCKLAKE_TABLE_COLUMN_STATS.`as`("tabcolst")
-            metadata.execute(ctx, ctx.deleteFrom(tabcolst).where(tabcolst.TABLE_ID.eq(tableId)))
-
-            tx.incrementSchemaVersion() // dropped: no ducklake_schema_versions row (upstream writes them for new/altered only)
-            tx.recordChange(WriteChange.DroppedTable(tableId))
+            JdbcDucklakeTableDdl(tx, reads).dropTable(schemaName, tableName)
         }
     }
 
     override fun truncateTable(schemaName: String, tableName: String) {
-        val file = DUCKLAKE_DATA_FILE.`as`("file")
-        val delfile = DUCKLAKE_DELETE_FILE.`as`("delfile")
         executeWriteTransaction("truncate table $schemaName.$tableName") { tx ->
-            val schemaId = tx.resolveSchemaId(schemaName)
-            val tableId = tx.resolveTableId(schemaId, tableName)
-            val ctx = tx.dsl()
-            val newSnapshotId = tx.getNewSnapshotId()
-
-            // Capture the active data-file ids before clearing — for the conflict matrix's
-            // deleted_from_table entry (it keys on table id, but the set keeps the change honest).
-            val clearedFileIds: Set<Long> = ctx.select(file.DATA_FILE_ID)
-                .from(file)
-                .where(file.TABLE_ID.eq(tableId))
-                .and(activeAt(file, tx.getCurrentSnapshotId()))
-                .fetchSet(file.DATA_FILE_ID)
-                .filterNotNull()
-                .toSet()
-
-            // End-snapshot active delete files first (they reference data files), then the data
-            // files themselves. Routed through `metadata` so the Quack RPC binder accepts the
-            // UPDATE on attached-metadata tables (pass-through on PG / local DuckDB).
-            metadata.execute(
-                ctx,
-                ctx.update(delfile)
-                    .set(delfile.END_SNAPSHOT, newSnapshotId)
-                    .where(
-                        delfile.DATA_FILE_ID.`in`(
-                            DSL.select(file.DATA_FILE_ID)
-                                .from(file)
-                                .where(file.TABLE_ID.eq(tableId)),
-                        ),
-                    )
-                    .and(delfile.END_SNAPSHOT.isNull),
-            )
-            metadata.execute(
-                ctx,
-                ctx.update(file)
-                    .set(file.END_SNAPSHOT, newSnapshotId)
-                    .where(file.TABLE_ID.eq(tableId))
-                    .and(file.END_SNAPSHOT.isNull),
-            )
-
-            endSnapshotLiveInlinedRows(ctx, tableId, newSnapshotId, "truncate")
-
-            // Data change, not schema — do NOT bump the schema version (matches DELETE/MERGE).
-            tx.recordChange(WriteChange.DeletedFromTable(tableId, clearedFileIds))
+            JdbcDucklakeTableDdl(tx, reads).truncateTable(schemaName, tableName)
         }
     }
 
@@ -2225,293 +1918,15 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         }
     }
 
-    /**
-     * End-snapshot every live inlined row across all of a table's per-schema-version inlined
-     * tables, at [newSnapshotId]. Shared by truncate and flush. The per-version table is
-     * dynamically named; a DataAccessException means the metadata points at a dropped /
-     * never-materialized table — skip it, as getInlinedDataInfos does. Routed through
-     * `metadata` so the Quack RPC binder accepts the UPDATE on attached-metadata tables.
-     */
-    private fun endSnapshotLiveInlinedRows(ctx: DSLContext, tableId: Long, newSnapshotId: Long, operation: String) {
-        val inlinedTables = DUCKLAKE_INLINED_DATA_TABLES.`as`("inlined")
-        val schemaVersions: List<Long> = ctx.select(inlinedTables.SCHEMA_VERSION)
-            .from(inlinedTables)
-            .where(inlinedTables.TABLE_ID.eq(tableId))
-            .fetch(inlinedTables.SCHEMA_VERSION)
-            .filterNotNull()
-        for (schemaVersion in schemaVersions) {
-            val inlined = reads.inlinedDataTable(ctx, tableId, schemaVersion)
-            if (!reads.dynamicTableExists(ctx, inlined.name)) continue
-            try {
-                metadata.execute(
-                    ctx,
-                    ctx.update(inlined.table)
-                        .set(inlined.endSnapshot, newSnapshotId)
-                        .where(inlined.endSnapshot.isNull),
-                )
-            }
-            catch (e: DataAccessException) {
-                reads.rethrowUnlessMissingTable(e, inlined.name, "end-snapshot inlined rows during $operation")
-            }
-        }
-    }
-
     override fun renameTable(tableId: Long, targetSchemaName: String, newTableName: String) {
-        val tab = DUCKLAKE_TABLE.`as`("tab")
         executeWriteTransaction("rename table $tableId to $targetSchemaName.$newTableName") { tx ->
-            val ctx = tx.dsl()
-
-            val existing = metadata.fetchOne(
-                ctx,
-                ctx.selectFrom(tab)
-                    .where(tab.TABLE_ID.eq(tableId))
-                    .and(activeAt(tab, tx.getCurrentSnapshotId())),
-            ) ?: throw DucklakeEntityNotFoundException("table", tableId.toString())
-
-            val targetSchemaId = tx.resolveSchemaId(targetSchemaName)
-            if (targetSchemaId != existing.get(tab.SCHEMA_ID)) {
-                // Table data paths are SCHEMA-relative (resolved as schemaPath + tablePath), so
-                // re-pointing schema_id would leave the data files unreachable under the new
-                // schema's path. Upstream has no cross-schema rename either.
-                throw DucklakeInvalidOperationException(
-                    "Renaming a table across schemas is not supported: table data paths are schema-relative")
-            }
-            tx.recordChange(WriteChange.CreatedTable(targetSchemaId, targetSchemaName, newTableName))
-            tx.namespaces.requireRelationAvailable(targetSchemaId, newTableName)
-
-            // End-snapshot the current version; re-insert under the same table_id/uuid/path —
-            // only name (and possibly schema_id) change, so data files and history stay put.
-            metadata.execute(
-                ctx,
-                ctx.update(tab)
-                    .set(tab.END_SNAPSHOT, tx.getNewSnapshotId())
-                    .where(tab.TABLE_ID.eq(tableId))
-                    .and(tab.END_SNAPSHOT.isNull),
-            )
-            ctx.insertInto(tab)
-                .set(tab.TABLE_ID, tableId)
-                .set(tab.TABLE_UUID, existing.get(tab.TABLE_UUID))
-                .set(tab.BEGIN_SNAPSHOT, tx.getNewSnapshotId())
-                .set(tab.SCHEMA_ID, targetSchemaId)
-                .set(tab.TABLE_NAME, newTableName)
-                .set(tab.PATH, existing.get(tab.PATH))
-                .set(tab.PATH_IS_RELATIVE, existing.get(tab.PATH_IS_RELATIVE))
-                .execute()
-
-            tx.incrementSchemaVersion(tableId)
-            // Upstream records a RENAMED table as `created_table:"schema"."new_name"` (no drop, no
-            // alter — ducklake_transaction.cpp GetTransactionTableChanges, LocalChangeType::RENAMED).
-            // That is what lets a concurrent `CREATE TABLE schema.new_name` on either side be
-            // detected as a name collision by the created-tables matrix check. altered_table is kept
-            // as well: the library's lineage of the table changed, so a concurrent INSERT that
-            // resolved the table by its OLD name is made to re-plan.
-            tx.recordChange(WriteChange.AlteredTable(tableId))
-        }
-    }
-
-    override fun renameSchema(schemaName: String, newName: String) {
-        val sch = DUCKLAKE_SCHEMA.`as`("sch")
-        val tab = DUCKLAKE_TABLE.`as`("tab")
-        val view = DUCKLAKE_VIEW.`as`("view")
-        val macro = DUCKLAKE_MACRO.`as`("macro")
-        executeWriteTransaction("rename schema $schemaName to $newName") { tx ->
-            val ctx = tx.dsl()
-            val schemaId = tx.resolveSchemaId(schemaName)
-
-            val existing = metadata.fetchOne(
-                ctx,
-                ctx.selectFrom(sch)
-                    .where(sch.SCHEMA_ID.eq(schemaId))
-                    .and(activeAt(sch, tx.getCurrentSnapshotId())),
-            ) ?: throw DucklakeEntityNotFoundException("schema", schemaName)
-
-            tx.recordChange(WriteChange.DroppedSchema(schemaId, schemaName))
-            tx.recordChange(WriteChange.CreatedSchema(newName))
-            tx.namespaces.requireSchemaAvailable(newName)
-
-            // ducklake_schema has a PRIMARY KEY on schema_id (upstream DDL), so a rename
-            // cannot be a same-id versioned-row replacement like table renames. Instead the
-            // renamed schema gets a NEW schema_id — old row end-snapshotted, so time travel
-            // keeps resolving the old name — and every active table/view/macro row in it is
-            // re-pointed via its own versioned-row replacement (those tables have no PK).
-            // The new schema row keeps the OLD path, so schema-relative table paths resolve
-            // unchanged and no data moves. Recorded as dropped+created: upstream's change
-            // vocabulary has no schema-rename type (its parser throws on unknown types), and
-            // that pair is the honest conflict surface either way.
-            val newSchemaId = tx.allocateCatalogId()
-
-            metadata.execute(
-                ctx,
-                ctx.update(sch)
-                    .set(sch.END_SNAPSHOT, tx.getNewSnapshotId())
-                    .where(sch.SCHEMA_ID.eq(schemaId))
-                    .and(sch.END_SNAPSHOT.isNull),
-            )
-            ctx.insertInto(sch)
-                .set(sch.SCHEMA_ID, newSchemaId)
-                // schema_id is the versioned row key and must change (upstream declares it PRIMARY
-                // KEY), but schema_uuid is the logical identity and survives the rename.
-                .set(sch.SCHEMA_UUID, existing.get(sch.SCHEMA_UUID))
-                .set(sch.BEGIN_SNAPSHOT, tx.getNewSnapshotId())
-                .set(sch.SCHEMA_NAME, newName)
-                .set(sch.PATH, existing.get(sch.PATH))
-                .set(sch.PATH_IS_RELATIVE, existing.get(sch.PATH_IS_RELATIVE))
-                .execute()
-
-            val activeTables = metadata.fetch(
-                ctx,
-                ctx.selectFrom(tab)
-                    .where(tab.SCHEMA_ID.eq(schemaId))
-                    .and(activeAt(tab, tx.getCurrentSnapshotId())),
-            )
-            for (t in activeTables) {
-                val tableId = t.get(tab.TABLE_ID)!!
-                metadata.execute(
-                    ctx,
-                    ctx.update(tab)
-                        .set(tab.END_SNAPSHOT, tx.getNewSnapshotId())
-                        .where(tab.TABLE_ID.eq(tableId))
-                        .and(tab.END_SNAPSHOT.isNull),
-                )
-                ctx.insertInto(tab)
-                    .set(tab.TABLE_ID, tableId)
-                    .set(tab.TABLE_UUID, t.get(tab.TABLE_UUID))
-                    .set(tab.BEGIN_SNAPSHOT, tx.getNewSnapshotId())
-                    .set(tab.SCHEMA_ID, newSchemaId)
-                    .set(tab.TABLE_NAME, t.get(tab.TABLE_NAME))
-                    .set(tab.PATH, t.get(tab.PATH))
-                    .set(tab.PATH_IS_RELATIVE, t.get(tab.PATH_IS_RELATIVE))
-                    .execute()
-                tx.recordChange(WriteChange.AlteredTable(tableId))
-                // Re-pointing schema_id changes the table's catalog definition. Record the new
-                // schema version for this table so schema-version reads resolve the move.
-                tx.incrementSchemaVersion(tableId)
-            }
-
-            val activeViews = metadata.fetch(
-                ctx,
-                ctx.selectFrom(view)
-                    .where(view.SCHEMA_ID.eq(schemaId))
-                    .and(activeAt(view, tx.getCurrentSnapshotId())),
-            )
-            for (v in activeViews) {
-                val viewId = v.get(view.VIEW_ID)!!
-                metadata.execute(
-                    ctx,
-                    ctx.update(view)
-                        .set(view.END_SNAPSHOT, tx.getNewSnapshotId())
-                        .where(view.VIEW_ID.eq(viewId))
-                        .and(view.END_SNAPSHOT.isNull),
-                )
-                ctx.insertInto(view)
-                    .set(view.VIEW_ID, viewId)
-                    .set(view.VIEW_UUID, v.get(view.VIEW_UUID))
-                    .set(view.BEGIN_SNAPSHOT, tx.getNewSnapshotId())
-                    .set(view.SCHEMA_ID, newSchemaId)
-                    .set(view.VIEW_NAME, v.get(view.VIEW_NAME))
-                    .set(view.DIALECT, v.get(view.DIALECT))
-                    .set(view.SQL, v.get(view.SQL))
-                    .set(view.COLUMN_ALIASES, v.get(view.COLUMN_ALIASES))
-                    .execute()
-                tx.recordChange(WriteChange.AlteredView(viewId))
-            }
-
-            // Macros also carry schema_id. This connector never creates them, but a DuckDB
-            // writer may have; their impl/parameter rows key on macro_id, so re-pointing the
-            // ducklake_macro row is the whole move. No macro-alter change type exists — the
-            // schema-level dropped+created already covers the conflict surface.
-            val activeMacros = metadata.fetch(
-                ctx,
-                ctx.selectFrom(macro)
-                    .where(macro.SCHEMA_ID.eq(schemaId))
-                    .and(activeAt(macro, tx.getCurrentSnapshotId())),
-            )
-            for (m in activeMacros) {
-                val macroId = m.get(macro.MACRO_ID)
-                metadata.execute(
-                    ctx,
-                    ctx.update(macro)
-                        .set(macro.END_SNAPSHOT, tx.getNewSnapshotId())
-                        .where(macro.SCHEMA_ID.eq(schemaId))
-                        .and(macro.MACRO_ID.eq(macroId))
-                        .and(macro.END_SNAPSHOT.isNull),
-                )
-                ctx.insertInto(macro)
-                    .set(macro.SCHEMA_ID, newSchemaId)
-                    .set(macro.MACRO_ID, macroId)
-                    .set(macro.MACRO_NAME, m.get(macro.MACRO_NAME))
-                    .set(macro.BEGIN_SNAPSHOT, tx.getNewSnapshotId())
-                    .execute()
-            }
-
-            // Schema-scoped settings are unversioned and schema_id is never reused: move them to
-            // the replacement id. Without this, a rename silently loses settings such as
-            // data_inlining_row_limit / parquet_compression.
-            val meta = DUCKLAKE_METADATA.`as`("meta")
-            metadata.execute(
-                ctx,
-                ctx.update(meta)
-                    .set(meta.SCOPE_ID, newSchemaId)
-                    .where(meta.SCOPE.eq(SCHEMA_SETTING_SCOPE))
-                    .and(meta.SCOPE_ID.eq(schemaId)),
-            )
-
-            // Tags (including comments) are snapshot-versioned. Preserve the old-id rows for time
-            // travel and copy each active tag to the replacement schema id at the rename snapshot.
-            val tag = DUCKLAKE_TAG.`as`("tag")
-            val activeTags = metadata.fetch(
-                ctx,
-                ctx.select(tag.KEY, tag.VALUE)
-                    .from(tag)
-                    .where(tag.OBJECT_ID.eq(schemaId))
-                    .and(activeAt(tag, tx.getCurrentSnapshotId())),
-            )
-            if (activeTags.isNotEmpty()) {
-                metadata.execute(
-                    ctx,
-                    ctx.update(tag)
-                        .set(tag.END_SNAPSHOT, tx.getNewSnapshotId())
-                        .where(tag.OBJECT_ID.eq(schemaId))
-                        .and(tag.END_SNAPSHOT.isNull),
-                )
-                activeTags.forEach { oldTag ->
-                    ctx.insertInto(tag)
-                        .set(tag.OBJECT_ID, newSchemaId)
-                        .set(tag.BEGIN_SNAPSHOT, tx.getNewSnapshotId())
-                        .set(tag.KEY, oldTag.get(tag.KEY))
-                        .set(tag.VALUE, oldTag.get(tag.VALUE))
-                        .execute()
-                }
-            }
-
-            tx.incrementSchemaVersion()
+            JdbcDucklakeTableDdl(tx, reads).renameTable(tableId, targetSchemaName, newTableName)
         }
     }
 
     override fun setTableComment(tableId: Long, comment: String?) {
-        val tag = DUCKLAKE_TAG.`as`("tag")
         executeWriteTransaction("set comment on table $tableId") { tx ->
-            val ctx = tx.dsl()
-            metadata.execute(
-                ctx,
-                ctx.update(tag)
-                    .set(tag.END_SNAPSHOT, tx.getNewSnapshotId())
-                    .where(tag.OBJECT_ID.eq(tableId))
-                    .and(tag.KEY.eq(COMMENT_TAG_KEY))
-                    .and(tag.END_SNAPSHOT.isNull),
-            )
-            if (comment != null) {
-                ctx.insertInto(tag)
-                    .set(tag.OBJECT_ID, tableId)
-                    .set(tag.BEGIN_SNAPSHOT, tx.getNewSnapshotId())
-                    .set(tag.KEY, COMMENT_TAG_KEY)
-                    .set(tag.VALUE, comment)
-                    .execute()
-            }
-            // Any ALTER bumps schema_version upstream; DuckDB caches the catalog per schema_version,
-            // so without the bump it would show the stale comment until the next DDL.
-            tx.incrementSchemaVersion(tableId)
-            tx.recordChange(WriteChange.AlteredTable(tableId))
+            JdbcDucklakeTableDdl(tx, reads).setTableComment(tableId, comment)
         }
     }
 
@@ -2520,35 +1935,14 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         return dsl.select(tag.VALUE)
             .from(tag)
             .where(tag.OBJECT_ID.eq(tableId))
-            .and(tag.KEY.eq(COMMENT_TAG_KEY))
+            .and(tag.KEY.eq(JdbcDucklakeTableDdl.COMMENT_TAG_KEY))
             .and(activeAt(tag, snapshotId))
             .fetchOne(tag.VALUE)
     }
 
     override fun setColumnComment(tableId: Long, columnId: Long, comment: String?) {
-        val ctag = DUCKLAKE_COLUMN_TAG.`as`("ctag")
         executeWriteTransaction("set comment on column $columnId of table $tableId") { tx ->
-            val ctx = tx.dsl()
-            metadata.execute(
-                ctx,
-                ctx.update(ctag)
-                    .set(ctag.END_SNAPSHOT, tx.getNewSnapshotId())
-                    .where(ctag.TABLE_ID.eq(tableId))
-                    .and(ctag.COLUMN_ID.eq(columnId))
-                    .and(ctag.KEY.eq(COMMENT_TAG_KEY))
-                    .and(ctag.END_SNAPSHOT.isNull),
-            )
-            if (comment != null) {
-                ctx.insertInto(ctag)
-                    .set(ctag.TABLE_ID, tableId)
-                    .set(ctag.COLUMN_ID, columnId)
-                    .set(ctag.BEGIN_SNAPSHOT, tx.getNewSnapshotId())
-                    .set(ctag.KEY, COMMENT_TAG_KEY)
-                    .set(ctag.VALUE, comment)
-                    .execute()
-            }
-            tx.incrementSchemaVersion(tableId)
-            tx.recordChange(WriteChange.AlteredTable(tableId))
+            JdbcDucklakeTableDdl(tx, reads).setColumnComment(tableId, columnId, comment)
         }
     }
 
@@ -2557,7 +1951,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         return dsl.select(ctag.COLUMN_ID, ctag.VALUE)
             .from(ctag)
             .where(ctag.TABLE_ID.eq(tableId))
-            .and(ctag.KEY.eq(COMMENT_TAG_KEY))
+            .and(ctag.KEY.eq(JdbcDucklakeTableDdl.COMMENT_TAG_KEY))
             .and(activeAt(ctag, snapshotId))
             .fetch()
             .mapNotNull { r ->
@@ -3449,14 +2843,6 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         private val log: System.Logger = System.getLogger(JdbcDucklakeCatalog::class.java.name)
         private const val CONFLICT_CHANGE_SUMMARY_LIMIT = 10
 
-        // Table-scoped ducklake_metadata setting persisted at CREATE TABLE when the user
-        // declares WITH (data_file_format = ...); read back by write-format resolution.
-        private const val TABLE_DATA_FILE_FORMAT_KEY = "data_file_format"
-        private const val TABLE_SETTING_SCOPE = "table"
-        private const val SCHEMA_SETTING_SCOPE = "schema"
-
-        // Tag key upstream COMMENT ON writes into ducklake_tag / ducklake_column_tag.
-        private const val COMMENT_TAG_KEY = "comment"
 
         // Optimistic-retry tuning. Defaults match the upstream DuckLake C++ extension
         // (`ducklake_max_retry_count` / `retry_wait_ms` / `retry_backoff` in
@@ -3552,17 +2938,6 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                         " the first transaction's deletions, so this conflict is not retried.",
                 )
             }
-        }
-
-        /**
-         * Default storage directory for a new schema/table: `<name>/` when the name is path-safe
-         * (`[A-Za-z0-9_-]`), otherwise `<uuid>/` — upstream `DuckLakeCatalog::GeneratePathFromName`.
-         * A name with spaces, dots, slashes or non-ASCII would otherwise become a hazardous or
-         * non-portable directory name.
-         */
-        private fun pathFromName(uuid: UUID, name: String): String {
-            val safe = name.isNotEmpty() && name.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '_' || it == '-' }
-            return (if (safe) name else uuid.toString()) + "/"
         }
 
         /** The first [DucklakeException] in the cause chain (typed conflicts, not-found, ...), if any. */
