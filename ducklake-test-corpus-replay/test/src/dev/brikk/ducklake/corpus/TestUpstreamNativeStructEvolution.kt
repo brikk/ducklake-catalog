@@ -9,23 +9,23 @@ import java.util.concurrent.TimeUnit
 
 /** Runs WHOLE unmodified newer upstream regressions; expected failures are never accepted as passes. */
 @Tag("upstream-r02-native")
-class TestUpstreamR02NativeGate {
+class TestUpstreamNativeStructEvolution {
     private val root = Path.of(System.getProperty("ducklake.read.fixtures"))
 
     @Test
-    fun `native rejects nonliteral added STRUCT field defaults`() = qualify(
+    fun `native rejects nonliteral added STRUCT field defaults`() = replayAndAssert(
         "test/sql/alter/add_struct_field_non_literal_default.test", "53e969c884d09270376b2d7553978751a7b81882337b6efbdcdd0ac719c8286a")
 
     @Test
-    fun `native retains same transaction added struct field identities`() = qualify(
+    fun `native retains same transaction added struct field identities`() = replayAndAssert(
         "test/sql/alter/add_struct_alter_same_transaction.test", "94bcc8bbc2b810588a081d94c117acd8f449f93dc46caa9f0b0e815fbe85e43d")
 
     @Test
-    fun `native reads and flushes genuine legacy STRUCT order without changing values`() = qualify(
+    fun `native reads and flushes genuine legacy STRUCT order without changing values`() = replayAndAssert(
         "test/sql/migration/v10_inlined_struct_field_order.test", "a015a0482246894223944f601b29b5663087c2cf40631ed2a9e4751095a3c257", true)
 
-    private fun qualify(path: String, digest: String, legacy: Boolean = false) {
-        val temp = Files.createTempDirectory(Path.of("/tmp/opencode"), "catalog-r02-native-gate-")
+    private fun replayAndAssert(path: String, digest: String, legacy: Boolean = false) {
+        val temp = Files.createTempDirectory(Path.of("/tmp/opencode"), "catalog-native-struct-")
         val reports = Files.createDirectories(Path.of(System.getProperty("ducklake.nativeGate.reports")))
         val output = reports.resolve(path.substringAfterLast('/') + ".log")
         val java = Path.of(System.getProperty("java.home"), "bin", "java")

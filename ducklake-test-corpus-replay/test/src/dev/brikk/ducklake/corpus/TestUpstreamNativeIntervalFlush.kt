@@ -11,7 +11,7 @@ import java.sql.DriverManager
 
 /** A native failure is a failed separate gate, never a replacement golden or expected pass. */
 @Tag("upstream-r03-native")
-class TestUpstreamR03IntervalNativeGate {
+class TestUpstreamNativeIntervalFlush {
     @Test
     @Timeout(60)
     fun `acknowledged inline interval components and microseconds survive native flush`() {

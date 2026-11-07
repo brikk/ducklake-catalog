@@ -92,7 +92,7 @@ internal class TestSpec11FileInitialDefaults {
         }
 
         @Test
-        fun nonNullUnknownHistoryRejectsWhileNativeLiteralNullExpressionStaysQualified() {
+        fun nonNullUnknownHistoryRejectsWhileNativeLiteralNullExpressionRemainsReadable() {
             fixture().use { f ->
                 f.native("CALL lake.set_option('data_inlining_row_limit',1); CREATE TABLE lake.t(i INTEGER); " +
                     "INSERT INTO lake.t VALUES(1),(2); INSERT INTO lake.t VALUES(3); " +

@@ -26,7 +26,7 @@ class TestSpec11InlineProjection {
         DucklakeColumn(id, 0, null, 1, id, name, type, true, parent, default)
 
     @Test
-    fun payloadPagesDoNotQualifyCompositeMapKeysEvenForANullCell() {
+    fun payloadPagesRejectCompositeMapKeysEvenForANullCell() {
         val type = InlinedTypeNode("map", "m", listOf(InlinedTypeNode("struct", "key", listOf(InlinedTypeNode("int32", "a"))),
             InlinedTypeNode("int32", "value")))
         val projection = Spec11InlineProjection.Projection(DSL.inline(null as Any?), type, false)
@@ -35,7 +35,7 @@ class TestSpec11InlineProjection {
     }
 
     @Test
-    fun missingNullDefaultsDoNotCertifyUnqualifiedPayloadTypesOnEitherProjectionEngine() {
+    fun missingNullDefaultsDoNotAllowUnsupportedPayloadTypesOnEitherProjectionEngine() {
         val target = listOf(column(1, "v", "variant"))
         assertThatThrownBy { Spec11ReadCompatibility.projections(DSL.using(SQLDialect.DUCKDB), "t", emptyList(), target, listOf(1)) }
             .isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining("variant")
@@ -78,7 +78,7 @@ class TestSpec11InlineProjection {
     }
 
     @Test
-    fun parserAcceptsQualifiedNestedTypesButDoesNotTreatStructOrderAsIdentity() {
+    fun parserAcceptsSupportedNestedTypesButDoesNotTreatStructOrderAsIdentity() {
         val first = Spec11InlineTypes.parsePhysical("STRUCT(a INTEGER, \"comma, quote\"\"\" MAP(VARCHAR, STRUCT(x DECIMAL(10,2))[]))")
         val reordered = Spec11InlineTypes.parsePhysical("STRUCT(\"comma, quote\"\"\" MAP(VARCHAR, STRUCT(x DECIMAL(10,2))[]), a INTEGER)")
         assertThat(Spec11InlineTypes.samePhysical(first, reordered)).isTrue()
@@ -90,7 +90,7 @@ class TestSpec11InlineProjection {
     }
 
     @Test
-    fun physicalTypesCannotInjectSqlOrGuessUnqualifiedLayouts() {
+    fun physicalTypesCannotInjectSqlOrGuessUnsupportedLayouts() {
         for (sql in listOf("INTEGER); SELECT 1 --", "STRUCT(a INTEGER, a INTEGER)", "STRUCT(a INTEGER, A INTEGER)",
             "STRUCT(a INTEGER", "STRUCT(\"bad INTEGER)", "INTEGER[2]", "VARIANT", "TIME_NS trailing", "DECIMAL(39,0)",
             "DECIMAL(2,3)", "MAP(INTEGER)", "STRUCT()", "INTEGER garbage")) {
@@ -132,7 +132,7 @@ class TestSpec11InlineProjection {
     }
 
     @Test
-    fun unqualifiedDefaultTypesAreRejectedBeforeTheyCanBecomeSql() {
+    fun unsupportedDefaultTypesAreRejectedBeforeTheyCanBecomeSql() {
         val ctx = DSL.using(SQLDialect.DUCKDB)
         for (type in listOf("variant", "time_ns); SELECT 1 --", "interval trailing", "varchar); SELECT 1 --")) {
             assertThatThrownBy { Spec11ReadCompatibility.projections(ctx, "t", emptyList(),

@@ -58,7 +58,7 @@ internal class TestCatalogColumnTypes {
         }
     }
 
-    @Test fun nullEmptyAndOversizedTypesCannotQualifyBounds() = database { ctx ->
+    @Test fun nullEmptyAndOversizedTypesCannotProduceBounds() = database { ctx ->
         for (type in listOf("NULL", "''", "repeat('x',257)")) {
             ctx.execute("DELETE FROM ducklake_column")
             ctx.execute("INSERT INTO ducklake_column VALUES(1,$type,9,1,NULL,NULL)")

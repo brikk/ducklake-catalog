@@ -427,7 +427,7 @@ class TestSpec11ReadPreview {
     }
 
     @Test
-    fun unqualifiedVariantPayloadsFailExplicitlyWhileCountsRemainReadable() {
+    fun unsupportedVariantPayloadsFailExplicitlyWhileCountsRemainReadable() {
         for ((type, literal) in listOf("VARIANT" to "42::VARIANT")) {
             val name = name("unsupported_type")
             server.native("CREATE TABLE lake.$name(v $type); INSERT INTO lake.$name VALUES ($literal)")

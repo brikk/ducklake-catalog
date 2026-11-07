@@ -27,7 +27,7 @@ internal object Spec11ReadFixtures {
 
     fun read(name: String): ByteArray {
         val file = Path.of(System.getProperty("ducklake.read.fixtures"), name)
-        check(Files.isRegularFile(file)) { "Run python3 dev-docs/probes/prepare_11_read_fixtures.py before R02 qualification" }
+        check(Files.isRegularFile(file)) { "Run python3 dev-docs/probes/prepare_11_read_fixtures.py before running the read tests" }
         val bytes = Files.readAllBytes(file)
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
         check(digest == hashes.getValue(name)) { "Changed upstream ea543c71 fixture $name" }

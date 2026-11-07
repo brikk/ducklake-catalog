@@ -17,7 +17,7 @@ internal class TestCatalogSortExpressions {
             .contains("\"renamed\"", "\"ä\"").doesNotContain("\"Ä\"")
     }
 
-    @Test fun unsafeOrUnqualifiedExpressionsFailBeforeTheyCanBecomeStoredSql() {
+    @Test fun unsafeOrUnsupportedExpressionsFailBeforeTheyCanBecomeStoredSql() {
         for (expression in listOf("x + ?", "(SELECT x FROM t)", "t.x", "x; DELETE FROM t", "list_transform(xs, lambda x: x + 1)")) {
             assertThatThrownBy { CatalogSortExpressions.rename(expression, "duckdb", "x", "renamed") }
                 .describedAs(expression).isInstanceOf(DucklakeInvalidOperationException::class.java)

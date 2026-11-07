@@ -13,18 +13,18 @@ import java.security.MessageDigest
 /** Pristine R03 SQL/goldens, then required Java-catalog reads before any native flush. */
 class TestUpstreamSpec11TemporalValues {
     @Test
-    fun `upstream TIME_NS boundaries are mirrored before flush`() = qualify(
+    fun `upstream TIME_NS boundaries are mirrored before flush`() = replayAndAssert(
         "data_inlining/data_inlining_time_ns.test", "f7a58dae210d60604ee9da76fe7615d6513ec1990778d704e21a288a64eda075", 2)
 
     @Test
-    fun `upstream NULL scalar and container promotion is mirrored before flush`() = qualify(
+    fun `upstream NULL scalar and container promotion is mirrored before flush`() = replayAndAssert(
         "data_inlining/data_inlining_null_type.test", "e55cfb413f0a3111b74f266598e76e2c2aefd5f19ab111c94d0f8cc9438945f5", 4, true)
 
     @Test
-    fun `upstream temporal literal default data queries reach the Java reader`() = qualify(
+    fun `upstream temporal literal default data queries reach the Java reader`() = replayAndAssert(
         "default/literal_default_rendering.test", "f804d019c04643e7f9804218906e492e63e1fab5773fdf9174ac2cfcdafc03d2", 5)
 
-    private fun qualify(path: String, digest: String, mirrors: Int, unqualified: Boolean = false) {
+    private fun replayAndAssert(path: String, digest: String, mirrors: Int, unqualified: Boolean = false) {
         val root = Path.of(System.getProperty("ducklake.corpus.root")).parent.parent
         val bytes = Files.readAllBytes(root.resolve("test/sql/$path"))
         assertThat(MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) })

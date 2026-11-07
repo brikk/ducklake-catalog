@@ -193,7 +193,7 @@ internal class PreviewQuackServer(
 
     companion object {
         private val target = System.getProperty("ducklake.quack.target", "release").also {
-            require(it in setOf("release", "alpha49096")) { "Unknown explicit Quack qualification target $it" }
+            require(it in setOf("release", "alpha49096")) { "Unknown explicit Quack test target $it" }
         }
         val VERSION = if (target == "release") "v2.0.0" else "v2.0.0-alpha49096"
         val CORE = if (target == "release") "d54cbbe3df" else "2ec7e8401c"

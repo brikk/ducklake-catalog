@@ -162,7 +162,7 @@ class TestSpec11MySqlReads {
     }
 
     @Test
-    fun lossyNativeTypesAndUnqualifiedEvolutionFailBeforePhysicalQueries() {
+    fun lossyNativeTypesAndUnsupportedEvolutionFailBeforePhysicalQueries() {
         fun column(id: Long, name: String, type: String, parent: Long? = null) = DucklakeColumn(id, 0, null, 1, id, name, type, true, parent)
         val ctx = org.jooq.impl.DSL.using(org.jooq.SQLDialect.MYSQL)
         for (type in listOf("int128", "json", "timestamp", "timestamp_us", "timestamp_ms", "timestamp_ns", "timestamptz")) {
@@ -382,7 +382,7 @@ class TestSpec11MySqlReads {
     }
 
     @Test
-    fun signedUnsignedWidthsAndLosslessSecondTimestampAndClockFormsAreQualifiedIndependently() {
+    fun signedUnsignedWidthsAndLosslessSecondTimestampAndClockFormsAreCheckedIndependently() {
         Spec11MySqlFixture().use { f ->
             f.native("CREATE TABLE lake.t(s SMALLINT,i INTEGER,l BIGINT,u UTINYINT,us USMALLINT,ui UINTEGER,ts TIMESTAMP_S,tm TIME); " +
                 "INSERT INTO lake.t VALUES(-32768,-2147483648,-9223372036854775808,255,65535,4294967295," +

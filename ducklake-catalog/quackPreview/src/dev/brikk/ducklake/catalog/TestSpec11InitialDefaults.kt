@@ -62,7 +62,7 @@ class TestSpec11InitialDefaults {
     }
 
     @Test
-    fun qualifiedScalarDefaultsRetainTheirTypesBytesAndNulls() {
+    fun supportedScalarDefaultsRetainTheirTypesBytesAndNulls() {
         val name = name()
         server.native("CREATE TABLE lake.$name(i INTEGER); INSERT INTO lake.$name VALUES (1); " +
             "ALTER TABLE lake.$name ADD COLUMN n DECIMAL(38,9) DEFAULT 12345678901234567890.123456789; " +
@@ -146,7 +146,7 @@ class TestSpec11InitialDefaults {
     }
 
     @Test
-    fun absentNestedColumnsWithoutDefaultsStayNullAndUnqualifiedContainerDefaultsAreRejected() {
+    fun absentNestedColumnsWithoutDefaultsStayNullAndUnsupportedContainerDefaultsAreRejected() {
         val name = name()
         server.native("CREATE TABLE lake.$name(i INTEGER); INSERT INTO lake.$name VALUES (1); " +
             "ALTER TABLE lake.$name ADD COLUMN s STRUCT(a INTEGER,v VARCHAR); " +

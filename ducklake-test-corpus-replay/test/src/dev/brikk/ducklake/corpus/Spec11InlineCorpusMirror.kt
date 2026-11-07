@@ -141,7 +141,7 @@ internal class Spec11InlineCorpusMirror(
             "struct" -> "STRUCT(" + type.children.joinToString(",") { "${quote(it.name)} ${physicalType(it)}" } + ")"
             "list" -> physicalType(type.children.single()) + "[]"
             "map" -> "MAP(${physicalType(type.children[0])},${physicalType(type.children[1])})"
-            else -> error("This focused upstream mirror has not qualified ${type.type}")
+            else -> error("This focused upstream mirror does not support ${type.type}")
         }
     }
 

@@ -233,7 +233,7 @@ class TestSpec11Evolution {
     }
 
     @Test
-    fun qualifiedWideningBoundariesUseNativeNumericAndTemporalSemantics() {
+    fun supportedWideningBoundariesUseNativeNumericAndTemporalSemantics() {
         val cases = listOf(
             listOf("BOOLEAN", "true", "BIGINT", 1L),
             listOf("TINYINT", "-128", "SMALLINT", -128),

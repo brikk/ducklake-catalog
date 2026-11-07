@@ -151,7 +151,7 @@ class TestSpec11PostgresReads {
     }
 
     @Test
-    fun qualifiedNestedRenameUsesStableIdsRatherThanInventingNulls() {
+    fun nestedRenameUsesStableIdsRatherThanInventingNulls() {
         Spec11PostgresFixture().use { f ->
             f.native("CREATE TABLE lake.t(s STRUCT(a INTEGER)); INSERT INTO lake.t VALUES({'a':1}); ALTER TABLE lake.t RENAME s.a TO renamed")
             val (tableId, schema) = f.inline("t")

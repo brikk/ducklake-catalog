@@ -109,7 +109,7 @@ class TestJdbcDucklakeCatalogDeleteFileSnapshotFilterContract {
         val embedded = embeddedDeleteSnapshots(table, file, snapshot)
         assertThat(embedded).`as`("one deletion snapshot per DELETE statement").hasSize(2)
         assertThat(file.deleteFilePartialMax)
-            .`as`("upstream leaves partial_max NULL on flush-written delete files — so it cannot be the filter gate")
+            .`as`("upstream leaves partial_max NULL on flush-written delete files — so it cannot control filtering")
             .isNull()
 
         // The delete file is ACTIVE at the earlier deletion snapshot (begin = MIN embedded), yet it
@@ -248,7 +248,7 @@ class TestJdbcDucklakeCatalogDeleteFileSnapshotFilterContract {
     }
 
     @Test
-    fun unknownFormatGateIgnoresPartialMax() {
+    fun unknownFormatIsRejectedRegardlessOfPartialMax() {
         val snapshot = catalog.currentSnapshotId
         val table = catalog.getTable("test_schema", "simple_table", snapshot)!!
         val dataFile = catalog.getDataFiles(table.tableId, snapshot).first()

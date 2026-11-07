@@ -68,7 +68,7 @@ internal class TestJdbcConversionFailures {
         assertThat(result.passed).isZero()
     }
 
-    @Test fun conversionFailureNeverReachesTheMirrorOrItsAcceptanceGate() {
+    @Test fun conversionFailureNeverReachesTheMirrorOrItsAcceptanceCheck() {
         var accepts = 0
         var queries = 0
         val engine = object : ReplayReadEngine {

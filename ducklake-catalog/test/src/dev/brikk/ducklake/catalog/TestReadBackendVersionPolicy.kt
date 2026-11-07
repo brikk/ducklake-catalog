@@ -36,7 +36,7 @@ class TestReadBackendVersionPolicy {
     }
 
     @Test
-    fun qualified11RoutesStayAvailableWithMysqlExistingCatalogRoute(@TempDir root: Path) {
+    fun supported11RoutesStayAvailableWithMysqlExistingCatalogRoute(@TempDir root: Path) {
         assertThat(Spec11ReadRoute.forUrl("jdbc:postgresql://unused/never-connect")).isEqualTo(Spec11ReadRoute.POSTGRES)
         assertThat(Spec11ReadRoute.forUrl("jdbc:quack://unused:9999")).isEqualTo(Spec11ReadRoute.JAVA_QUACK)
         assertThat(Spec11ReadRoute.forUrl("jdbc:duckdb:quack://unused:9999")).isEqualTo(Spec11ReadRoute.NATIVE_QUACK)

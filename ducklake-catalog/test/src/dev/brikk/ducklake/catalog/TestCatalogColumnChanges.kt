@@ -104,7 +104,7 @@ internal class TestCatalogColumnChanges {
             } }
         }
 
-        @Test fun unqualifiedSortDialectCannotBeSilentlyCarriedAcrossRename() {
+        @Test fun unsupportedSortDialectCannotBeSilentlyCarriedAcrossRename() {
             fixture().use { f -> f.seed(); f.reader().use { c ->
                 c.createTable("main", "t", listOf(leaf("x")), null, null)
                 val before = c.currentSnapshotId

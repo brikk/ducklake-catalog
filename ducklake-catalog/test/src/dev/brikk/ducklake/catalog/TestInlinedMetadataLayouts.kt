@@ -56,7 +56,7 @@ class TestInlinedMetadataLayouts {
     }
 
     @Test
-    fun unqualifiedDecimalMetadataIsRejectedBeforeItCanBecomeSqlTypeText() {
+    fun unsupportedDecimalMetadataIsRejectedBeforeItCanBecomeSqlTypeText() {
         val ctx = org.jooq.impl.DSL.using(SQLDialect.DUCKDB) // No connection: validation must precede any query.
         for (type in listOf("decimal(0,0)", "decimal(39,0)", "decimal(2,3)", "decimal(10,2)); SELECT 1 --", "decimal(10,2) trailing")) {
             val column = DucklakeColumn(0, 0, null, 0, 0, "amount", type, true, null)

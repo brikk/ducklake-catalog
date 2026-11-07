@@ -47,7 +47,7 @@ internal class TestMirrorCoverage {
         report.requireMirrorPasses(1)
     }
 
-    @Test fun transactionGatesAreVisibleAndIdentityControlRemainsExplicit() {
+    @Test fun transactionMirrorRejectionsAreVisibleAndIdentityControlRemainsExplicit() {
         val engine = Engine()
         val report = replay(attach + "statement ok\nBEGIN\n\n" + query + "statement ok\nROLLBACK\n\n", engine)
         assertThat(engine.calls).isZero()
@@ -85,7 +85,7 @@ internal class TestMirrorCoverage {
 
     @Test fun acceptanceFaultIsNotAnAttemptOrADialectSkipAndBadGoldensNeverReachTheEngine() {
         val engine = object : ReplayReadEngine {
-            override val name = "gate-control"
+            override val name = "mirror-policy-control"
             override fun connect(attachment: OracleAttachment) = Unit
             override fun accepts(sql: String): Boolean = error("controlled acceptance failure")
             override fun executeQuery(sql: String): List<List<String?>> = error("must not execute")

@@ -50,7 +50,7 @@ internal class TestBooleanResultHashes {
         assertThat(result.passed).isEqualTo(1)
     }
 
-    @Test fun theOldJavaBooleanSpellingHashCannotQualifyANativeBooleanResult() {
+    @Test fun theOldJavaBooleanSpellingHashCannotMatchANativeBooleanResult() {
         val result = replay(query("SELECT TRUE", "1 values hashing to 74d9a83219cabaab06a69fd318873f33"))
         assertThat(result.failed).singleElement().extracting { it.reason }.asString().contains("result hash")
     }

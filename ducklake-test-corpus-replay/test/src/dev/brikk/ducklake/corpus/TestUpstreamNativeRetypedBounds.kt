@@ -8,7 +8,7 @@ import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 
 @Tag("upstream-r04-native")
-class TestUpstreamR04NativeGate {
+class TestUpstreamNativeRetypedBounds {
     @Test
     fun `native migration clears retyped legacy bounds before filtering and aggregates`() {
         val temp = Files.createTempDirectory(Path.of("/tmp/opencode"), "catalog-r04-native-")

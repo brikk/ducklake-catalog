@@ -67,7 +67,7 @@ class TestSpec11HierarchyReads {
     }
 
     @Test
-    fun historicalRenameDropAndNameReuseKeepOriginalIdsAndQualification() {
+    fun historicalRenameDropAndNameReuseKeepOriginalIdsAndSchemaPaths() {
         val p = prefix()
         server.native("CREATE SCHEMA lake.$p; CREATE SCHEMA lake.$p.child; CREATE TABLE lake.$p.child.t AS SELECT 1 i")
         val old = head()

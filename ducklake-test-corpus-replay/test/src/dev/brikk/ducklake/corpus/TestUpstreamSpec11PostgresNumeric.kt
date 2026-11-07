@@ -14,20 +14,20 @@ import java.security.MessageDigest
 /** Whole pristine files; only the qualified committed payload queries are mirrored through PostgreSQL JDBC. */
 class TestUpstreamSpec11PostgresNumeric {
     @Test
-    fun `PostgreSQL decimal precision evolution reaches committed JVM values`() = qualify(
+    fun `PostgreSQL decimal precision evolution reaches committed JVM values`() = replayAndAssert(
         "alter/alter_type_stale_stats_cache.test", "0416ab66c67c85b8e7db1908169de17a5c6bb1c3aa7f2b283f3f57472f7df306", 2,
         "ducklake.t3", inlineRows = 1000)
 
     @Test
-    fun `PostgreSQL transaction local float retype reaches JVM after commit`() = qualify(
+    fun `PostgreSQL transaction local float retype reaches JVM after commit`() = replayAndAssert(
         "data_inlining/data_inlining_transaction_local_alter_type_rename.test",
         "773e1bdf4464d726376c1c1e8144a73dabc50444613475708459ed6cdde0b2ff", 1, "ducklake.type_test2")
 
     @Test
-    fun `PostgreSQL widened float defaults retain literal intent after native reopen`() = qualify(
+    fun `PostgreSQL widened float defaults retain literal intent after native reopen`() = replayAndAssert(
         "default/literal_default_rendering.test", "f804d019c04643e7f9804218906e492e63e1fab5773fdf9174ac2cfcdafc03d2", 1, "dl.fl")
 
-    private fun qualify(path: String, digest: String, mirrors: Int, sourceTable: String, inlineRows: Int? = null) {
+    private fun replayAndAssert(path: String, digest: String, mirrors: Int, sourceTable: String, inlineRows: Int? = null) {
         val root = Path.of(System.getProperty("ducklake.corpus.root")).parent.parent
         val bytes = Files.readAllBytes(root.resolve("test/sql/$path"))
         assertThat(MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }).isEqualTo(digest)

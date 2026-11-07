@@ -166,7 +166,7 @@ class TestSpec11PostgresEvolution {
     }
 
     @Test
-    fun missingUnqualifiedDefaultsAndCorruptDroppedLeavesNeverBecomeSuccessfulProjections() {
+    fun missingUnsupportedDefaultsAndCorruptDroppedLeavesNeverBecomeSuccessfulProjections() {
         Spec11PostgresFixture().use { f ->
             f.native("CREATE TABLE lake.t(s STRUCT(keep INTEGER,old TINYINT)); INSERT INTO lake.t VALUES({'keep':1,'old':7})")
             val (id, schema) = f.inline("t")

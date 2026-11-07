@@ -17,7 +17,7 @@ import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 
 /** Deferred native writer/migration acceptance, not expected-error tests or existing-catalog read qualification. */
-class TestSpec11MySqlNativeGate {
+class TestSpec11MySqlNativeWrites {
     @Test
     fun nativeMigrationFrom10MustSucceedWithoutRetaggingOrLibrarySqlRepair() {
         Spec11MySqlFixture().use { f ->
@@ -28,7 +28,7 @@ class TestSpec11MySqlNativeGate {
     }
 
     @Test
-    fun nativeFreshNestedInlineStorageMustRoundTripBeforeQualifyingThatType() {
+    fun nativeFreshNestedInlineStorageMustRoundTrip() {
         Spec11MySqlFixture().use { f ->
             f.native("CREATE TABLE lake.t(s STRUCT(a INTEGER)); INSERT INTO lake.t VALUES({'a':42}); SELECT * FROM lake.t")
             val physical = f.rows("SELECT table_name FROM ducklake_inlined_data_tables").single().single()!!
@@ -37,7 +37,7 @@ class TestSpec11MySqlNativeGate {
     }
 
     @Test
-    fun nativeRetypeMustCommitBeforeQualifyingMySqlSchemaEvolution() {
+    fun nativeRetypeMustCommitSchemaEvolution() {
         Spec11MySqlFixture().use { f ->
             f.native("CREATE TABLE lake.t(v TINYINT); INSERT INTO lake.t VALUES(7)")
             f.native("ALTER TABLE lake.t ALTER v TYPE INTEGER")
@@ -63,7 +63,7 @@ class TestSpec11MySqlNativeGate {
     }
 
     @Test
-    fun nativeJsonStorageMustMaterializeBeforeQualifyingThatType() {
+    fun nativeJsonStorageMustMaterialize() {
         Spec11MySqlFixture().use { f ->
             f.native("CREATE TABLE lake.t(v JSON); INSERT INTO lake.t VALUES('{\"x\":null}'::JSON)")
         }

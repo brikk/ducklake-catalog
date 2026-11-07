@@ -49,7 +49,7 @@ class TestReadMetadataWireFormat {
     }
 
     @Test
-    fun capabilitiesKeepUnknownProvenanceDistinctFromQualifiedFeatureFlags() {
+    fun capabilitiesKeepUnknownProvenanceDistinctFromSupportedFeatureFlags() {
         val caps = DucklakeReadMetadataCapabilities("1.1", 7, "duckdb", "java-quack", "v2.0.0", "d54cbbe3df", null,
             "f96420ed46", false, "0.8.0", listOf(DucklakeMetadataColumn("ducklake_schema", "parent_schema_id", "BIGINT")),
             true, true, true, true, false, false, false, false)

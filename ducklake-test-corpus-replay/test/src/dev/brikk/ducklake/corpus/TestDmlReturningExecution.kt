@@ -107,10 +107,10 @@ internal class TestDmlReturningExecution {
         assertThat(result.failed).singleElement().extracting { it.reason }.asString().contains("expected", "got")
     }
 
-    @Test fun readAdapterDialectGatesStillPreventDmlMirrorsAndCountOnlyRealReads() {
+    @Test fun readAdapterDialectChecksStillPreventDmlMirrorsAndCountOnlyRealReads() {
         val calls = mutableListOf<String>()
         val engine = object : ReplayReadEngine {
-            override val name = "returning-gate-control"
+            override val name = "returning-dialect-control"
             override fun connect(attachment: OracleAttachment) = Unit
             override fun accepts(sql: String) = sql.startsWith("SELECT")
             override fun executeQuery(sql: String): List<List<String?>> { calls += sql; return listOf(listOf("1")) }
@@ -120,7 +120,7 @@ internal class TestDmlReturningExecution {
             "(DATA_PATH '{TEST_DIR}/data',DUCKLAKE_VERSION '1.0',AUTOMATIC_MIGRATION FALSE)") +
             statement("CREATE TABLE t(i INTEGER PRIMARY KEY)") + query("INSERT INTO t VALUES(1) RETURNING i", expected = "1") +
             query("SELECT count(*) FROM t", expected = "1")
-        val result = ReplayDriver(engine).replay(SltParser.parse("returning-gate.test", text))
+        val result = ReplayDriver(engine).replay(SltParser.parse("returning-dialect.test", text))
         assertThat(result.failed).isEmpty()
         assertThat(calls).containsExactly("SELECT count(*) FROM t")
         assertThat(result.queryCoverage!!.oraclePasses).isEqualTo(2)

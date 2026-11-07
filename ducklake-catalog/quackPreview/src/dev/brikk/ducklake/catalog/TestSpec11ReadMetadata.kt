@@ -76,7 +76,7 @@ class TestSpec11ReadMetadata {
     }
 
     @Test
-    fun everyCompanionOperationRequiresOwnedOptInSessionAndDoesNotQualifyLegacyFormats() {
+    fun everyCompanionOperationRequiresOwnedOptInSessionAndRejectsLegacyFormats() {
         val actions = listOf<() -> Any?>({ metadata.getReadMetadataCapabilities() }, { metadata.listSchemaMetadata(0) },
             { metadata.getFileReadMetadata(1, 0) }, { metadata.getFileColumnMetadata(1, 0) }, { metadata.getTableColumnMetadata(1) })
         actions.forEach { action -> assertThatThrownBy { action() }
