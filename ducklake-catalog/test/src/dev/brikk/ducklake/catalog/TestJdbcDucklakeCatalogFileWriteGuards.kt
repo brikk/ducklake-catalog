@@ -23,8 +23,8 @@ import java.sql.DriverManager
 
 /**
  * File-writing operations are refused on catalogs this library cannot write correctly
- * (dev-docs/archive/TODO-rectify-from-eval.md W-B7, W-D8): an ENCRYPTED lake (every file needs a per-file key we
- * do not produce — upstream then throws "Database is encrypted, but file ... does not have an
+ *: an ENCRYPTED lake (every file needs a per-file key we
+ * do not produce — upstream then throws "Database is encrypted, but file... does not have an
  * encryption key" for the whole table) and a pre-0.4 spec version (row shapes differ; upstream
  * migrates on ATTACH). Metadata-only DDL keeps working on supported encrypted catalogs,
  * but every mutation rejects unsupported catalog versions.
@@ -72,14 +72,18 @@ class TestJdbcDucklakeCatalogFileWriteGuards {
         server.createDatabase(db)
         val dataDir = Files.createTempDirectory("enc-lake-data")
         NativeDucklake(
-            server.getDuckDbAttachUri(db), dataDir.toAbsolutePath(), alias = "enc", version = "1.0",
-            options = listOf("ENCRYPTED"),
-        ).withConnection { c ->
-            c.createStatement().use { st ->
-                st.execute("CREATE TABLE enc.main.t (id INTEGER)")
-                st.execute("INSERT INTO enc.main.t SELECT range FROM range(20)")
+                server.getDuckDbAttachUri(db),
+                dataDir.toAbsolutePath(),
+                alias = "enc",
+                version = "1.0",
+                options = listOf("ENCRYPTED"),
+            )
+            .withConnection { c ->
+                c.createStatement().use { st ->
+                    st.execute("CREATE TABLE enc.main.t (id INTEGER)")
+                    st.execute("INSERT INTO enc.main.t SELECT range FROM range(20)")
+                }
             }
-        }
         openCatalog(server.getJdbcUrl(db), dataDir.toAbsolutePath().toString()).use { catalog ->
             assertThat(catalog.isEncrypted()).isTrue()
             assertThat(catalog.getSpecVersion()).isEqualTo("1.0")
@@ -92,19 +96,28 @@ class TestJdbcDucklakeCatalogFileWriteGuards {
                 .isInstanceOf(DucklakeEncryptedCatalogUnsupportedException::class.java)
                 .hasMessageContaining("encrypted")
             assertThatThrownBy {
-                catalog.commitDelete(
-                    table.tableId,
-                    listOf(DucklakeDeleteFragment(catalog.getDataFiles(table.tableId, snapshot).first().dataFileId, "d.parquet", 1, 10, 0, 1)),
-                    snapshot,
-                )
-            }.isInstanceOf(DucklakeEncryptedCatalogUnsupportedException::class.java)
+                    catalog.commitDelete(
+                        table.tableId,
+                        listOf(
+                            DucklakeDeleteFragment(
+                                catalog.getDataFiles(table.tableId, snapshot).first().dataFileId,
+                                "d.parquet",
+                                1,
+                                10,
+                                0,
+                                1,
+                            )
+                        ),
+                        snapshot,
+                    )
+                }
+                .isInstanceOf(DucklakeEncryptedCatalogUnsupportedException::class.java)
             assertThatThrownBy { catalog.commitAddFiles(table.tableId, listOf(fragment(idCol))) }
                 .isInstanceOf(DucklakeEncryptedCatalogUnsupportedException::class.java)
 
-            // Nothing was committed ...
             assertThat(catalog.currentSnapshotId).isEqualTo(snapshot)
             assertThat(catalog.getDataFiles(table.tableId, snapshot)).hasSize(filesBefore)
-            // ... and metadata-only DDL is still allowed.
+
             catalog.createSchema("enc_ddl_ok")
             assertThat(catalog.getSchema("enc_ddl_ok", catalog.currentSnapshotId)).isNotNull()
         }
@@ -155,24 +168,32 @@ class TestJdbcDucklakeCatalogFileWriteGuards {
             val before = catalog.currentSnapshotId
             val table = catalog.getTable("test_schema", "simple_table", before)!!
             val expired = catalog.listExpirableSnapshots(null, null).first()
-            val operations = listOf<() -> Unit>(
-                { catalog.createSchema("unsupported_ddl") },
-                { catalog.addColumn(table.tableId, TableColumnSpec.leaf("unsupported", "int32", true)) },
-                { catalog.truncateTable("test_schema", "simple_table") },
-                { catalog.analyzeTable(table.tableId) },
-                { catalog.expireSnapshots(setOf(expired)) },
-                { catalog.removeScheduledFileRows(listOf(0)) },
-                { catalog.removeSelectedScheduledFiles(listOf(DucklakeScheduledFileEntry(0, "p", true, java.time.OffsetDateTime.now()))) },
-            )
+            val operations =
+                listOf<() -> Unit>(
+                    { catalog.createSchema("unsupported_ddl") },
+                    { catalog.addColumn(table.tableId, TableColumnSpec.leaf("unsupported", "int32", true)) },
+                    { catalog.truncateTable("test_schema", "simple_table") },
+                    { catalog.analyzeTable(table.tableId) },
+                    { catalog.expireSnapshots(setOf(expired)) },
+                    { catalog.removeScheduledFileRows(listOf(0)) },
+                    {
+                        catalog.removeSelectedScheduledFiles(
+                            listOf(DucklakeScheduledFileEntry(0, "p", true, java.time.OffsetDateTime.now()))
+                        )
+                    },
+                )
             setMetadata("version", "1.1-dev1")
             try {
                 operations.forEach { operation ->
-                    assertThatThrownBy { operation() }.isInstanceOf(DucklakeUnsupportedCatalogVersionException::class.java)
+                    assertThatThrownBy { operation() }
+                        .isInstanceOf(DucklakeUnsupportedCatalogVersionException::class.java)
                 }
                 assertThat(catalog.currentSnapshotId).isEqualTo(before)
                 assertThat(catalog.getSnapshot(expired)).isNotNull()
                 assertThat(catalog.getSchema("unsupported_ddl", before)).isNull()
-            } finally { setMetadata("version", "1.0") }
+            } finally {
+                setMetadata("version", "1.0")
+            }
         }
     }
 
@@ -225,7 +246,9 @@ class TestJdbcDucklakeCatalogFileWriteGuards {
     fun preSpec04CatalogRefusesFileWrites() {
         fun setVersion(v: String) {
             DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { c ->
-                c.createStatement().use { st -> st.executeUpdate("UPDATE ducklake_metadata SET value = '$v' WHERE key = 'version'") }
+                c.createStatement().use { st ->
+                    st.executeUpdate("UPDATE ducklake_metadata SET value = '$v' WHERE key = 'version'")
+                }
             }
         }
         setVersion("0.3")
@@ -242,8 +265,7 @@ class TestJdbcDucklakeCatalogFileWriteGuards {
                     .hasMessageContaining("1.0")
                 assertThat(catalog.currentSnapshotId).isEqualTo(snapshot)
             }
-        }
-        finally {
+        } finally {
             setVersion("1.0")
         }
         openCatalog(isolated.jdbcUrl, isolated.dataDir.toAbsolutePath().toString()).use { catalog ->

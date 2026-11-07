@@ -98,8 +98,6 @@ class TestJdbcDucklakeCatalogContainsNanWrite {
         assertThat(row.max).`as`("max preserved for non-float").isEqualTo("10")
     }
 
-    // -- helpers ------------------------------------------------------------------------------
-
     private data class StatsRow(val containsNan: Boolean?, val min: String?, val max: String?)
 
     private fun seedFile(

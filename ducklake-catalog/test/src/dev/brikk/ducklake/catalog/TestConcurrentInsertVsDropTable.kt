@@ -68,17 +68,17 @@ class TestConcurrentInsertVsDropTable {
             val colStats = DucklakeFileColumnStats(
                 columnId,
                 32L,
-                /* valueCount */ 5L,
-                /* nullCount */ 0L,
+                 5L,
+                 0L,
                 "1",
                 "100",
-                /* containsNan */ false,
+                 false,
             )
             return DucklakeWriteFragment(
                 path,
-                /* fileSizeBytes */ 1024L,
-                /* footerSize */ 64L,
-                /* recordCount */ 5L,
+                 1024L,
+                 64L,
+                 5L,
                 listOf(colStats),
             )
         }

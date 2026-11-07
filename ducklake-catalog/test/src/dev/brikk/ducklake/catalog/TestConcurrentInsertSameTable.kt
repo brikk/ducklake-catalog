@@ -18,17 +18,7 @@ import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 
-/**
- * Pins today's behavior for two writers concurrently committing INSERTs to the
- * same table. The loser parks before its first mutation; the winner commits;
- * the loser releases, fails the strict lineage check, retries, and commits
- * cleanly. Both data files must be visible at the latest snapshot.
- *
- * This is a baseline that must hold against unmodified production code —
- * Step 3 of the logical-conflict-checking work must not regress it (concurrent
- * INSERTs into the same table are *not* a logical conflict; they're
- * the expected concurrent-write workload).
- */
+/** Concurrent inserts into the same table are not a logical conflict; both must commit after a lineage retry. */
 class TestConcurrentInsertSameTable {
     companion object {
         private lateinit var server: TestingDucklakePostgreSqlCatalogServer
@@ -72,17 +62,17 @@ class TestConcurrentInsertSameTable {
             val idStats = DucklakeFileColumnStats(
                 idColumnId,
                 32L,
-                /* valueCount */ 10L,
-                /* nullCount */ 0L,
+                 10L,
+                 0L,
                 minId.toString(),
                 maxId.toString(),
-                /* containsNan */ false,
+                 false,
             )
             return DucklakeWriteFragment(
                 path,
-                /* fileSizeBytes */ 1024L,
-                /* footerSize */ 64L,
-                /* recordCount */ 10L,
+                 1024L,
+                 64L,
+                 10L,
                 listOf(idStats),
             )
         }

@@ -28,9 +28,9 @@ class TestDucklakeQuotedList {
         assertThat(DucklakeQuotedList.encode(emptyList())).isEqualTo("")
         assertThat(DucklakeQuotedList.encode(listOf("a"))).isEqualTo("\"a\"")
         assertThat(DucklakeQuotedList.encode(listOf("a", "b c", ""))).isEqualTo("\"a\",\"b c\",\"\"")
-        // embedded quote is doubled (KeywordHelper::WriteQuoted)
+
         assertThat(DucklakeQuotedList.encode(listOf("say \"hi\""))).isEqualTo("\"say \"\"hi\"\"\"")
-        // separator inside a value is not special
+
         assertThat(DucklakeQuotedList.encode(listOf("x,y"))).isEqualTo("\"x,y\"")
     }
 
@@ -52,18 +52,18 @@ class TestDucklakeQuotedList {
 
     @Test
     fun rejectsWhatUpstreamRejects() {
-        // upstream: "Failed to parse quoted value - expected a quote"
+
         assertThatThrownBy { DucklakeQuotedList.parse("a") }
             .isInstanceOf(IllegalArgumentException::class.java)
             .hasMessageContaining("expected a quote")
         // JSON payloads (the legacy Trino sidecar) are exactly what upstream chokes on
         assertThatThrownBy { DucklakeQuotedList.parse("{\"originalSql\":\"SELECT 1\"}") }
             .isInstanceOf(IllegalArgumentException::class.java)
-        // upstream: "Failed to parse quoted value - unterminated quote"
+
         assertThatThrownBy { DucklakeQuotedList.parse("\"abc") }
             .isInstanceOf(IllegalArgumentException::class.java)
             .hasMessageContaining("unterminated")
-        // upstream: "Failed to parse list - expected a ,"
+
         assertThatThrownBy { DucklakeQuotedList.parse("\"a\";\"b\"") }
             .isInstanceOf(IllegalArgumentException::class.java)
             .hasMessageContaining("expected a ','")

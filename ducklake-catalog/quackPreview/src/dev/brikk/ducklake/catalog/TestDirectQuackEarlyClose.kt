@@ -21,11 +21,7 @@ import org.junit.jupiter.api.TestInstance
 import org.junit.jupiter.api.Timeout
 import java.util.concurrent.TimeUnit
 
-/**
- * A result closed while the server statement is unfinished must not poison the read transaction
- * (catalog probes read one row then close). Quack JDBC 0.12.0 abandoned such results and the native
- * peer's next-statement interrupt aborted the transaction; see QUACK-TRANSACTION-DIAGNOSIS-2026-11-03.
- */
+/** Closing an unfinished result must not interrupt the next statement or abort its read transaction. */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class TestDirectQuackEarlyClose {
     private lateinit var server: PreviewQuackServer
@@ -52,14 +48,18 @@ class TestDirectQuackEarlyClose {
                     statement.executeQuery(sql).use { rows ->
                         assertThat(rows.next()).isTrue()
                         assertThat(rows.getInt(1)).isEqualTo(1)
-                        // Deliberately no further next(): legal JDBC consumer behavior.
+                        // Deliberately no further next: legal JDBC consumer behavior.
                     }
                 }
                 assertThat(PreviewQuackServer.jdbcRows(connection, "SELECT 42")).containsExactly(listOf("42"))
-                assertThat(PreviewQuackServer.jdbcRows(connection, "SELECT value FROM ducklake_metadata WHERE key='version'"))
+                assertThat(
+                        PreviewQuackServer.jdbcRows(
+                            connection,
+                            "SELECT value FROM ducklake_metadata WHERE key='version'",
+                        )
+                    )
                     .containsExactly(listOf("1.1"))
-            }
-            finally {
+            } finally {
                 connection.rollback()
             }
         }

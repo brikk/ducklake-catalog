@@ -20,20 +20,7 @@ import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import java.sql.DriverManager
 
-/**
- * Views carry their output column names in `ducklake_view.column_aliases` (spec quoted
- * list) and engine metadata in `ducklake_tag` rows keyed by `view_id` — the exact shape
- * upstream loads. These tests pin:
- *
- *  1. round-trip of aliases + tags through create / replace / rename / drop, with tags
- *     end-snapshotted in the same snapshot as the view row (time travel sees the old set);
- *  2. the interop property that motivated the design: a catalog holding a view written by
- *     this library still ATTACHes in stock DuckDB, `duckdb_views()` shows the aliases, and
- *     the `comment` tag surfaces as the DuckDB view comment;
- *  3. a `column_aliases` value that is NOT a quoted list (a foreign writer's payload) is
- *     flagged per view via [DucklakeView.malformedColumnAliases] — never silently "no
- *     aliases", and never fatal to listing the rest of the schema.
- */
+/** DuckDB must load library-written aliases and tags; malformed aliases flag one view without hiding the others. */
 class TestJdbcDucklakeCatalogViewTags {
     companion object {
         private lateinit var server: TestingDucklakePostgreSqlCatalogServer
@@ -89,7 +76,6 @@ class TestJdbcDucklakeCatalogViewTags {
         assertThat(created.comment).isEqualTo("first comment")
         assertThat(created.beginSnapshot).isEqualTo(s1)
 
-        // Replace: new aliases, a dropped tag, a changed tag, a new tag.
         catalog.replaceViewMetadata(
             "test_schema", "tagged_view", "SELECT 2 AS c", "engine", listOf("c"),
             mapOf(DucklakeView.COMMENT_TAG_KEY to "second comment", "engine.new" to "yes"),
@@ -112,7 +98,6 @@ class TestJdbcDucklakeCatalogViewTags {
         assertThat(atS1.tags).containsOnlyKeys(DucklakeView.COMMENT_TAG_KEY, "engine.column_types", "engine.owner")
         assertThat(atS1.comment).isEqualTo("first comment")
 
-        // Rename keeps view_id, so tags ride along untouched.
         catalog.renameView("test_schema", "tagged_view", "test_schema", "tagged_view_renamed")
         assertThat(view("tagged_view")).isNull()
         val renamed = view("tagged_view_renamed")!!
@@ -120,7 +105,6 @@ class TestJdbcDucklakeCatalogViewTags {
         assertThat(renamed.columnAliases).containsExactly("c")
         assertThat(renamed.tags).isEqualTo(replaced.tags)
 
-        // Drop end-snapshots tags with the row; time travel still sees them.
         catalog.dropView("test_schema", "tagged_view_renamed")
         val s4 = catalog.currentSnapshotId
         assertThat(view("tagged_view_renamed")).isNull()
@@ -132,12 +116,19 @@ class TestJdbcDucklakeCatalogViewTags {
     fun listViewsReturnsTagsForEveryViewInOneCall() {
         catalog.createView("test_schema", "lv_a", "SELECT 1", "engine", listOf("one"), mapOf("k" to "va"))
         catalog.createView("test_schema", "lv_b", "SELECT 2", "engine", emptyList(), emptyMap())
-        catalog.createView("test_schema", "lv_c", "SELECT 3", "engine", listOf("x", "y"), mapOf("k" to "vc", "k2" to "w"))
+        catalog.createView(
+            "test_schema",
+            "lv_c",
+            "SELECT 3",
+            "engine",
+            listOf("x", "y"),
+            mapOf("k" to "vc", "k2" to "w"),
+        )
 
         val byName = catalog.listViews(schemaId(), catalog.currentSnapshotId).associateBy { it.viewName }
         assertThat(byName["lv_a"]!!.tags).containsExactlyInAnyOrderEntriesOf(mapOf("k" to "va"))
         assertThat(byName["lv_a"]!!.columnAliases).containsExactly("one")
-        // A view without tags is still listed (LEFT JOIN), with empty aliases and tags.
+
         assertThat(byName["lv_b"]!!.tags).isEmpty()
         assertThat(byName["lv_b"]!!.columnAliases).isEmpty()
         assertThat(byName["lv_c"]!!.tags).containsExactlyInAnyOrderEntriesOf(mapOf("k" to "vc", "k2" to "w"))
@@ -146,30 +137,34 @@ class TestJdbcDucklakeCatalogViewTags {
 
     @Test
     fun duckDbAttachesCatalogAndSeesAliasesAndComment() {
-        // A view in a dialect DuckDB does not speak, with a quote-bearing alias and a comment.
+
         catalog.createView(
-            "test_schema", "foreign_view",
-            "SELECT id, name FROM test_schema.simple_table WHERE active", "not-duckdb",
+            "test_schema",
+            "foreign_view",
+            "SELECT id, name FROM test_schema.simple_table WHERE active",
+            "not-duckdb",
             listOf("id", "the \"name\""),
             mapOf(DucklakeView.COMMENT_TAG_KEY to "written by another engine", "other.meta" to "{\"json\":true}"),
         )
 
         NativeDucklake(isolated.duckDbAttachUri, isolated.dataDir.toAbsolutePath()).withConnection { connection ->
             connection.createStatement().use { statement ->
-                // The catalog loads (this is exactly what a non-quoted-list column_aliases breaks).
                 statement.executeQuery("SELECT count(*) FROM lake.test_schema.simple_table").use { rs ->
                     assertThat(rs.next()).isTrue()
                     assertThat(rs.getLong(1)).isGreaterThan(0)
                 }
-                statement.executeQuery(
-                    "SELECT comment, sql FROM duckdb_views() WHERE database_name = 'lake' AND view_name = 'foreign_view'",
-                ).use { rs ->
-                    assertThat(rs.next()).`as`("DuckDB lists the foreign-dialect view").isTrue()
-                    assertThat(rs.getString(1)).isEqualTo("written by another engine")
-                    // duckdb_views().sql is DuckDB's CREATE VIEW rendering; the aliases we stored
-                    // appear as the view's column list, quote escaped per DuckDB rules.
-                    assertThat(rs.getString(2)).contains("foreign_view").contains("\"the \"\"name\"\"\"")
-                }
+                statement
+                    .executeQuery(
+                        ("SELECT comment, sql FROM duckdb_views() WHERE database_name = 'lake' " +
+                            "AND view_name = 'foreign_view'")
+                    )
+                    .use { rs ->
+                        assertThat(rs.next()).`as`("DuckDB lists the foreign-dialect view").isTrue()
+                        assertThat(rs.getString(1)).isEqualTo("written by another engine")
+                        // duckdb_views.sql is DuckDB's CREATE VIEW rendering; the aliases we stored
+                        // appear as the view's column list, quote escaped per DuckDB rules.
+                        assertThat(rs.getString(2)).contains("foreign_view").contains("\"the \"\"name\"\"\"")
+                    }
             }
         }
     }
@@ -178,7 +173,7 @@ class TestJdbcDucklakeCatalogViewTags {
     fun nonQuotedListColumnAliasesIsFlaggedNotSwallowed() {
         catalog.createView("test_schema", "poisoned_view", "SELECT 1 AS a", "engine", listOf("a"), emptyMap())
         val viewId = view("poisoned_view")!!.viewId
-        // Simulate a foreign writer stuffing a payload into column_aliases.
+
         DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { c ->
             c.createStatement().use { st ->
                 st.executeUpdate(
@@ -190,14 +185,14 @@ class TestJdbcDucklakeCatalogViewTags {
         val poisoned = view("poisoned_view")!!
         assertThat(poisoned.malformedColumnAliases).isEqualTo("{\"originalSql\":\"SELECT 1\"}")
         assertThat(poisoned.columnAliases).isEmpty()
-        // The rest of the schema keeps listing; the poisoned view is flagged, not thrown.
+
         val listed = catalog.listViews(schemaId(), catalog.currentSnapshotId).associateBy { it.viewName }
         assertThat(listed["poisoned_view"]!!.malformedColumnAliases).isNotNull()
         // Renaming would re-insert the row and silently launder the payload — refused.
         assertThatThrownBy { catalog.renameView("test_schema", "poisoned_view", "test_schema", "laundered") }
             .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
             .hasMessageContaining("non-conformant writer")
-        // Dropping is allowed (it is how an operator gets rid of it).
+
         catalog.dropView("test_schema", "poisoned_view")
         assertThat(view("poisoned_view")).isNull()
     }

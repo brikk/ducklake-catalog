@@ -16,21 +16,25 @@ package dev.brikk.ducklake.catalog
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 
-/** Deferred native writer/migration acceptance, not expected-error tests or existing-catalog read qualification. */
+/** Deferred native writer/migration acceptance, not expected-error tests or existing-catalog read verification. */
 class TestSpec11MySqlNativeWrites {
     @Test
     fun nativeMigrationFrom10MustSucceedWithoutRetaggingOrLibrarySqlRepair() {
         Spec11MySqlFixture().use { f ->
             f.native("CREATE TABLE lake.t(i INTEGER); INSERT INTO lake.t VALUES(7)", version = "1.0")
             f.native("SELECT * FROM lake.t", migrate = true)
-            assertThat(f.rows("SELECT value FROM ducklake_metadata WHERE `key`='version'").single()).containsExactly("1.1")
+            assertThat(f.rows("SELECT value FROM ducklake_metadata WHERE `key`='version'").single())
+                .containsExactly("1.1")
         }
     }
 
     @Test
     fun nativeFreshNestedInlineStorageMustRoundTrip() {
         Spec11MySqlFixture().use { f ->
-            f.native("CREATE TABLE lake.t(s STRUCT(a INTEGER)); INSERT INTO lake.t VALUES({'a':42}); SELECT * FROM lake.t")
+            f.native(
+                ("CREATE TABLE lake.t(s STRUCT(a INTEGER)); INSERT INTO lake.t " +
+                    "VALUES({'a':42}); SELECT * FROM lake.t")
+            )
             val physical = f.rows("SELECT table_name FROM ducklake_inlined_data_tables").single().single()!!
             assertThat(f.rows("SELECT count(*) FROM $physical").single()).containsExactly("1")
         }
@@ -49,14 +53,18 @@ class TestSpec11MySqlNativeWrites {
         Spec11MySqlFixture().use { f ->
             f.native("CREATE TABLE lake.t(v HUGEINT); INSERT INTO lake.t VALUES(9007199254740993)")
             val physical = f.rows("SELECT table_name FROM ducklake_inlined_data_tables").single().single()!!
-            assertThat(f.rows("SELECT cast(v AS DECIMAL(38,0)) FROM $physical").single()).containsExactly("9007199254740993")
+            assertThat(f.rows("SELECT cast(v AS DECIMAL(38,0)) FROM $physical").single())
+                .containsExactly("9007199254740993")
         }
     }
 
     @Test
     fun nativeTimestampStorageMustPreserveMicroseconds() {
         Spec11MySqlFixture().use { f ->
-            f.native("CREATE TABLE lake.t(v TIMESTAMP); INSERT INTO lake.t VALUES(TIMESTAMP '2020-01-01 12:34:56.123456')")
+            f.native(
+                ("CREATE TABLE lake.t(v TIMESTAMP); INSERT INTO lake.t VALUES(TIMESTAMP " +
+                    "'2020-01-01 12:34:56.123456')")
+            )
             val physical = f.rows("SELECT table_name FROM ducklake_inlined_data_tables").single().single()!!
             assertThat(f.rows("SELECT v FROM $physical").single()).containsExactly("2020-01-01 12:34:56.123456")
         }

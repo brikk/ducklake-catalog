@@ -22,26 +22,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Comparator
 
-/**
- * End-to-end smoke for [JdbcDucklakeCatalog] against a Quack-backed remote
- * DuckLake catalog. The catalog is configured with the synthetic
- * `jdbc:duckdb:quack://host:port?metadata_catalog=name` URL; HikariCP's
- * per-connection init script bootstraps the remote metadata schema via
- * `ATTACH 'ducklake:quack:...'` on first use, then bare jOOQ DSL against
- * `ducklake_*` resolves through the `USE meta.main` that ends the
- * init.
- *
- * Validates that:
- *  - HikariCP accepts the multi-statement init script we generate.
- *  - jOOQ + the DuckDB JDBC driver round-trip a basic read
- *    (`listSchemas`) against the Quack-attached metadata.
- *  - A write transaction (createSchema) commits via the same connection path
- *    that `attemptWriteTransaction` uses for PG today.
- *
- * If this passes, we have evidence that the existing
- * `JdbcDucklakeCatalog` works against DuckDB-as-catalog without further
- * SQL-dialect surgery, which unblocks the backend-selector wiring.
- */
+/** Bare metadata-table queries use the sibling catalog selected by the Quack connection initialization script. */
 open class TestJdbcDucklakeCatalogOnQuackSmoke {
 
     @Test

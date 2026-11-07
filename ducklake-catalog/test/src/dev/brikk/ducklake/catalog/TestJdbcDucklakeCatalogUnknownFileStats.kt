@@ -24,7 +24,7 @@ import java.sql.DriverManager
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * W-D4: a writer may not know `value_count` / `null_count` / `contains_nan` for a file. Upstream
+ * a writer may not know `value_count` / `null_count` / `contains_nan` for a file. Upstream
  * (`DuckLakeColumnStatsInfo::FromColumnStats`) stores SQL NULL then, and `MergeStats` makes the
  * table-level `contains_null` / `contains_nan` unknown as long as such a file is active — a
  * later file with known statistics never "upgrades" the unknown back to a known value.
@@ -98,8 +98,11 @@ class TestJdbcDucklakeCatalogUnknownFileStats {
         sql(
             "SELECT fcs.value_count::text, fcs.null_count::text, fcs.contains_nan::text " +
                 "FROM ducklake_file_column_stats fcs JOIN ducklake_data_file f USING (data_file_id) " +
-                "WHERE fcs.table_id = $tableId AND fcs.column_id = $columnId ORDER BY f.path",
-        ) { rs -> generateSequence { if (rs.next()) Triple(rs.getString(1), rs.getString(2), rs.getString(3)) else null }.toList() }
+                "WHERE fcs.table_id = $tableId AND fcs.column_id = $columnId ORDER BY f.path"
+        ) { rs ->
+            generateSequence { if (rs.next()) Triple(rs.getString(1), rs.getString(2), rs.getString(3)) else null }
+                .toList()
+        }
 
     /** `(contains_null, contains_nan, min, max)` of the table-level row, as text. */
     private fun tableStats(tableId: Long, columnId: Long): List<String?> =
@@ -139,14 +142,22 @@ class TestJdbcDucklakeCatalogUnknownFileStats {
         Files.createDirectories(path.parent)
         DriverManager.getConnection("jdbc:duckdb:").use { connection ->
             connection.createStatement().use { statement ->
-                statement.execute("COPY (SELECT ${value ?: "NULL"}::DOUBLE AS x, 'v' AS s${if (empty) " WHERE FALSE" else ""}) " +
-                    "TO '${path.toAbsolutePath().toString().replace("'", "''")}' " +
-                    "(FORMAT PARQUET, FIELD_IDS {x: ${cols.x}, s: ${cols.s}})")
+                statement.execute(
+                    ("COPY (SELECT ${value ?: "NULL"}::DOUBLE AS x, 'v' AS s" +
+                        "${if (empty) " WHERE FALSE" else ""}) ") +
+                        "TO '${path.toAbsolutePath().toString().replace("'", "''")}' " +
+                        "(FORMAT PARQUET, FIELD_IDS {x: ${cols.x}, s: ${cols.s}})"
+                )
             }
         }
         val count = if (empty) 0L else 1L
-        return DucklakeWriteFragment(name, Files.size(path), 0L, count,
-            listOfNotNull(xStats, DucklakeFileColumnStats(cols.s, count, count, 0L, "v", "v", false)))
+        return DucklakeWriteFragment(
+            name,
+            Files.size(path),
+            0L,
+            count,
+            listOfNotNull(xStats, DucklakeFileColumnStats(cols.s, count, count, 0L, "v", "v", false)),
+        )
     }
 
     private fun assertUnknownX(cols: Cols, values: List<Long>, unknownCounts: Boolean) {
@@ -154,15 +165,16 @@ class TestJdbcDucklakeCatalogUnknownFileStats {
         assertThat(oracleLongs("SELECT x FROM $table ORDER BY x")).containsExactlyElementsOf(values.sorted())
         assertThat(oracleLongs("SELECT max(x) FROM $table")).containsExactly(values.max())
         assertThat(oracleLongs("SELECT min(x) FROM $table")).containsExactly(values.min())
-        assertThat(tableStats(cols.tableId, cols.x)).`as`("unsafe global row must be absent, not reloadable as empty").isEmpty()
+        assertThat(tableStats(cols.tableId, cols.x))
+            .`as`("unsafe global row must be absent, not reloadable as empty")
+            .isEmpty()
         val stats = catalog!!.getColumnStats(cols.tableId, catalog!!.currentSnapshotId).single { it.columnId == cols.x }
         assertThat(stats.minValue).isNull()
         assertThat(stats.maxValue).isNull()
         if (unknownCounts) {
             assertThat(stats.totalValueCount).isNull()
             assertThat(stats.totalNullCount).isNull()
-        }
-        else {
+        } else {
             assertThat(stats.totalValueCount).isEqualTo(values.size.toLong())
             assertThat(stats.totalNullCount).isZero()
         }
@@ -245,16 +257,28 @@ class TestJdbcDucklakeCatalogUnknownFileStats {
         val cols = newTable()
         val c = catalog!!
         c.commitInsert(cols.tableId, listOf(actualFragment(cols, "known.parquet", 1, knownX(cols, 1))))
-        c.commitInsert(cols.tableId, listOf(actualFragment(cols, "unknown.parquet", 100,
-            knownX(cols, 100).copy(minValue = null, maxValue = null))))
+        c.commitInsert(
+            cols.tableId,
+            listOf(
+                actualFragment(
+                    cols,
+                    "unknown.parquet",
+                    100,
+                    knownX(cols, 100).copy(minValue = null, maxValue = null),
+                )
+            ),
+        )
         withOracle { connection ->
-            connection.createStatement().use { it.execute("INSERT INTO lake.test_schema.${cols.tableName} VALUES (2, 'v')") }
+            connection.createStatement().use {
+                it.execute("INSERT INTO lake.test_schema.${cols.tableName} VALUES (2, 'v')")
+            }
         }
         assertThat(tableStats(cols.tableId, cols.x)).isEmpty()
         assertThat(oracleLongs("SELECT max(x) FROM lake.test_schema.${cols.tableName}")).containsExactly(100L)
         c.commitInsert(cols.tableId, listOf(actualFragment(cols, "later.parquet", 3, knownX(cols, 3))))
         assertThat(tableStats(cols.tableId, cols.x)).isEmpty()
-        assertThat(oracleLongs("SELECT x FROM lake.test_schema.${cols.tableName} ORDER BY x")).containsExactly(1L, 2L, 3L, 100L)
+        assertThat(oracleLongs("SELECT x FROM lake.test_schema.${cols.tableName} ORDER BY x"))
+            .containsExactly(1L, 2L, 3L, 100L)
         assertThat(oracleLongs("SELECT max(x) FROM lake.test_schema.${cols.tableName}")).containsExactly(100L)
     }
 
@@ -265,7 +289,9 @@ class TestJdbcDucklakeCatalogUnknownFileStats {
             val c = catalog!!
             val known = actualFragment(cols, "known.parquet", 1, knownX(cols, 1))
             val allNull = actualFragment(cols, "null.parquet", null, knownX(cols, null))
-            (if (nullFirst) listOf(allNull, known) else listOf(known, allNull)).forEach { c.commitInsert(cols.tableId, listOf(it)) }
+            (if (nullFirst) listOf(allNull, known) else listOf(known, allNull)).forEach {
+                c.commitInsert(cols.tableId, listOf(it))
+            }
             c.commitInsert(cols.tableId, listOf(actualFragment(cols, "empty.parquet", null, null, empty = true)))
             val stats = c.getColumnStats(cols.tableId, c.currentSnapshotId).single { it.columnId == cols.x }
             assertThat(stats.minValue).isEqualTo("1")
@@ -287,7 +313,10 @@ class TestJdbcDucklakeCatalogUnknownFileStats {
             connection.createStatement().use { statement ->
                 statement.execute("ALTER TABLE lake.test_schema.${cols.tableName} ADD COLUMN d INTEGER DEFAULT 100")
                 statement.execute("INSERT INTO lake.test_schema.${cols.tableName} VALUES (2, 'v', 1)")
-                statement.execute("CALL ducklake_flush_inlined_data('lake', schema_name => 'test_schema', table_name => '${cols.tableName}')")
+                statement.execute(
+                    ("CALL ducklake_flush_inlined_data('lake', schema_name => 'test_schema', " +
+                        "table_name => '${cols.tableName}')")
+                )
             }
         }
         val columnId = c.getTableColumns(cols.tableId, c.currentSnapshotId).single { it.columnName == "d" }.columnId
@@ -313,7 +342,9 @@ class TestJdbcDucklakeCatalogUnknownFileStats {
         assertUnknownX(cols, listOf(1L, 100L), unknownCounts = true)
         // DuckDB 2.0 scans files when stats cannot prove NOT NULL (1.5 refused the DDL).
         withOracle { connection ->
-            connection.createStatement().use { it.execute("ALTER TABLE lake.test_schema.${cols.tableName} ALTER COLUMN x SET NOT NULL") }
+            connection.createStatement().use {
+                it.execute(("ALTER TABLE lake.test_schema.${cols.tableName} ALTER COLUMN x SET NOT " + "NULL"))
+            }
         }
         assertThat(oracleLongs("SELECT x FROM lake.test_schema.${cols.tableName} ORDER BY x")).containsExactly(1L, 100L)
         c.truncateTable("test_schema", cols.tableName)
@@ -325,7 +356,9 @@ class TestJdbcDucklakeCatalogUnknownFileStats {
         assertThat(oldStats.minValue).isNull()
         assertThat(oldStats.maxValue).isNull()
         withOracle { connection ->
-            connection.createStatement().use { it.execute("ALTER TABLE lake.test_schema.${cols.tableName} ALTER COLUMN x SET NOT NULL") }
+            connection.createStatement().use {
+                it.execute(("ALTER TABLE lake.test_schema.${cols.tableName} ALTER COLUMN x SET NOT " + "NULL"))
+            }
         }
     }
 
@@ -337,12 +370,17 @@ class TestJdbcDucklakeCatalogUnknownFileStats {
         c.commitInsert(cols.tableId, listOf(actualFragment(cols, "unknown-null.parquet", null, null)))
         assertThat(tableStats(cols.tableId, cols.x)).isEmpty()
         assertThatThrownBy {
-            withOracle { connection ->
-                connection.createStatement().use { it.execute("ALTER TABLE lake.test_schema.${cols.tableName} ALTER COLUMN x SET NOT NULL") }
+                withOracle { connection ->
+                    connection.createStatement().use {
+                        it.execute(("ALTER TABLE lake.test_schema.${cols.tableName} ALTER COLUMN x SET NOT " + "NULL"))
+                    }
+                }
             }
-        }.hasMessageContaining("NULL")
-        assertThat(oracleLongs("SELECT count(*) FROM lake.test_schema.${cols.tableName} WHERE x IS NULL")).containsExactly(1L)
-        assertThat(c.getTableColumns(cols.tableId, c.currentSnapshotId).single { it.columnId == cols.x }.nullsAllowed).isTrue()
+            .hasMessageContaining("NULL")
+        assertThat(oracleLongs("SELECT count(*) FROM lake.test_schema.${cols.tableName} WHERE x IS NULL"))
+            .containsExactly(1L)
+        assertThat(c.getTableColumns(cols.tableId, c.currentSnapshotId).single { it.columnId == cols.x }.nullsAllowed)
+            .isTrue()
     }
 
     @Test
@@ -388,7 +426,9 @@ class TestJdbcDucklakeCatalogUnknownFileStats {
         assertThat(tableStats(cols.tableId, cols.s)).containsExactly(null, null, "a", "c")
 
         catalog!!.analyzeTable(cols.tableId)
-        assertThat(tableStats(cols.tableId, cols.x)).`as`("rebuild from files agrees").containsExactly(null, null, "0.5", "3.5")
+        assertThat(tableStats(cols.tableId, cols.x))
+            .`as`("rebuild from files agrees")
+            .containsExactly(null, null, "0.5", "3.5")
 
         val stats = catalog!!.getColumnStats(cols.tableId, catalog!!.currentSnapshotId).associateBy { it.columnId }
         assertThat(stats.getValue(cols.x).totalNullCount).`as`("any unknown file → unknown total").isNull()
@@ -443,14 +483,21 @@ class TestJdbcDucklakeCatalogUnknownFileStats {
             conn.createStatement().use { st ->
                 // The data file does not exist, so no scan — but the metadata (stats included) must load.
                 st.executeQuery(
-                    "SELECT file_count, file_size_bytes FROM ducklake_table_info('lake') WHERE table_name = '$tableName'",
-                ).use { rs ->
-                    assertThat(rs.next()).isTrue()
-                    assertThat(rs.getLong(1)).isEqualTo(1L)
-                    assertThat(rs.getLong(2)).isEqualTo(100L)
-                }
-                st.executeQuery("SELECT count(*) FROM ducklake_list_files('lake', '$tableName', schema => 'test_schema')")
-                    .use { rs -> rs.next(); assertThat(rs.getLong(1)).isEqualTo(1L) }
+                        ("SELECT file_count, file_size_bytes FROM ducklake_table_info('lake') " +
+                            "WHERE table_name = '$tableName'")
+                    )
+                    .use { rs ->
+                        assertThat(rs.next()).isTrue()
+                        assertThat(rs.getLong(1)).isEqualTo(1L)
+                        assertThat(rs.getLong(2)).isEqualTo(100L)
+                    }
+                st.executeQuery(
+                        ("SELECT count(*) FROM ducklake_list_files('lake', '$tableName', schema " + "=> 'test_schema')")
+                    )
+                    .use { rs ->
+                        rs.next()
+                        assertThat(rs.getLong(1)).isEqualTo(1L)
+                    }
             }
         }
     }

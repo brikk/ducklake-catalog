@@ -23,13 +23,13 @@ import java.sql.DriverManager
 
 /**
  * Two DROP paths whose metadata shape upstream's catalog loader validates strictly — a bad row
- * from either takes the WHOLE lake down for DuckDB (`Failed to load DuckLake - ...`), not just
+ * from either takes the WHOLE lake down for DuckDB (`Failed to load DuckLake -...`), not just
  * the affected object. Each test therefore ends by ATTACHing the catalog in stock DuckDB and
- * querying it (dev-docs/archive/TODO-rectify-from-eval.md W-B4, W-B5).
+ * querying it.
  *
  *  - [dropColumn] must end-snapshot every transitive descendant of a nested column. A one-level
  *    cascade leaves grandchildren active with a dangling `parent_column`, which upstream rejects
- *    with "Could not find parent column for column ...".
+ *    with "Could not find parent column for column...".
  *  - [dropSchema] must refuse while the schema still owns a view or macro, not only a table. A
  *    live view whose schema row is end-snapshotted makes upstream throw "could not find schema
  *    that corresponds to the view entry".
@@ -62,7 +62,6 @@ class TestJdbcDucklakeCatalogDropCascadesInterop {
         }
     }
 
-    /** Stock DuckDB with this catalog ATTACHed as `lake` — the interop oracle. */
     private fun <T> withDuckDb(block: (Connection) -> T): T =
         NativeDucklake(isolated.duckDbAttachUri, isolated.dataDir.toAbsolutePath()).withConnection(block = block)
 
@@ -121,8 +120,6 @@ class TestJdbcDucklakeCatalogDropCascadesInterop {
         assertThat(catalog.getTableColumns(table.tableId, afterSnapshot).map { it.columnName })
             .containsExactly("id", "l")
 
-        // The oracle: stock DuckDB loads the catalog (a dangling parent_column throws here) and
-        // reads the table with the surviving columns.
         withDuckDb { c ->
             assertThat(duckDbColumnNames(c, "nested_t")).containsExactly("id", "l")
             c.createStatement().use { st ->
@@ -181,8 +178,6 @@ class TestJdbcDucklakeCatalogDropCascadesInterop {
         assertThat(catalog.getSchema("emptyish", catalog.currentSnapshotId)).isNull()
         assertThat(catalog.getSchema("emptyish", beforeDrop)).isNotNull()
 
-        // The oracle: the catalog loads and the dropped schema is gone (a view orphaned by the
-        // schema drop would have thrown at ATTACH/load time instead).
         withDuckDb { c ->
             c.createStatement().use { st ->
                 st.executeQuery("SELECT count(*) FROM lake.test_schema.simple_table").use { rs ->

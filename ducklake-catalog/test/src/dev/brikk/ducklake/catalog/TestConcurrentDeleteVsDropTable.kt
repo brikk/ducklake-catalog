@@ -76,10 +76,10 @@ class TestConcurrentDeleteVsDropTable {
         val loserFragment = DucklakeDeleteFragment(
             sharedDataFileId,
             "test_data/delete_vs_drop_table_loser.parquet",
-            /* deleteCount */ 1L,
-            /* fileSizeBytes */ 256L,
-            /* footerSize */ 64L,
-            /* newDeleteCount */ 1L,
+             1L,
+             256L,
+             64L,
+             1L,
         )
 
         val result = ConcurrentWriterHarness.runWinnerWhileLoserParked(

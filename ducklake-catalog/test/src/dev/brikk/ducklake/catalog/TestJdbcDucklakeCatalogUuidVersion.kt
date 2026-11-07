@@ -35,7 +35,7 @@ class TestJdbcDucklakeCatalogUuidVersion {
     @Test
     fun testNewCatalogUuidIsTimeOrderedRoughlyNow() {
         // v7 embeds a 48-bit unix-ms timestamp in the top 48 bits. Verify it's within a few
-        // seconds of System.currentTimeMillis() — that proves we're actually producing v7, not
+        // seconds of System.currentTimeMillis — that proves we're actually producing v7, not
         // a random v4 that happens to have bits 48..51 equal to 0x7 by chance.
         val before = System.currentTimeMillis()
         val uuid = UUID.fromString(JdbcDucklakeCatalog.newCatalogUuid())

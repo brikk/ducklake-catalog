@@ -16,18 +16,10 @@ package dev.brikk.ducklake.catalog
 import org.testcontainers.mysql.MySQLContainer
 import org.testcontainers.utility.DockerImageName
 
-/**
- * Shared Testcontainer wrapper for a MySQL 8+ -backed DuckLake catalog. Mirrors
- * [TestingDucklakePostgreSqlCatalogServer] so the MySQL smoke coverage uses the same shape as PG.
- *
- * Scope note: the connector's own read/write path talks to MySQL directly via the MySQL
- * Connector/J driver + jOOQ (dialect auto-detected from the `jdbc:mysql:` URL) — it does NOT use
- * DuckDB's `mysql` extension. Bootstrapping the empty `ducklake_*` schema still goes through a
- * one-shot DuckDB `ATTACH 'ducklake:mysql:...'` (reliable), but ongoing cross-engine DuckDB reads
- * of a MySQL-backed catalog are DEFERRED: DuckDB 1.5.4's `mysql` extension is unstable reading
- * DuckLake-on-MySQL (protocol desyncs / SIGSEGV in its SSL layer). See dev-docs.
- */
-class TestingDucklakeMySqlCatalogServer @JvmOverloads constructor(private val databaseName: String = DEFAULT_DATABASE) : AutoCloseable {
+/** Native DuckDB initializes metadata once; catalog operations use Connector/J, not its native scanner. */
+class TestingDucklakeMySqlCatalogServer @JvmOverloads constructor(
+    private val databaseName: String = DEFAULT_DATABASE,
+) : AutoCloseable {
 
     private val container: MySQLContainer =
         MySQLContainer(DockerImageName.parse(IMAGE))

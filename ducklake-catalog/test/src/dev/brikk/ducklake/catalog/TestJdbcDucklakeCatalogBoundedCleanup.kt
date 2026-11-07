@@ -39,7 +39,7 @@ import java.time.OffsetDateTime
 import java.util.function.Supplier
 
 /** The bounded-cleanup contract runs on every backend, including both native and Java Quack routes. */
-class TestJdbcDucklakeCatalogBoundedCleanup {
+internal class TestJdbcDucklakeCatalogBoundedCleanup {
     @Test
     fun mixedNamespaceLegacyApiIsExplicitlyDeprecatedForBothJvmOwners() {
         for (owner in listOf(DucklakeCatalog::class.java, JdbcDucklakeCatalog::class.java)) {
@@ -67,145 +67,7 @@ class TestJdbcDucklakeCatalogBoundedCleanup {
     enum class Backend { POSTGRES, DUCKDB, MYSQL, QUACK, JAVA_QUACK }
 
     @TestInstance(TestInstance.Lifecycle.PER_CLASS)
-    abstract class Contract(private val backend: Backend) {
-        private var server: AutoCloseable? = null
-        private lateinit var catalog: JdbcDucklakeCatalog
-        private lateinit var connection: Connection
-        private lateinit var metadata: MetadataQuery
-        private lateinit var initialRoot: String
-        private val cutoff = Instant.parse("2025-01-02T03:04:05Z")
-        private val scheduled = cutoff.minusSeconds(1).atOffset(java.time.ZoneOffset.UTC)
-
-        @BeforeAll
-        fun openCatalog(@TempDir directory: Path) {
-            val config = DucklakeCatalogConfig().apply {
-                dataPath = directory.resolve("data").toString()
-                maxCatalogConnections = 3
-            }
-            when (backend) {
-                Backend.POSTGRES -> {
-                    val pg = TestingDucklakePostgreSqlCatalogServer().also { server = it }
-                    config.catalogDatabaseUrl = pg.getJdbcUrl()
-                    config.catalogDatabaseUser = pg.getUser()
-                    config.catalogDatabasePassword = pg.getPassword()
-                    bootstrap(pg.getDuckDbAttachUri(), config.dataPath!!)
-                }
-                Backend.MYSQL -> {
-                    val mysql = TestingDucklakeMySqlCatalogServer().also { server = it }
-                    config.catalogDatabaseUrl = mysql.getJdbcUrl()
-                    config.catalogDatabaseUser = mysql.getUser()
-                    config.catalogDatabasePassword = mysql.getPassword()
-                    bootstrap(mysql.getDuckDbAttachUri(), config.dataPath!!)
-                }
-                Backend.DUCKDB -> {
-                    val file = directory.resolve("lake.db")
-                    config.catalogDatabaseUrl = "jdbc:duckdb:$file"
-                    bootstrap("ducklake:$file", config.dataPath!!)
-                }
-                Backend.QUACK -> {
-                    val quack = TestingDucklakeDuckDbQuackCatalogServer().also { server = it }
-                    config.catalogDatabaseUrl = "jdbc:duckdb:quack://${quack.getHost()}:${quack.getMappedPort()}?metadata_catalog=cleanup_meta"
-                    config.catalogDatabasePassword = quack.getToken()
-                }
-                Backend.JAVA_QUACK -> configureJavaQuack(config)
-            }
-            catalog = JdbcDucklakeCatalog(config)
-            if (backend == Backend.QUACK) {
-                connection = DriverManager.getConnection("jdbc:duckdb:")
-                val url = QuackBackedDuckDbCatalogUrl.parse(config.catalogDatabaseUrl!!, config.catalogDatabasePassword, config.dataPath)
-                connection.createStatement().use { it.execute(url.connectionInitSql()) }
-                metadata = QuackWrappedMetadataQuery(url.metadataCatalog())
-            }
-            else {
-                connection = DriverManager.getConnection(config.catalogDatabaseUrl, config.catalogDatabaseUser, config.catalogDatabasePassword)
-                metadata = DirectMetadataQuery()
-            }
-            initialRoot = requireNotNull(catalog.getDataPath())
-            configurePathCollation()
-        }
-
-        private fun configureJavaQuack(config: DucklakeCatalogConfig) {
-            val quack = TestingDucklakeDuckDbQuackCatalogServer().also { server = it }
-            DriverManager.getConnection("jdbc:duckdb:").use { native ->
-                val url = QuackBackedDuckDbCatalogUrl.parse(
-                    "jdbc:duckdb:quack://${quack.getHost()}:${quack.getMappedPort()}?metadata_catalog=java_cleanup_meta",
-                    quack.getToken(), config.dataPath,
-                )
-                native.createStatement().use { it.execute(url.connectionInitSql()) }
-            }
-            config.catalogDatabaseUrl = "jdbc:quack://${quack.getHost()}:${quack.getMappedPort()}"
-            config.catalogDatabasePassword = quack.getToken()
-        }
-
-        private fun configurePathCollation() {
-            when (backend) {
-                Backend.MYSQL -> {
-                    // PAD SPACE plus case/accent-insensitivity exposes all three dangerous equalities.
-                    exec("ALTER TABLE ducklake_files_scheduled_for_deletion MODIFY path TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
-                }
-                Backend.POSTGRES -> {
-                    exec("CREATE COLLATION cleanup_insensitive (provider = icu, locale = 'und-u-ka-shifted-ks-level1', deterministic = false)")
-                    exec("ALTER TABLE ducklake_files_scheduled_for_deletion ALTER COLUMN path TYPE TEXT COLLATE cleanup_insensitive")
-                }
-                Backend.DUCKDB, Backend.QUACK, Backend.JAVA_QUACK -> {
-                    exec("ALTER TABLE ducklake_files_scheduled_for_deletion ALTER COLUMN path TYPE VARCHAR COLLATE NOCASE")
-                }
-            }
-        }
-
-        private fun bootstrap(uri: String, dataPath: String) {
-            NativeDucklake(uri, Path.of(dataPath), version = "1.0").withConnection { }
-        }
-
-        @AfterAll
-        fun closeCatalog() {
-            if (::connection.isInitialized) connection.close()
-            if (::catalog.isInitialized) catalog.close()
-            server?.close()
-        }
-
-        @BeforeEach
-        fun resetRows() {
-            clearRoots()
-            insertRoot(initialRoot)
-            listOf("data_file", "delete_file", "files_scheduled_for_deletion", "table", "schema").forEach {
-                exec("DELETE FROM ducklake_$it")
-            }
-            exec("INSERT INTO ducklake_schema (schema_id, begin_snapshot, end_snapshot, path, path_is_relative) VALUES (10, 1, 9, 'schema/', true)")
-            exec("INSERT INTO ducklake_table (table_id, schema_id, begin_snapshot, end_snapshot, path, path_is_relative) " +
-                "VALUES (20, 10, 1, 9, 'table/', true)")
-        }
-
-        private fun exec(sql: String, vararg bindings: Any?) {
-            val dsl = catalog.forConnection(connection)
-            metadata.execute(dsl, dsl.query(sql, *bindings))
-        }
-
-        private fun enqueue(id: Long = 1, path: String = "a.parquet", time: OffsetDateTime = scheduled, relative: Boolean = true) {
-            val dsl = catalog.forConnection(connection)
-            val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION
-            metadata.execute(dsl, dsl.insertInto(sched, sched.DATA_FILE_ID, sched.PATH, sched.PATH_IS_RELATIVE, sched.SCHEDULE_START)
-                .values(DSL.`val`(id), DSL.`val`(path), DSL.`val`(relative), DSL.`val`(time, SQLDataType.TIMESTAMPWITHTIMEZONE)))
-        }
-
-        private fun clearRoots() {
-            val dsl = catalog.forConnection(connection)
-            val meta = DUCKLAKE_METADATA
-            metadata.execute(dsl, dsl.deleteFrom(meta).where(meta.KEY.eq("data_path")))
-        }
-
-        private fun insertRoot(value: String?, scope: String? = null) {
-            val dsl = catalog.forConnection(connection)
-            val meta = DUCKLAKE_METADATA
-            val key = DSL.field(DSL.quotedName("key"), String::class.java)
-            metadata.execute(dsl, dsl.insertInto(meta, key, meta.VALUE, meta.SCOPE).values("data_path", value, scope))
-        }
-
-        private fun file(kind: DucklakeFileKind, id: Long, tableId: Long = 20, path: String = "file-$id.parquet") {
-            val name = if (kind == DucklakeFileKind.DATA) "data" else "delete"
-            exec("INSERT INTO ducklake_${name}_file (${name}_file_id, table_id, path, path_is_relative, begin_snapshot, end_snapshot) " +
-                "VALUES (?, ?, ?, true, 1, 9)", id, tableId, path)
-        }
+    abstract class Contract(backend: Backend) : CleanupFixture(backend) {
 
         @Test
         fun scheduleBatchIsBoundedRepeatableAndStrictlyOlder() {
@@ -217,7 +79,10 @@ class TestJdbcDucklakeCatalogBoundedCleanup {
             enqueue(4, "at-cutoff", cutoff.atOffset(java.time.ZoneOffset.UTC))
             enqueue(8, "next-tick", nextTick.atOffset(java.time.ZoneOffset.UTC))
             enqueue(6, "future", scheduled.plusDays(1))
-            exec("INSERT INTO ducklake_files_scheduled_for_deletion (data_file_id, path, path_is_relative) VALUES (7, 'undated', true)")
+            exec(
+                ("INSERT INTO ducklake_files_scheduled_for_deletion (data_file_id, path, " +
+                    "path_is_relative) VALUES (7, 'undated', true)")
+            )
             val first = catalog.listScheduledFileBatch(cutoff, 1)
             assertThat(first).containsExactly(DucklakeScheduledFileEntry(3, "a", true, scheduled))
             assertThat(catalog.listScheduledFileBatch(cutoff, 1)).isEqualTo(first)
@@ -225,7 +90,8 @@ class TestJdbcDucklakeCatalogBoundedCleanup {
             assertThat(catalog.listScheduledFileBatch(cutoff, 1024).map { it.path }).containsExactly("a", "b", "later")
             assertThat(catalog.listScheduledFileBatch(cutoff.plusNanos(1), 1024).map { it.path })
                 .containsExactly("a", "b", "later", "at-cutoff")
-            assertThat(catalog.listScheduledFileBatch(cutoff.minusNanos(1), 1024).map { it.path }).containsExactly("a", "b", "later")
+            assertThat(catalog.listScheduledFileBatch(cutoff.minusNanos(1), 1024).map { it.path })
+                .containsExactly("a", "b", "later")
             assertThat(catalog.listScheduledFileBatch(cutoff.plusNanos(999), 1024).map { it.path })
                 .containsExactly("a", "b", "later", "at-cutoff")
         }
@@ -283,18 +149,45 @@ class TestJdbcDucklakeCatalogBoundedCleanup {
         fun hierarchyUsesOnlyNeededLatestVersionsAndPreservesNullableScopeFields() = withUnconstrainedSchema {
             file(DucklakeFileKind.DATA, 1)
             (2..40).forEach { version ->
-                exec("INSERT INTO ducklake_table (table_id, schema_id, begin_snapshot, end_snapshot, path, path_is_relative) " +
-                    "VALUES (20, 10, ?, 100, 'latest-table/', false)", version)
-                exec("INSERT INTO ducklake_schema (schema_id, begin_snapshot, end_snapshot, path, path_is_relative) " +
-                    "VALUES (10, ?, 100, 'latest-schema/', false)", version)
+                exec(
+                    ("INSERT INTO ducklake_table (table_id, schema_id, begin_snapshot, " +
+                        "end_snapshot, path, path_is_relative) ") + "VALUES (20, 10, ?, 100, 'latest-table/', false)",
+                    version,
+                )
+                exec(
+                    "INSERT INTO ducklake_schema (schema_id, begin_snapshot, end_snapshot, path, path_is_relative) " +
+                        "VALUES (10, ?, 100, 'latest-schema/', false)",
+                    version,
+                )
             }
             // Unrelated corrupt hierarchies must not be read by this page.
-            exec("INSERT INTO ducklake_table (table_id, schema_id, begin_snapshot, path) VALUES (99, 999, 1, ?)", "x".repeat(20000))
+            exec(
+                ("INSERT INTO ducklake_table (table_id, schema_id, begin_snapshot, path) " + "VALUES (99, 999, 1, ?)"),
+                "x".repeat(20000),
+            )
             exec("INSERT INTO ducklake_schema (schema_id, begin_snapshot, path) VALUES (99, 1, ?)", "x".repeat(20000))
             val ref = catalog.listRetainedFileReferencePage(DucklakeFileKind.DATA, null, 1).single().pathRef
-            assertThat(ref).isEqualTo(DucklakeTableFilePathRef(10, "latest-schema/", false, 20, "latest-table/", false, "file-1.parquet", true))
-            exec("UPDATE ducklake_table SET path = NULL, path_is_relative = NULL WHERE table_id = 20 AND begin_snapshot = 40")
-            exec("UPDATE ducklake_schema SET path = NULL, path_is_relative = NULL WHERE schema_id = 10 AND begin_snapshot = 40")
+            assertThat(ref)
+                .isEqualTo(
+                    DucklakeTableFilePathRef(
+                        10,
+                        "latest-schema/",
+                        false,
+                        20,
+                        "latest-table/",
+                        false,
+                        "file-1.parquet",
+                        true,
+                    )
+                )
+            exec(
+                ("UPDATE ducklake_table SET path = NULL, path_is_relative = NULL WHERE " +
+                    "table_id = 20 AND begin_snapshot = 40")
+            )
+            exec(
+                ("UPDATE ducklake_schema SET path = NULL, path_is_relative = NULL WHERE " +
+                    "schema_id = 10 AND begin_snapshot = 40")
+            )
             assertThat(catalog.listRetainedFileReferencePage(DucklakeFileKind.DATA, null, 1).single().pathRef)
                 .isEqualTo(DucklakeTableFilePathRef(10, null, null, 20, null, null, "file-1.parquet", true))
         }
@@ -322,7 +215,9 @@ class TestJdbcDucklakeCatalogBoundedCleanup {
             val batchCutoff = cutoff.plusSeconds(2)
             enqueue(path = "cafe")
             enqueue(path = "cafe")
-            listOf("other", "CAFE", "caf\u00e9", "cafe ", "cafe  ", "./cafe", "quote'\\path").forEach { enqueue(path = it) }
+            listOf("other", "CAFE", "caf\u00e9", "cafe ", "cafe  ", "./cafe", "quote'\\path").forEach {
+                enqueue(path = it)
+            }
             enqueue(path = "cafe", relative = false)
             enqueue(path = "cafe", time = newer)
             val all = catalog.listScheduledFileBatch(batchCutoff, 100)
@@ -330,11 +225,13 @@ class TestJdbcDucklakeCatalogBoundedCleanup {
                 .containsExactlyInAnyOrder(scheduled, scheduled, newer)
             val selected = all.first { it.path == "cafe" && it.pathIsRelative && it.scheduleStart == scheduled }
             catalog.removeSelectedScheduledFiles(listOf(selected))
-            assertThat(catalog.listScheduledFileBatch(batchCutoff, 100)).containsExactlyElementsOf(all.filter { it != selected })
+            assertThat(catalog.listScheduledFileBatch(batchCutoff, 100))
+                .containsExactlyElementsOf(all.filter { it != selected })
             catalog.removeSelectedScheduledFiles(listOf(selected)) // idempotent
             val quoted = all.single { it.path == "quote'\\path" }
             catalog.removeSelectedScheduledFiles(listOf(quoted))
-            assertThat(catalog.listScheduledFileBatch(batchCutoff, 100)).containsExactlyElementsOf(all.filter { it != selected && it != quoted })
+            assertThat(catalog.listScheduledFileBatch(batchCutoff, 100))
+                .containsExactlyElementsOf(all.filter { it != selected && it != quoted })
         }
 
         @Test
@@ -429,7 +326,8 @@ class TestJdbcDucklakeCatalogBoundedCleanup {
             enqueue()
             val entry = catalog.listScheduledFileBatch(cutoff, 1).single()
             listOf(-1, 0, 1025, Int.MAX_VALUE).forEach { limit ->
-                assertThatThrownBy { catalog.listScheduledFileBatch(cutoff, limit) }.isInstanceOf(IllegalArgumentException::class.java)
+                assertThatThrownBy { catalog.listScheduledFileBatch(cutoff, limit) }
+                    .isInstanceOf(IllegalArgumentException::class.java)
                 DucklakeFileKind.entries.forEach { kind ->
                     assertThatThrownBy { catalog.listRetainedFileReferencePage(kind, null, limit) }
                         .isInstanceOf(IllegalArgumentException::class.java)
@@ -439,7 +337,8 @@ class TestJdbcDucklakeCatalogBoundedCleanup {
                 .isInstanceOf(IllegalArgumentException::class.java)
             assertThatThrownBy { catalog.removeSelectedScheduledFiles(List(1025) { entry }) }
                 .isInstanceOf(IllegalArgumentException::class.java)
-            listOf(entry.copy(dataFileId = -1), entry.copy(path = ""), entry.copy(path = "x".repeat(16385))).forEach { invalid ->
+            listOf(entry.copy(dataFileId = -1), entry.copy(path = ""), entry.copy(path = "x".repeat(16385))).forEach {
+                invalid ->
                 assertThatThrownBy { catalog.removeSelectedScheduledFiles(List(65) { entry } + invalid) }
                     .isInstanceOf(IllegalArgumentException::class.java)
             }
@@ -451,19 +350,27 @@ class TestJdbcDucklakeCatalogBoundedCleanup {
 
         @Test
         fun malformedSelectedScheduleRowsFailLoudly() {
-            listOf("data_file_id = NULL", "data_file_id = -1", "path = NULL", "path = ''", "path_is_relative = NULL").forEach { mutation ->
-                exec("DELETE FROM ducklake_files_scheduled_for_deletion")
-                enqueue()
-                exec("UPDATE ducklake_files_scheduled_for_deletion SET $mutation")
-                assertCorrupt { catalog.listScheduledFileBatch(cutoff, 1) }
-            }
+            listOf("data_file_id = NULL", "data_file_id = -1", "path = NULL", "path = ''", "path_is_relative = NULL")
+                .forEach { mutation ->
+                    exec("DELETE FROM ducklake_files_scheduled_for_deletion")
+                    enqueue()
+                    exec("UPDATE ducklake_files_scheduled_for_deletion SET $mutation")
+                    assertCorrupt { catalog.listScheduledFileBatch(cutoff, 1) }
+                }
         }
 
         @Test
         fun malformedSelectedFileRowsFailLoudlyForBothKinds() {
             DucklakeFileKind.entries.forEach { kind ->
                 val name = if (kind == DucklakeFileKind.DATA) "data" else "delete"
-                listOf("${name}_file_id = -1", "table_id = NULL", "table_id = -1", "path = NULL", "path = ''", "path_is_relative = NULL")
+                listOf(
+                        "${name}_file_id = -1",
+                        "table_id = NULL",
+                        "table_id = -1",
+                        "path = NULL",
+                        "path = ''",
+                        "path_is_relative = NULL",
+                    )
                     .forEach { mutation ->
                         exec("DELETE FROM ducklake_${name}_file")
                         file(kind, 1)
@@ -502,10 +409,19 @@ class TestJdbcDucklakeCatalogBoundedCleanup {
             val physical = "ducklake_inlined_data_20_2"
             exec("CREATE TABLE $physical (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, i INTEGER)")
             try {
-                exec("INSERT INTO ducklake_snapshot (snapshot_id, schema_version, next_catalog_id, next_file_id) " +
-                    "VALUES (1,1,100,100), (2,1,100,100), (3,3,100,100)")
-                exec("INSERT INTO ducklake_schema_versions (table_id, schema_version, begin_snapshot) VALUES (20,1,1),(20,3,3)")
-                exec("INSERT INTO ducklake_inlined_data_tables (table_id, table_name, schema_version) VALUES (20,?,2)", physical)
+                exec(
+                    "INSERT INTO ducklake_snapshot (snapshot_id, schema_version, next_catalog_id, next_file_id) " +
+                        "VALUES (1,1,100,100), (2,1,100,100), (3,3,100,100)"
+                )
+                exec(
+                    ("INSERT INTO ducklake_schema_versions (table_id, schema_version, " +
+                        "begin_snapshot) VALUES (20,1,1),(20,3,3)")
+                )
+                exec(
+                    ("INSERT INTO ducklake_inlined_data_tables (table_id, table_name, " +
+                        "schema_version) VALUES (20,?,2)"),
+                    physical,
+                )
                 exec("INSERT INTO $physical VALUES (0,3,NULL,11)")
                 catalog.expireSnapshots(setOf(2L))
                 assertThat(catalog.getSnapshot(2)).isNull()
@@ -514,11 +430,17 @@ class TestJdbcDucklakeCatalogBoundedCleanup {
                 // Repeated expiry neither loses the boundary nor duplicates its standard ledger row.
                 catalog.expireSnapshots(setOf(2L))
                 val ctx = catalog.forConnection(connection)
-                val count = metadata.fetchOne(ctx, ctx.select(DSL.count()).from(DSL.table(DSL.name("ducklake_schema_versions")))
-                    .where(DSL.condition("table_id = 20 AND schema_version = 2")))!!.get(0, Long::class.java)
+                val count =
+                    metadata
+                        .fetchOne(
+                            ctx,
+                            ctx.select(DSL.count())
+                                .from(DSL.table(DSL.name("ducklake_schema_versions")))
+                                .where(DSL.condition("table_id = 20 AND schema_version = 2")),
+                        )!!
+                        .get(0, Long::class.java)
                 assertThat(count).isEqualTo(1L)
-            }
-            finally {
+            } finally {
                 exec("DROP TABLE $physical")
                 exec("DELETE FROM ducklake_inlined_data_tables WHERE table_id = 20")
                 exec("DELETE FROM ducklake_schema_versions WHERE table_id = 20")
@@ -530,38 +452,47 @@ class TestJdbcDucklakeCatalogBoundedCleanup {
         fun readSessionPinsBothReadsAndRefusesEvenEmptyCancellation() {
             enqueue()
             DucklakeFileKind.entries.forEach { file(it, 1) }
-            catalog.readSession(Supplier {
-                val batch = catalog.listScheduledFileBatch(cutoff, 1)
-                val root = catalog.getCleanupDataPath()
-                assertThat(root).isEqualTo(initialRoot)
-                val data = catalog.listRetainedFileReferencePage(DucklakeFileKind.DATA, null, 1)
-                val deletes = catalog.listRetainedFileReferencePage(DucklakeFileKind.DELETE, null, 1)
-                assertThatThrownBy { catalog.removeSelectedScheduledFiles(batch) }
-                    .isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining("readSession")
-                assertThatThrownBy { catalog.removeSelectedScheduledFiles(emptyList()) }
-                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
-                exec("DELETE FROM ducklake_files_scheduled_for_deletion")
-                exec("DELETE FROM ducklake_data_file")
-                exec("DELETE FROM ducklake_delete_file")
-                exec("DELETE FROM ducklake_table")
-                exec("DELETE FROM ducklake_schema")
-                clearRoots()
-                insertRoot("changed-root/")
-                assertThat(catalog.listScheduledFileBatch(cutoff, 1)).isEqualTo(batch)
-                assertThat(catalog.getCleanupDataPath()).isEqualTo(root)
-                assertThat(catalog.listRetainedFileReferencePage(DucklakeFileKind.DATA, null, 1)).isEqualTo(data)
-                assertThat(catalog.listRetainedFileReferencePage(DucklakeFileKind.DELETE, null, 1)).isEqualTo(deletes)
-            })
+            catalog.readSession(
+                Supplier {
+                    val batch = catalog.listScheduledFileBatch(cutoff, 1)
+                    val root = catalog.getCleanupDataPath()
+                    assertThat(root).isEqualTo(initialRoot)
+                    val data = catalog.listRetainedFileReferencePage(DucklakeFileKind.DATA, null, 1)
+                    val deletes = catalog.listRetainedFileReferencePage(DucklakeFileKind.DELETE, null, 1)
+                    assertThatThrownBy { catalog.removeSelectedScheduledFiles(batch) }
+                        .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                        .hasMessageContaining("readSession")
+                    assertThatThrownBy { catalog.removeSelectedScheduledFiles(emptyList()) }
+                        .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    exec("DELETE FROM ducklake_files_scheduled_for_deletion")
+                    exec("DELETE FROM ducklake_data_file")
+                    exec("DELETE FROM ducklake_delete_file")
+                    exec("DELETE FROM ducklake_table")
+                    exec("DELETE FROM ducklake_schema")
+                    clearRoots()
+                    insertRoot("changed-root/")
+                    assertThat(catalog.listScheduledFileBatch(cutoff, 1)).isEqualTo(batch)
+                    assertThat(catalog.getCleanupDataPath()).isEqualTo(root)
+                    assertThat(catalog.listRetainedFileReferencePage(DucklakeFileKind.DATA, null, 1)).isEqualTo(data)
+                    assertThat(catalog.listRetainedFileReferencePage(DucklakeFileKind.DELETE, null, 1))
+                        .isEqualTo(deletes)
+                }
+            )
             assertThat(catalog.listScheduledFileBatch(cutoff, 1)).isEmpty()
             assertThat(catalog.getCleanupDataPath()).isEqualTo("changed-root/")
-            DucklakeFileKind.entries.forEach { assertThat(catalog.listRetainedFileReferencePage(it, null, 1)).isEmpty() }
+            DucklakeFileKind.entries.forEach {
+                assertThat(catalog.listRetainedFileReferencePage(it, null, 1)).isEmpty()
+            }
         }
 
         @Test
         fun actualQueueQueryTransfersOnlyOneBatchAndMutationsUseSmallChunks() {
             enqueue()
             repeat(11) {
-                exec("INSERT INTO ducklake_files_scheduled_for_deletion SELECT * FROM ducklake_files_scheduled_for_deletion")
+                exec(
+                    ("INSERT INTO ducklake_files_scheduled_for_deletion SELECT * FROM " +
+                        "ducklake_files_scheduled_for_deletion")
+                )
             }
             val recording = RecordingMetadata(metadata)
             val queries = JdbcDucklakeCleanupQueries(catalog.forConnection(connection), recording)
@@ -569,7 +500,10 @@ class TestJdbcDucklakeCatalogBoundedCleanup {
             assertThat(batch).hasSize(2)
             assertThat(recording.rowCounts).containsExactly(2)
             assertThat(recording.sql).hasSize(1)
-            assertThat(recording.sql.single()).contains("16385").containsPattern("limit 2|fetch next 2 rows only").doesNotContain("offset")
+            assertThat(recording.sql.single())
+                .contains("16385")
+                .containsPattern("limit 2|fetch next 2 rows only")
+                .doesNotContain("offset")
             assertThat(queries.listScheduledFileBatch(cutoff, 1024)).hasSize(1024)
             assertThat(recording.rowCounts).containsExactly(2, 1024)
             queries.removeSelectedScheduledFiles(List(129) { batch.first() })
@@ -582,28 +516,40 @@ class TestJdbcDucklakeCatalogBoundedCleanup {
             file(DucklakeFileKind.DATA, 1)
             file(DucklakeFileKind.DATA, 2)
             file(DucklakeFileKind.DATA, 3, tableId = 21)
-            exec("INSERT INTO ducklake_table (table_id, schema_id, begin_snapshot, path, path_is_relative) " +
-                "VALUES (21, 11, 1, 'another-table/', true)")
-            exec("INSERT INTO ducklake_schema (schema_id, begin_snapshot, path, path_is_relative) VALUES (11, 1, 'another-schema/', true)")
+            exec(
+                "INSERT INTO ducklake_table (table_id, schema_id, begin_snapshot, path, path_is_relative) " +
+                    "VALUES (21, 11, 1, 'another-table/', true)"
+            )
+            exec(
+                ("INSERT INTO ducklake_schema (schema_id, begin_snapshot, path, " +
+                    "path_is_relative) VALUES (11, 1, 'another-schema/', true)")
+            )
             val recording = RecordingMetadata(metadata)
             val queries = JdbcDucklakeCleanupQueries(catalog.forConnection(connection), recording)
             assertThat(queries.listRetainedFileReferencePage(DucklakeFileKind.DATA, null, 2)).hasSize(2)
             assertThat(recording.rowCounts).containsExactly(2, 1, 1)
             assertThat(recording.fieldCounts).containsExactly(4, 4, 3)
             if (backend == Backend.POSTGRES) {
-                assertThat(recording.sql[1]).contains("lateral", "with ties", "values", "20")
+                assertThat(recording.sql[1])
+                    .contains("lateral", "with ties", "values", "20")
                     .containsPattern("limit 2|fetch next 2 rows only")
             } else {
-                assertThat(recording.sql[1]).contains("tab.table_id in (20)", "version.table_id = tab.table_id")
-                    .containsPattern("limit 1|fetch next 1 rows only").containsPattern("limit 2|fetch next 2 rows only")
+                assertThat(recording.sql[1])
+                    .contains("tab.table_id in (20)", "version.table_id = tab.table_id")
+                    .containsPattern("limit 1|fetch next 1 rows only")
+                    .containsPattern("limit 2|fetch next 2 rows only")
             }
-            assertThat(recording.sql[2]).contains("sch.schema_id in (10)", "version.schema_id = sch.schema_id")
-                .containsPattern("limit 1|fetch next 1 rows only").containsPattern("limit 2|fetch next 2 rows only")
+            assertThat(recording.sql[2])
+                .contains("sch.schema_id in (10)", "version.schema_id = sch.schema_id")
+                .containsPattern("limit 1|fetch next 1 rows only")
+                .containsPattern("limit 2|fetch next 2 rows only")
             assertThat(recording.sql.joinToString()).doesNotContain("select *", "offset", "comment")
             if (backend != Backend.POSTGRES) assertThat(recording.sql.joinToString()).doesNotContain("join")
             recording.sql.forEach { assertThat(it).contains("16385") }
-            assertThat(queries.listRetainedFileReferencePage(DucklakeFileKind.DATA, 2, 2).single().pathRef.tableId).isEqualTo(21L)
-            assertThat(recording.sql[4]).contains(if (backend == Backend.POSTGRES) "cast(21 as bigint)" else "tab.table_id in (21)")
+            assertThat(queries.listRetainedFileReferencePage(DucklakeFileKind.DATA, 2, 2).single().pathRef.tableId)
+                .isEqualTo(21L)
+            assertThat(recording.sql[4])
+                .contains(if (backend == Backend.POSTGRES) "cast(21 as bigint)" else "tab.table_id in (21)")
             assertThat(recording.sql[5]).contains("sch.schema_id in (11)")
             assertThat(queries.listRetainedFileReferencePage(DucklakeFileKind.DATA, null, 3)).hasSize(3)
             assertThat(recording.rowCounts.takeLast(3)).containsExactly(3, 2, 2)
@@ -632,11 +578,209 @@ class TestJdbcDucklakeCatalogBoundedCleanup {
                 .containsExactly(16385, 16385, 16385, 16385, 16385)
         }
 
-        private fun assertCorrupt(action: () -> Unit) {
+    }
+    abstract class CleanupFixture(protected val backend: Backend) {
+        protected var server: AutoCloseable? = null
+
+        protected lateinit var catalog: JdbcDucklakeCatalog
+
+        protected lateinit var connection: Connection
+
+        protected lateinit var metadata: MetadataQuery
+
+        protected lateinit var initialRoot: String
+
+        protected val cutoff = Instant.parse("2025-01-02T03:04:05Z")
+
+        protected val scheduled = cutoff.minusSeconds(1).atOffset(java.time.ZoneOffset.UTC)
+
+        @BeforeAll
+        fun openCatalog(@TempDir directory: Path) {
+            val config =
+                DucklakeCatalogConfig().apply {
+                    dataPath = directory.resolve("data").toString()
+                    maxCatalogConnections = 3
+                }
+            when (backend) {
+                Backend.POSTGRES -> {
+                    val pg = TestingDucklakePostgreSqlCatalogServer().also { server = it }
+                    config.catalogDatabaseUrl = pg.getJdbcUrl()
+                    config.catalogDatabaseUser = pg.getUser()
+                    config.catalogDatabasePassword = pg.getPassword()
+                    bootstrap(pg.getDuckDbAttachUri(), config.dataPath!!)
+                }
+                Backend.MYSQL -> {
+                    val mysql = TestingDucklakeMySqlCatalogServer().also { server = it }
+                    config.catalogDatabaseUrl = mysql.getJdbcUrl()
+                    config.catalogDatabaseUser = mysql.getUser()
+                    config.catalogDatabasePassword = mysql.getPassword()
+                    bootstrap(mysql.getDuckDbAttachUri(), config.dataPath!!)
+                }
+                Backend.DUCKDB -> {
+                    val file = directory.resolve("lake.db")
+                    config.catalogDatabaseUrl = "jdbc:duckdb:$file"
+                    bootstrap("ducklake:$file", config.dataPath!!)
+                }
+                Backend.QUACK -> {
+                    val quack = TestingDucklakeDuckDbQuackCatalogServer().also { server = it }
+                    config.catalogDatabaseUrl =
+                        "jdbc:duckdb:quack://${quack.getHost()}:${quack.getMappedPort()}?metadata_catalog=cleanup_meta"
+                    config.catalogDatabasePassword = quack.getToken()
+                }
+                Backend.JAVA_QUACK -> configureJavaQuack(config)
+            }
+            catalog = JdbcDucklakeCatalog(config)
+            if (backend == Backend.QUACK) {
+                connection = DriverManager.getConnection("jdbc:duckdb:")
+                val url =
+                    QuackBackedDuckDbCatalogUrl.parse(
+                        config.catalogDatabaseUrl!!,
+                        config.catalogDatabasePassword,
+                        config.dataPath,
+                    )
+                connection.createStatement().use { it.execute(url.connectionInitSql()) }
+                metadata = QuackWrappedMetadataQuery(url.metadataCatalog())
+            } else {
+                connection =
+                    DriverManager.getConnection(
+                        config.catalogDatabaseUrl,
+                        config.catalogDatabaseUser,
+                        config.catalogDatabasePassword,
+                    )
+                metadata = DirectMetadataQuery()
+            }
+            initialRoot = requireNotNull(catalog.getDataPath())
+            configurePathCollation()
+        }
+
+        protected fun configureJavaQuack(config: DucklakeCatalogConfig) {
+            val quack = TestingDucklakeDuckDbQuackCatalogServer().also { server = it }
+            DriverManager.getConnection("jdbc:duckdb:").use { native ->
+                val url =
+                    QuackBackedDuckDbCatalogUrl.parse(
+                        "jdbc:duckdb:quack://${quack.getHost()}:${quack.getMappedPort()}" +
+                            "?metadata_catalog=java_cleanup_meta",
+                        quack.getToken(),
+                        config.dataPath,
+                    )
+                native.createStatement().use { it.execute(url.connectionInitSql()) }
+            }
+            config.catalogDatabaseUrl = "jdbc:quack://${quack.getHost()}:${quack.getMappedPort()}"
+            config.catalogDatabasePassword = quack.getToken()
+        }
+
+        protected fun configurePathCollation() {
+            when (backend) {
+                Backend.MYSQL -> {
+                    // PAD SPACE plus case/accent-insensitivity exposes all three dangerous equalities.
+                    exec(
+                        ("ALTER TABLE ducklake_files_scheduled_for_deletion MODIFY path TEXT " +
+                            "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+                    )
+                }
+                Backend.POSTGRES -> {
+                    exec(
+                        ("CREATE COLLATION cleanup_insensitive (provider = icu, locale = " +
+                            "'und-u-ka-shifted-ks-level1', deterministic = false)")
+                    )
+                    exec(
+                        ("ALTER TABLE ducklake_files_scheduled_for_deletion ALTER COLUMN path " +
+                            "TYPE TEXT COLLATE cleanup_insensitive")
+                    )
+                }
+                Backend.DUCKDB,
+                Backend.QUACK,
+                Backend.JAVA_QUACK -> {
+                    exec(
+                        ("ALTER TABLE ducklake_files_scheduled_for_deletion ALTER COLUMN path " +
+                            "TYPE VARCHAR COLLATE NOCASE")
+                    )
+                }
+            }
+        }
+
+        protected fun bootstrap(uri: String, dataPath: String) {
+            NativeDucklake(uri, Path.of(dataPath), version = "1.0").withConnection { }
+        }
+
+        @AfterAll
+        fun closeCatalog() {
+            if (::connection.isInitialized) connection.close()
+            if (::catalog.isInitialized) catalog.close()
+            server?.close()
+        }
+
+        @BeforeEach
+        fun resetRows() {
+            clearRoots()
+            insertRoot(initialRoot)
+            listOf("data_file", "delete_file", "files_scheduled_for_deletion", "table", "schema").forEach {
+                exec("DELETE FROM ducklake_$it")
+            }
+            exec(
+                ("INSERT INTO ducklake_schema (schema_id, begin_snapshot, end_snapshot, " +
+                    "path, path_is_relative) VALUES (10, 1, 9, 'schema/', true)")
+            )
+            exec(
+                ("INSERT INTO ducklake_table (table_id, schema_id, begin_snapshot, " +
+                    "end_snapshot, path, path_is_relative) ") + "VALUES (20, 10, 1, 9, 'table/', true)"
+            )
+        }
+
+        protected fun exec(sql: String, vararg bindings: Any?) {
+            val dsl = catalog.forConnection(connection)
+            metadata.execute(dsl, dsl.query(sql, *bindings))
+        }
+
+        protected fun enqueue(
+            id: Long = 1,
+            path: String = "a.parquet",
+            time: OffsetDateTime = scheduled,
+            relative: Boolean = true,
+        ) {
+            val dsl = catalog.forConnection(connection)
+            val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION
+            metadata.execute(
+                dsl,
+                dsl.insertInto(sched, sched.DATA_FILE_ID, sched.PATH, sched.PATH_IS_RELATIVE, sched.SCHEDULE_START)
+                    .values(
+                        DSL.`val`(id),
+                        DSL.`val`(path),
+                        DSL.`val`(relative),
+                        DSL.`val`(time, SQLDataType.TIMESTAMPWITHTIMEZONE),
+                    ),
+            )
+        }
+
+        protected fun clearRoots() {
+            val dsl = catalog.forConnection(connection)
+            val meta = DUCKLAKE_METADATA
+            metadata.execute(dsl, dsl.deleteFrom(meta).where(meta.KEY.eq("data_path")))
+        }
+
+        protected fun insertRoot(value: String?, scope: String? = null) {
+            val dsl = catalog.forConnection(connection)
+            val meta = DUCKLAKE_METADATA
+            val key = DSL.field(DSL.quotedName("key"), String::class.java)
+            metadata.execute(dsl, dsl.insertInto(meta, key, meta.VALUE, meta.SCOPE).values("data_path", value, scope))
+        }
+
+        protected fun file(kind: DucklakeFileKind, id: Long, tableId: Long = 20, path: String = "file-$id.parquet") {
+            val name = if (kind == DucklakeFileKind.DATA) "data" else "delete"
+            exec(
+                ("INSERT INTO ducklake_${name}_file (${name}_file_id, table_id, path, " +
+                    "path_is_relative, begin_snapshot, end_snapshot) ") + "VALUES (?, ?, ?, true, 1, 9)",
+                id,
+                tableId,
+                path,
+            )
+        }
+
+        protected fun assertCorrupt(action: () -> Unit) {
             assertThatThrownBy(action).isInstanceOf(DucklakeCatalogCorruptionException::class.java)
         }
 
-        private fun withUnconstrainedSchema(action: () -> Unit) {
+        protected fun withUnconstrainedSchema(action: () -> Unit) {
             // Shipped schemas have a schema_id PK. Only these history/corruption tests need to
             // admit multiple versions/duplicates, without changing any production schema or file PK.
             exec("ALTER TABLE ducklake_schema RENAME TO cleanup_original_schema")
@@ -649,6 +793,7 @@ class TestJdbcDucklakeCatalogBoundedCleanup {
                 exec("ALTER TABLE cleanup_original_schema RENAME TO ducklake_schema")
             }
         }
+
     }
 
     private class RecordingMetadata(private val delegate: MetadataQuery) : MetadataQuery by delegate {

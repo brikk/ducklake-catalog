@@ -20,14 +20,7 @@ import org.junit.jupiter.api.Test
 import java.nio.file.Files
 import java.sql.DriverManager
 
-/**
- * Q-5: the snapshot-primary-key collision path (TODO C-B1/C-B2). Both writers read the same base
- * snapshot, both run their mutations, both PASS the lineage check — and then race on the
- * `ducklake_snapshot` INSERT. The loser's duplicate key must be classified as a retryable
- * [TransactionConflictException] and its retry must land on the next snapshot with fresh ids.
- * Exercised on PostgreSQL and on a local DuckDB catalog file, whose driver reports the collision
- * very differently (no SQLState, auto-aborted transaction).
- */
+/** A snapshot-primary-key collision must retry with fresh IDs, even when both writers passed the lineage check. */
 class TestConcurrentSnapshotPkCollision {
     companion object {
         private var server: TestingDucklakePostgreSqlCatalogServer? = null
@@ -39,10 +32,9 @@ class TestConcurrentSnapshotPkCollision {
         @BeforeAll
         fun setUpClass() {
             server = TestingDucklakePostgreSqlCatalogServer()
-            val isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server!!, "snapshot-pk-collision")
-            pgCatalog = JdbcDucklakeCatalog(
-                isolated.config(5),
-            )
+            val isolated =
+                JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server!!, "snapshot-pk-collision")
+            pgCatalog = JdbcDucklakeCatalog(isolated.config(5))
 
             fixture = TestingDucklakeLocalDuckDbCatalogFixture()
             val catalogDir = fixture!!.catalogDirectory("snapshot-pk-collision")
@@ -51,15 +43,19 @@ class TestConcurrentSnapshotPkCollision {
             val dataDir = catalogDir.resolve("data")
             Files.createDirectories(dataDir)
             NativeDucklake(
-                "ducklake:${catalogFile.toAbsolutePath()}", dataDir.toAbsolutePath(), version = "1.0",
-            ).withConnection { }
-            duckCatalog = JdbcDucklakeCatalog(
-                DucklakeCatalogConfig().apply {
-                    catalogDatabaseUrl = "jdbc:duckdb:" + catalogFile.toAbsolutePath()
-                    dataPath = dataDir.toAbsolutePath().toString()
-                    maxCatalogConnections = 3
-                },
-            )
+                    "ducklake:${catalogFile.toAbsolutePath()}",
+                    dataDir.toAbsolutePath(),
+                    version = "1.0",
+                )
+                .withConnection {}
+            duckCatalog =
+                JdbcDucklakeCatalog(
+                    DucklakeCatalogConfig().apply {
+                        catalogDatabaseUrl = "jdbc:duckdb:" + catalogFile.toAbsolutePath()
+                        dataPath = dataDir.toAbsolutePath().toString()
+                        maxCatalogConnections = 3
+                    }
+                )
         }
 
         @JvmStatic
@@ -91,22 +87,26 @@ class TestConcurrentSnapshotPkCollision {
 
         // Loser inserts a file (allocates from next_file_id); winner creates a schema (allocates
         // from next_catalog_id): the ONLY thing they collide on is the snapshot primary key.
-        val result = ConcurrentWriterHarness.runWinnerWhileLoserParked(
-            catalog,
-            Runnable { catalog.createSchema("${prefix}_winner") },
-            Runnable {
-                catalog.commitInsert(
-                    tableId,
-                    listOf(
-                        DucklakeWriteFragment(
-                            "$prefix/loser.parquet", 100L, 0L, 3L,
-                            listOf(DucklakeFileColumnStats(colId, 12L, 3L, 0L, "1", "3", null)),
+        val result =
+            ConcurrentWriterHarness.runWinnerWhileLoserParked(
+                catalog,
+                Runnable { catalog.createSchema("${prefix}_winner") },
+                Runnable {
+                    catalog.commitInsert(
+                        tableId,
+                        listOf(
+                            DucklakeWriteFragment(
+                                "$prefix/loser.parquet",
+                                100L,
+                                0L,
+                                3L,
+                                listOf(DucklakeFileColumnStats(colId, 12L, 3L, 0L, "1", "3", null)),
+                            )
                         ),
-                    ),
-                )
-            },
-            parkPoint = ConcurrentWriterHarness.ParkPoint.BEFORE_SNAPSHOT_INSERT,
-        )
+                    )
+                },
+                parkPoint = ConcurrentWriterHarness.ParkPoint.BEFORE_SNAPSHOT_INSERT,
+            )
 
         assertThat(result.loserException)
             .`as`("the duplicate snapshot_id must be classified as a retryable conflict and the retry must succeed")
@@ -118,8 +118,10 @@ class TestConcurrentSnapshotPkCollision {
         assertThat(catalog.getSchema("${prefix}_winner", after)).isNotNull()
         val files = catalog.getDataFiles(tableId, after)
         assertThat(files).extracting<String> { it.path }.containsExactly("$prefix/loser.parquet")
-        assertThat(files.single().beginSnapshot).`as`("the retry re-read the base and committed on top of the winner").isEqualTo(after)
-        // Snapshot ids are contiguous and the changes rows say who did what.
+        assertThat(files.single().beginSnapshot)
+            .`as`("the retry re-read the base and committed on top of the winner")
+            .isEqualTo(after)
+
         val changes = catalog.listSnapshotChanges().associate { it.snapshotId to it.changesMade }
         assertThat(changes[base + 1]).contains("created_schema")
         assertThat(changes[after]).contains("inserted_into_table:$tableId")

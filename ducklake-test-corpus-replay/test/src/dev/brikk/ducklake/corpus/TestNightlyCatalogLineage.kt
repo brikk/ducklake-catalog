@@ -13,26 +13,34 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.DriverManager
 
-/** Replays the ten CI-02 nightly records through the real catalog API before a native mirror read. */
+/** Replays the ten  nightly records through the real catalog API before a native mirror read. */
 class TestNightlyCatalogLineage {
     @Test
     fun `native rewrite fixtures remain readable through nullable catalog models`() {
-        val cases = linkedMapOf(
-            "compaction/compaction_per_thread_output.test" to setOf(61),
-            "rewrite_data_files/test_rewrite_transaction_conflict.test" to setOf(135),
-            "stats/min_max_nested_leaf_rewrite_corruption.test" to setOf(47, 53, 59),
-            "stats/min_max_optimization_compaction.test" to setOf(51, 93, 154, 165),
-            "stats/min_max_optimization_deletes.test" to setOf(83),
-        )
+        val cases =
+            linkedMapOf(
+                "compaction/compaction_per_thread_output.test" to setOf(61),
+                "rewrite_data_files/test_rewrite_transaction_conflict.test" to setOf(135),
+                "stats/min_max_nested_leaf_rewrite_corruption.test" to setOf(47, 53, 59),
+                "stats/min_max_optimization_compaction.test" to setOf(51, 93, 154, 165),
+                "stats/min_max_optimization_deletes.test" to setOf(83),
+            )
         val root = Path.of("ducklake")
         TestingDucklakePostgreSqlCatalogServer().use { server ->
             cases.entries.forEachIndexed { index, (path, lines) ->
-                // This mirror qualifies the writable 1.0 catalog API, not the opt-in 1.1 reader.
+                // This mirror tests the writable 1.0 catalog API, not the opt-in 1.1 reader.
                 // Upstream golden rows stay unchanged; only the metadata-format/backend axis changes.
-                val file = SltParser.parse(path, Files.readString(root.resolve("test/sql/$path"))
-                    .replace("(DATA_PATH", "(DUCKLAKE_VERSION '1.0', AUTOMATIC_MIGRATION FALSE, DATA_PATH"))
-                val queries = file.records.filterIsInstance<SltQuery>().filter { it.line in lines }.map { it.sql }.toSet()
-                assertThat(queries).`as`("$path target record positions must still identify all intended queries").hasSize(lines.size)
+                val file =
+                    SltParser.parse(
+                        path,
+                        Files.readString(root.resolve("test/sql/$path"))
+                            .replace("(DATA_PATH", "(DUCKLAKE_VERSION '1.0', AUTOMATIC_MIGRATION FALSE, DATA_PATH"),
+                    )
+                val queries =
+                    file.records.filterIsInstance<SltQuery>().filter { it.line in lines }.map { it.sql }.toSet()
+                assertThat(queries)
+                    .`as`("$path target record positions must still identify all intended queries")
+                    .hasSize(lines.size)
                 val database = "lineage_$index"
                 server.createDatabase(database)
                 val uri = server.getDuckDbAttachUri(database).removePrefix("ducklake:")
@@ -41,10 +49,12 @@ class TestNightlyCatalogLineage {
                     assertThat(result.fileSkipReason).isNull()
                     assertThat(result.failed).`as`(path).isEmpty()
                     assertThat(result.skipped).isEmpty()
-                    assertThat(engine.embeddedMirrors).`as`("$path must exercise the NULL-start API at every reported read")
+                    assertThat(engine.embeddedMirrors)
+                        .`as`("$path must exercise the NULL-start API at every reported read")
                         .isGreaterThanOrEqualTo(lines.size)
                     for (line in lines) {
-                        assertThat(result.outcomes.single { it.record?.line == line }).isInstanceOf(RecordOutcome.Pass::class.java)
+                        assertThat(result.outcomes.single { it.record?.line == line })
+                            .isInstanceOf(RecordOutcome.Pass::class.java)
                     }
                 }
             }
@@ -81,7 +91,8 @@ class TestNightlyCatalogLineage {
             val table = requireNotNull(catalog.getTable("main", name, snapshot))
             val files = catalog.getDataFiles(table.tableId, snapshot)
             if (files.any { it.rowIdStart == null }) embeddedMirrors++
-            val byId = catalog.getDataFilesByIds(table.tableId, files.map { it.dataFileId }).associateBy { it.dataFileId }
+            val byId =
+                catalog.getDataFilesByIds(table.tableId, files.map { it.dataFileId }).associateBy { it.dataFileId }
             files.forEach { assertThat(byId.getValue(it.dataFileId).rowIdStart).isEqualTo(it.rowIdStart) }
             catalog.getDataFilesAddedBetween(table.tableId, 0, snapshot)
             catalog.getDeletionsBetween(table.tableId, 0, snapshot)

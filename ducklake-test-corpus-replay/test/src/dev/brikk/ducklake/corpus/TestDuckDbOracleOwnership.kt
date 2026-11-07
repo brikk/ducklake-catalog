@@ -7,7 +7,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 
-/** H01: a supplied root is a parent, never a directory whose existing contents we own. */
+/** A supplied root is a parent, never a directory whose existing contents we own. */
 internal class TestDuckDbOracleOwnership {
     @Test fun aSuppliedParentAndItsExistingFilesSurviveClose(@TempDir root: Path) {
         val parent = Files.createDirectory(root.resolve("parent"))

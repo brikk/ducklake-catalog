@@ -23,30 +23,7 @@ import java.nio.file.Path
 import java.sql.DriverManager
 import java.util.Comparator
 
-/**
- * Architecture-validation probe for the Quack-as-DuckLake-catalog path. Today's
- * `JdbcDucklakeCatalog` (PG-backed) reads/writes the raw `ducklake_*`
- * metadata tables directly via JDBC. We need an equivalent path under Quack.
- *
- * **Finding:** `METADATA_CATALOG '<name>'` on the DuckLake-on-Quack
- * ATTACH publishes the underlying metadata storage as a sibling catalog on the
- * client side. So a single client ATTACH gives us both:
- *
- *  - `lake.<schema>.<table>` — the DuckLake user catalog (high-level
- *    CREATE/INSERT semantics).
- *  - `<metadata_catalog>.main.ducklake_*` — raw access to the metadata
- *    tables, which is what `JdbcDucklakeCatalog` needs.
- *
- * That means `JdbcDucklakeCatalog`'s HikariCP `connectionInitSql` can
- * be a single multi-statement script that installs the extensions, creates the
- * Quack secret, ATTACHes with a METADATA_CATALOG name, and `USE`s that
- * catalog's main schema. No separate bootstrap connection required.
- *
- * `duckdb_databases()` / `SHOW DATABASES` surfaces a "Not
- * implemented Error: InMemory not implemented yet" error on Quack-attached
- * remotes, so don't rely on those to introspect catalog topology — query the
- * specific metadata catalog by name instead.
- */
+/** METADATA_CATALOG must expose raw metadata beside the DuckLake catalog through a single Quack attachment. */
 internal class QuackMetadataAccessProbeTest {
 
     @Test

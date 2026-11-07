@@ -22,7 +22,7 @@ import java.sql.Connection
 import java.sql.DriverManager
 
 /**
- * `ducklake_column_mapping.mapping_id` lives in the FILE id space (dev-docs/archive/TODO-rectify-from-eval.md W-B3):
+ * `ducklake_column_mapping.mapping_id` lives in the FILE id space:
  * upstream allocates it from `ducklake_snapshot.next_file_id`, and a DuckDB session's name-map
  * cache only reloads mappings with `mapping_id >=` the `next_file_id` watermark it last saw. A
  * catalog-space id would be invisible to a long-lived session (and could later collide with a
@@ -71,16 +71,16 @@ class TestJdbcDucklakeCatalogAddFilesNameMapInterop {
             }
         }
 
-    /** Writes `SELECT <selectList>` to [target] as Parquet with a scratch DuckDB. */
     private fun writeParquet(target: java.nio.file.Path, selectList: String) {
         DriverManager.getConnection("jdbc:duckdb:").use { c ->
             c.createStatement().use { st ->
-                st.execute("COPY (SELECT $selectList) TO '" + target.toString().replace("'", "''") + "' (FORMAT PARQUET)")
+                st.execute(
+                    "COPY (SELECT $selectList) TO '" + target.toString().replace("'", "''") + "' (FORMAT PARQUET)"
+                )
             }
         }
     }
 
-    /** DuckDB's own `ducklake_add_data_files` for each of [files] into `test_schema.nm`. */
     private fun duckDbAddFiles(vararg files: java.nio.file.Path) {
         openDuckDb().use { c ->
             c.createStatement().use { st ->
@@ -97,11 +97,11 @@ class TestJdbcDucklakeCatalogAddFilesNameMapInterop {
     private fun addFilesFragment(path: java.nio.file.Path, idCol: Long, nameCol: Long) =
         DucklakeWriteFragment(
             path.toString(),
-            /* pathIsRelative = */ false,
+             false,
             "parquet",
             Files.size(path),
-            /* footerSize = */ 0L,
-            /* recordCount = */ 2L,
+             0L,
+             2L,
             listOf(
                 DucklakeFileColumnStats(idCol, 16L, 2L, 0L, "3", "4", false),
                 DucklakeFileColumnStats(nameCol, 16L, 2L, 0L, "c", "d", false),
@@ -187,8 +187,7 @@ class TestJdbcDucklakeCatalogAddFilesNameMapInterop {
         }
     }
 
-    @Test
-    fun mappingIdsComeFromTheFileIdSpaceAndAreVisibleToACachedDuckDbSession() {
+    private fun createNativeNameMapTable() {
         openDuckDb().use { c ->
             c.createStatement().use { st ->
                 st.execute("CREATE TABLE lake.test_schema.nm (id INTEGER, name VARCHAR)")
@@ -196,6 +195,11 @@ class TestJdbcDucklakeCatalogAddFilesNameMapInterop {
                 st.execute("CALL ducklake_flush_inlined_data('lake', schema_name => 'test_schema', table_name => 'nm')")
             }
         }
+    }
+
+    @Test
+    fun mappingIdsComeFromTheFileIdSpaceAndAreVisibleToACachedDuckDbSession() {
+        createNativeNameMapTable()
         val snapshot = catalog.currentSnapshotId
         val schema = catalog.getSchema("test_schema", snapshot)!!
         val table = catalog.getTable("test_schema", "nm", snapshot)!!
@@ -219,7 +223,9 @@ class TestJdbcDucklakeCatalogAddFilesNameMapInterop {
             // Allocation invariant: one data file + one mapping both consumed FILE ids; catalog ids untouched.
             val after = catalog.getSnapshot(catalog.currentSnapshotId)!!
             assertThat(after.nextCatalogId).`as`("no catalog id consumed").isEqualTo(before.nextCatalogId)
-            assertThat(after.nextFileId).`as`("data file + mapping each consumed a file id").isEqualTo(before.nextFileId + 2)
+            assertThat(after.nextFileId)
+                .`as`("data file + mapping each consumed a file id")
+                .isEqualTo(before.nextFileId + 2)
             val added = catalog.getDataFiles(table.tableId, after.snapshotId).single { it.path == extra.toString() }
             assertThat(added.mappingId).isNotNull()
             assertThat(added.mappingId!!)
@@ -227,7 +233,8 @@ class TestJdbcDucklakeCatalogAddFilesNameMapInterop {
                 .isGreaterThanOrEqualTo(before.nextFileId)
                 .isLessThan(after.nextFileId)
             assertThat(catalog.getNameMaps(setOf(added.mappingId!!))[added.mappingId!!])
-                .containsEntry(idCol, "ID").containsEntry(nameCol, "NAME")
+                .containsEntry(idCol, "ID")
+                .containsEntry(nameCol, "NAME")
 
             // The cached session picks up the new mapping (mapping_id >= its watermark) and reads
             // the file through it: 4 rows, max id 4.
@@ -253,13 +260,17 @@ class TestJdbcDucklakeCatalogAddFilesNameMapInterop {
             assertThat(c.longs("SELECT count(*), max(id) FROM lake.test_schema.nm")).containsExactly(6L, 6L)
         }
         // DuckDB registers add_files paths relative to the table dir where it can; key by file name.
-        val files = catalog.getDataFiles(table.tableId, catalog.currentSnapshotId).associateBy { it.path.substringAfterLast('/') }
+        val files =
+            catalog.getDataFiles(table.tableId, catalog.currentSnapshotId).associateBy {
+                it.path.substringAfterLast('/')
+            }
         val ours = files.getValue(extra.fileName.toString()).mappingId!!
         assertThat(files.getValue(sameSchema.fileName.toString()).mappingId)
             .`as`("DuckDB recognised and reused the library-written name map for an identical schema")
             .isEqualTo(ours)
         assertThat(files.getValue(otherSchema.fileName.toString()).mappingId)
             .`as`("a DuckDB-allocated mapping for a different schema does not collide with ours")
-            .isNotNull().isNotEqualTo(ours)
+            .isNotNull()
+            .isNotEqualTo(ours)
     }
 }

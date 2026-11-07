@@ -51,19 +51,34 @@ class TestInlinedTemporalValues {
 
     @Test
     fun intervalClocksAbove99HoursAndMixedSignsNeverBecomePartialMatchesOrNormalizedDays() {
-        assertThat(decode("1 month -2 days 100:00:00.123456", "interval")).isEqualTo(DucklakeInterval(1, -2, 360000123456L))
+        assertThat(decode("1 month -2 days 100:00:00.123456", "interval"))
+            .isEqualTo(DucklakeInterval(1, -2, 360000123456L))
         assertThat(decode("-100:00:00.123456", "interval")).isEqualTo(DucklakeInterval(0, 0, -360000123456L))
         assertThat(decode("2562047788:00:54.775807", "interval")).isEqualTo(DucklakeInterval(0, 0, Long.MAX_VALUE))
         assertThat(decode("-2562047788:00:54.775808", "interval")).isEqualTo(DucklakeInterval(0, 0, Long.MIN_VALUE))
-        assertThat(decode("2147483647 months -2147483648 days", "interval")).isEqualTo(DucklakeInterval(Int.MAX_VALUE.toLong(), Int.MIN_VALUE.toLong(), 0))
+        assertThat(decode("2147483647 months -2147483648 days", "interval"))
+            .isEqualTo(DucklakeInterval(Int.MAX_VALUE.toLong(), Int.MIN_VALUE.toLong(), 0))
         assertThat(decode("1 ms 2 us", "interval")).isEqualTo(DucklakeInterval(0, 0, 1002))
     }
 
     @Test
     fun malformedIntervalsAndOverflowAreCorruptionNotZeroValues() {
-        for (value in listOf("", "garbage", "1 day garbage", "100:99:00", "1.5 days", "00:00:00.1234567",
-            "00:00:00 trailing", "2562047788:00:54.775808", "2147483648 months", "2147483648 days")) {
-            assertThatThrownBy { decode(value, "interval") }.`as`(value).isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        for (value in
+            listOf(
+                "",
+                "garbage",
+                "1 day garbage",
+                "100:99:00",
+                "1.5 days",
+                "00:00:00.1234567",
+                "00:00:00 trailing",
+                "2562047788:00:54.775808",
+                "2147483648 months",
+                "2147483648 days",
+            )) {
+            assertThatThrownBy { decode(value, "interval") }
+                .`as`(value)
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
         }
     }
 
@@ -71,14 +86,17 @@ class TestInlinedTemporalValues {
     fun unrepresentedNativeEdgesAreExplicitlyUnsupportedRatherThanWrongFiniteJavaValues() {
         for (type in listOf("date", "timestamp", "timestamp_ns", "timestamptz", "timestamptz_ns")) {
             for (value in listOf("infinity", "-infinity")) {
-                assertThatThrownBy { decode(value, type) }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                assertThatThrownBy { decode(value, type) }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
                     .hasMessageContaining("non-finite")
             }
         }
         for (type in listOf("time", "time_ns", "timetz")) {
             assertThatThrownBy { decode(if (type == "timetz") "24:00:00+02" else "24:00:00", type) }
-                .isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining("24:00")
+                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("24:00")
         }
-        assertThatThrownBy { decode("12:00:00+05:99:00", "timetz") }.isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy { decode("12:00:00+05:99:00", "timetz") }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
     }
 }

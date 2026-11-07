@@ -20,7 +20,7 @@ import org.junit.jupiter.api.Test
 import java.sql.DriverManager
 
 /**
- * `expireSnapshots` GC of a fully-expired dropped table (dev-docs/archive/TODO-rectify-from-eval.md C-B5, R-D5): the
+ * `expireSnapshots` GC of a fully-expired dropped table: the
  * metadata rows go in one transaction and the physical `ducklake_inlined_data_<t>_<sv>` /
  * `ducklake_inlined_delete_<t>` tables are DROPped afterwards — DDL cannot live inside the
  * transaction because MySQL commits implicitly on it. This test runs on PostgreSQL and proves the
@@ -59,8 +59,10 @@ class TestJdbcDucklakeCatalogExpireSnapshotsDropsInlinedTables {
         DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { c ->
             c.createStatement().use { st ->
                 st.executeQuery(
-                    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE '$prefix%' ORDER BY 1",
-                ).use { rs -> generateSequence { if (rs.next()) rs.getString(1) else null }.toList() }
+                        ("SELECT table_name FROM information_schema.tables WHERE table_schema = " +
+                            "'public' AND table_name LIKE '$prefix%' ORDER BY 1")
+                    )
+                    .use { rs -> generateSequence { if (rs.next()) rs.getString(1) else null }.toList() }
             }
         }
 
@@ -98,17 +100,20 @@ class TestJdbcDucklakeCatalogExpireSnapshotsDropsInlinedTables {
         assertThat(expirable).doesNotContain(afterDrop).isNotEmpty()
         val result = catalog.expireSnapshots(expirable.toSet())
         assertThat(result.expiredSnapshotCount).isEqualTo(expirable.size)
-        assertThat(result.scheduledFileCount).`as`("the table's parquet file was scheduled for deletion").isGreaterThan(0)
-        assertThat(catalog.listSnapshotChanges()).`as`("metadata/file GC must not erase conflict history").isEqualTo(conflictHistory)
+        assertThat(result.scheduledFileCount)
+            .`as`("the table's parquet file was scheduled for deletion")
+            .isGreaterThan(0)
+        assertThat(catalog.listSnapshotChanges())
+            .`as`("metadata/file GC must not erase conflict history")
+            .isEqualTo(conflictHistory)
 
-        // Metadata rows gone ...
         assertThat(count("SELECT count(*) FROM ducklake_table WHERE table_id = $tableId")).isZero()
         assertThat(count("SELECT count(*) FROM ducklake_inlined_data_tables WHERE table_id = $tableId")).isZero()
         assertThat(count("SELECT count(*) FROM ducklake_data_file WHERE table_id = $tableId")).isZero()
-        // ... and the physical dynamic tables were dropped AFTER the commit (and actually stuck).
+
         assertThat(physicalTables("ducklake_inlined_data_${tableId}_")).isEmpty()
         assertThat(physicalTables("ducklake_inlined_delete_$tableId")).isEmpty()
-        // The rest of the catalog is intact.
+
         assertThat(catalog.getTable("test_schema", "simple_table", catalog.currentSnapshotId)).isNotNull()
         assertThat(catalog.listFilesScheduledForDeletion(java.time.Instant.now().plusSeconds(60))).isNotEmpty()
     }

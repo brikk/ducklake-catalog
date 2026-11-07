@@ -50,35 +50,63 @@ internal class TestCatalogTypedPruning {
         }
 
         private fun verify(
-            c: JdbcDucklakeCatalog, oracle: Connection, type: String,
-            values: List<String>, predicates: List<Pair<String?, String?>>,
+            c: JdbcDucklakeCatalog,
+            oracle: Connection,
+            type: String,
+            values: List<String>,
+            predicates: List<Pair<String?, String?>>,
         ) {
-            val sqlType = when (type) { "float32" -> "FLOAT"; "float64" -> "DOUBLE"; "time_ns" -> "TIME_NS"; else -> "TIME" }
+            val sqlType =
+                when (type) {
+                    "float32" -> "FLOAT"
+                    "float64" -> "DOUBLE"
+                    "time_ns" -> "TIME_NS"
+                    else -> "TIME"
+                }
             c.createTable("main", "t_$type", listOf(TableColumnSpec.leaf("v", type, true)), null, null)
             val table = c.getTable("main", "t_$type", c.currentSnapshotId)!!.tableId
             val column = c.getTableColumns(table, c.currentSnapshotId).single().columnId
-            c.commitInsert(table, values.mapIndexed { index, value ->
-                DucklakeWriteFragment("c07/$type/$index.parquet", 100L, 0L, 1L,
-                    listOf(DucklakeFileColumnStats(column, 8L, 1L, 0L, value, value, false)))
-            })
+            c.commitInsert(
+                table,
+                values.mapIndexed { index, value ->
+                    DucklakeWriteFragment(
+                        "c07/$type/$index.parquet",
+                        100L,
+                        0L,
+                        1L,
+                        listOf(DucklakeFileColumnStats(column, 8L, 1L, 0L, value, value, false)),
+                    )
+                },
+            )
             val snapshot = c.currentSnapshotId
-            val files = c.getDataFiles(table, snapshot).associate { it.path.substringAfterLast('/').removeSuffix(".parquet").toInt() to it.dataFileId }
+            val files =
+                c.getDataFiles(table, snapshot).associate {
+                    it.path.substringAfterLast('/').removeSuffix(".parquet").toInt() to it.dataFileId
+                }
             for ((lower, upper) in predicates) {
-                val expected = values.mapIndexedNotNull { index, value ->
-                    if (matches(oracle, sqlType, value, lower, upper)) files.getValue(index) else null
-                }.toSet()
-                val actual = c.findDataFileIdsInRange(table, snapshot, ColumnRangePredicate(column, lower, upper)).toSet()
-                assertThat(actual).describedAs("$type [$lower,$upper]; typed DuckDB comparison")
-                    .isEqualTo(expected)
+                val expected =
+                    values
+                        .mapIndexedNotNull { index, value ->
+                            if (matches(oracle, sqlType, value, lower, upper)) files.getValue(index) else null
+                        }
+                        .toSet()
+                val actual =
+                    c.findDataFileIdsInRange(table, snapshot, ColumnRangePredicate(column, lower, upper)).toSet()
+                assertThat(actual).describedAs("$type [$lower,$upper]; typed DuckDB comparison").isEqualTo(expected)
             }
         }
 
         private fun matches(c: Connection, type: String, value: String, lower: String?, upper: String?): Boolean {
-            val conditions = listOfNotNull(lower?.let { "v >= CAST(? AS $type)" }, upper?.let { "v <= CAST(? AS $type)" }).joinToString(" AND ")
+            val conditions =
+                listOfNotNull(lower?.let { "v >= CAST(? AS $type)" }, upper?.let { "v <= CAST(? AS $type)" })
+                    .joinToString(" AND ")
             return c.prepareStatement("SELECT $conditions FROM (SELECT CAST(? AS $type) AS v)").use { statement ->
                 val bounds = listOfNotNull(lower, upper)
                 (bounds + value).forEachIndexed { index, text -> statement.setString(index + 1, text) }
-                statement.executeQuery().use { rows -> check(rows.next()); rows.getBoolean(1) }
+                statement.executeQuery().use { rows ->
+                    check(rows.next())
+                    rows.getBoolean(1)
+                }
             }
         }
     }

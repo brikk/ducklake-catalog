@@ -22,7 +22,8 @@ import java.util.Base64
 class TestDucklake11ConsumerCompatibility {
     @Test
     fun java17ConsumerCompiledAgainstPublished011LinksAgainstCurrentClasses() {
-        val encoded = javaClass.getResourceAsStream("/compat/Catalog011Consumer.class.base64")!!.use { it.readAllBytes() }
+        val encoded =
+            javaClass.getResourceAsStream("/compat/Catalog011Consumer.class.base64")!!.use { it.readAllBytes() }
         val bytes = Base64.getMimeDecoder().decode(encoded)
         assertThat(bytes[6].toInt() * 256 + bytes[7].toInt()).`as`("Java 17 fixture bytecode").isEqualTo(61)
         val type = FixtureLoader(javaClass.classLoader).define(bytes)
@@ -37,20 +38,58 @@ class TestDucklake11ConsumerCompatibility {
 
     @Test
     fun existingRecordComponentsDoNotAcquireCandidateMetadata() {
-        assertThat(DucklakeSchema::class.java.recordComponents.map { it.name }).containsExactly(
-            "schemaId", "schemaUuid", "beginSnapshot", "endSnapshot", "schemaName", "path", "pathIsRelative",
-        )
-        assertThat(DucklakeFileColumnStats::class.java.recordComponents.map { it.name }).containsExactly(
-            "columnId", "columnSizeBytes", "valueCount", "nullCount", "minValue", "maxValue", "containsNan",
-        )
-        assertThat(DucklakeColumnStats::class.java.recordComponents.map { it.name }).containsExactly(
-            "columnId", "totalValueCount", "totalNullCount", "totalSizeBytes", "minValue", "maxValue",
-        )
-        assertThat(DucklakeDataFile::class.java.recordComponents.map { it.name }).containsExactly(
-            "dataFileId", "tableId", "beginSnapshot", "endSnapshot", "fileOrder", "path", "pathIsRelative", "fileFormat",
-            "recordCount", "fileSizeBytes", "footerSize", "rowIdStart", "partitionId", "deleteFilePath",
-            "deleteFilePathIsRelative", "deleteFileFooterSize", "deleteFileFormat", "mappingId", "partialMax", "deleteFilePartialMax",
-        )
+        assertThat(DucklakeSchema::class.java.recordComponents.map { it.name })
+            .containsExactly(
+                "schemaId",
+                "schemaUuid",
+                "beginSnapshot",
+                "endSnapshot",
+                "schemaName",
+                "path",
+                "pathIsRelative",
+            )
+        assertThat(DucklakeFileColumnStats::class.java.recordComponents.map { it.name })
+            .containsExactly(
+                "columnId",
+                "columnSizeBytes",
+                "valueCount",
+                "nullCount",
+                "minValue",
+                "maxValue",
+                "containsNan",
+            )
+        assertThat(DucklakeColumnStats::class.java.recordComponents.map { it.name })
+            .containsExactly(
+                "columnId",
+                "totalValueCount",
+                "totalNullCount",
+                "totalSizeBytes",
+                "minValue",
+                "maxValue",
+            )
+        assertThat(DucklakeDataFile::class.java.recordComponents.map { it.name })
+            .containsExactly(
+                "dataFileId",
+                "tableId",
+                "beginSnapshot",
+                "endSnapshot",
+                "fileOrder",
+                "path",
+                "pathIsRelative",
+                "fileFormat",
+                "recordCount",
+                "fileSizeBytes",
+                "footerSize",
+                "rowIdStart",
+                "partitionId",
+                "deleteFilePath",
+                "deleteFilePathIsRelative",
+                "deleteFileFooterSize",
+                "deleteFileFormat",
+                "mappingId",
+                "partialMax",
+                "deleteFilePartialMax",
+            )
     }
 
     @Test
@@ -60,7 +99,8 @@ class TestDucklake11ConsumerCompatibility {
         val stats = codec.fromJson(json)
         assertThat(stats).isEqualTo(DucklakeFileColumnStats(1, 16, null, null, "a", "z", null))
         assertThat(codec.toJson(stats)).isEqualTo(json)
-        val zero = codec.fromJson("""{"columnId":1,"columnSizeBytes":16,"valueCount":0,"nullCount":0,"containsNan":false}""")
+        val zero =
+            codec.fromJson("""{"columnId":1,"columnSizeBytes":16,"valueCount":0,"nullCount":0,"containsNan":false}""")
         assertThat(zero.valueCount).isZero()
         assertThat(zero.nullCount).isZero()
         assertThat(zero.containsNan).isFalse()

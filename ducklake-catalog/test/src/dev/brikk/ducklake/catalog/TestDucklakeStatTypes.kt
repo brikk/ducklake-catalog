@@ -84,7 +84,7 @@ internal class TestDucklakeStatTypes {
 
     @Test
     fun numericCrossFileMergeIsNumeric() {
-        // The canonical bug case: 12 > 8 numerically, but "12" < "8" lexically.
+
         for (type in NUMERIC_TYPES) {
             assertThat(DucklakeStatTypes.max("8", "12", type)).`as`(type).isEqualTo("12")
             assertThat(DucklakeStatTypes.min("8", "12", type)).`as`(type).isEqualTo("8")
@@ -93,7 +93,7 @@ internal class TestDucklakeStatTypes {
 
     @Test
     fun negativeNumericMergeIsNumeric() {
-        // -10 < -3 numerically, but "-10" > "-3" lexically.
+
         for (type in INTEGER_TYPES) {
             assertThat(DucklakeStatTypes.min("-3", "-10", type)).`as`(type).isEqualTo("-10")
             assertThat(DucklakeStatTypes.max("-3", "-10", type)).`as`(type).isEqualTo("-3")
@@ -117,7 +117,7 @@ internal class TestDucklakeStatTypes {
 
     @Test
     fun booleanComparesLexicallyButCorrectly() {
-        // "false" < "true" lexically == false < true semantically.
+
         assertThat(DucklakeStatTypes.min("true", "false", "boolean")).isEqualTo("false")
         assertThat(DucklakeStatTypes.max("true", "false", "boolean")).isEqualTo("true")
     }
@@ -136,14 +136,14 @@ internal class TestDucklakeStatTypes {
         assertThat(DucklakeStatTypes.compare("2024-01-01 12:00:00", "2024-01-01T09:00:00", "timestamp")).isPositive()
         assertThat(DucklakeStatTypes.max("2024-01-01 12:00:00", "2024-01-01T09:00:00", "timestamp"))
                 .isEqualTo("2024-01-01 12:00:00")
-        // Fractions and zone offsets are honoured for timestamptz.
+
         assertThat(DucklakeStatTypes.compare("2024-01-01 12:00:00.5+00", "2024-01-01T13:00:00+02:00", "timestamptz"))
                 .`as`("12:00:00.5Z is later than 11:00Z").isPositive()
         assertThat(DucklakeStatTypes.compare("2024-01-01 12:00:00+00", "2024-01-01T12:00:00Z", "timestamptz")).isZero()
         assertThat(DucklakeStatTypes.compare("09:30:00", "9:30:00.000001".padStart(15, '0'), "time")).isNegative()
         assertThat(DucklakeStatTypes.compare("infinity", "2999-12-31 23:59:59", "timestamp")).isPositive()
         assertThat(DucklakeStatTypes.compare("-infinity", "0001-01-01", "date")).isNegative()
-        // Unparseable temporal text is unknown, never a guess.
+
         assertThat(DucklakeStatTypes.parseStat("date", "yesterday")).isNull()
         assertThat(DucklakeStatTypes.compareOrNull("yesterday", "2024-01-01", "date")).isNull()
     }
@@ -172,18 +172,18 @@ internal class TestDucklakeStatTypes {
 
     @Test
     fun boundsAccumulatorFollowsUpstreamMergeStats() {
-        // All-NULL file contributes nothing; first bounded file seeds.
+
         val acc = DucklakeStatTypes.BoundsAccumulator("int64")
         acc.merge(null, null, 0L, 3L)
         assertThat(acc.min).isNull()
         acc.merge("10", "20")
         assertThat(acc.min).isEqualTo("10")
         assertThat(acc.max).isEqualTo("20")
-        // Numeric, not lexical.
+
         acc.merge("9", "100")
         assertThat(acc.min).isEqualTo("9")
         assertThat(acc.max).isEqualTo("100")
-        // A later all-NULL file still contributes nothing.
+
         acc.merge(null, null, 0L, 2L)
         assertThat(acc.min).isEqualTo("9")
         // A file with a max but no min poisons min — and it never comes back.
@@ -193,7 +193,7 @@ internal class TestDucklakeStatTypes {
         acc.merge("1", "2")
         assertThat(acc.min).`as`("unknown does not recover").isNull()
         assertThat(acc.max).isEqualTo("100")
-        // Unparseable under the type -> unknown too.
+
         val acc2 = DucklakeStatTypes.BoundsAccumulator("int64")
         acc2.merge("1", "2")
         acc2.merge("not-a-number", "3")
@@ -288,10 +288,11 @@ internal class TestDucklakeStatTypes {
     fun parseStatRoundTrip() {
         assertThat(DucklakeStatTypes.parseStat("int64", "42")).isEqualTo(BigDecimal("42"))
         assertThat(DucklakeStatTypes.parseStat("int128", "170141183460469231731687303715884105727"))
-                .isEqualTo(BigDecimal("170141183460469231731687303715884105727"))
+            .isEqualTo(BigDecimal("170141183460469231731687303715884105727"))
         assertThat(DucklakeStatTypes.parseStat("decimal(10,2)", "3.14")).isEqualTo(BigDecimal("3.14"))
         assertThat(DucklakeStatTypes.parseStat("boolean", "true")).isEqualTo(java.lang.Boolean.TRUE)
-        assertThat(DucklakeStatTypes.parseStat("varchar", "hello")).isEqualTo(DucklakeStatTypes.CodePointString("hello"))
+        assertThat(DucklakeStatTypes.parseStat("varchar", "hello"))
+            .isEqualTo(DucklakeStatTypes.CodePointString("hello"))
         assertThat(DucklakeStatTypes.parseStat("int64", null)).isNull()
         assertThat(DucklakeStatTypes.parseStat("int64", "not-a-number")).isNull()
     }
@@ -308,10 +309,10 @@ internal class TestDucklakeStatTypes {
         // min=100, max=20 for a wide numeric — provably corrupt (min > max).
         assertThat(DucklakeStatTypes.numericStatsSwapped("decimal(38,0)", "100", "20")).isTrue()
         assertThat(DucklakeStatTypes.numericStatsSwapped("int32", "100", "20")).isTrue()
-        // 128-bit range, beyond Long: still detected via BigDecimal.
+
         val hugeMax = "170141183460469231731687303715884105727" // 2^127 - 1
         assertThat(DucklakeStatTypes.numericStatsSwapped("int128", hugeMax, "20")).isTrue()
-        // Negatives: -3 > -10 numerically, so (min=-3, max=-10) is swapped.
+
         assertThat(DucklakeStatTypes.numericStatsSwapped("int64", "-3", "-10")).isTrue()
     }
 
@@ -319,7 +320,7 @@ internal class TestDucklakeStatTypes {
     fun numericStatsNotSwappedWhenOrdered() {
         assertThat(DucklakeStatTypes.numericStatsSwapped("decimal(38,0)", "20", "100")).isFalse()
         assertThat(DucklakeStatTypes.numericStatsSwapped("int64", "-10", "-3")).isFalse()
-        // Equal bounds (single-value file) are not swapped.
+
         assertThat(DucklakeStatTypes.numericStatsSwapped("int128", "42", "42")).isFalse()
     }
 
@@ -336,11 +337,11 @@ internal class TestDucklakeStatTypes {
 
     @Test
     fun numericStatsSwappedFailSafeOnNullOrUnparseable() {
-        // Never discard stats on uncertainty.
+
         assertThat(DucklakeStatTypes.numericStatsSwapped("int64", null, "10")).isFalse()
         assertThat(DucklakeStatTypes.numericStatsSwapped("int64", "10", null)).isFalse()
         assertThat(DucklakeStatTypes.numericStatsSwapped(null, "10", "1")).isFalse()
-        // Non-finite / malformed numeric text parses to neither -> not flagged.
+
         assertThat(DucklakeStatTypes.numericStatsSwapped("float64", "Infinity", "1")).isFalse()
         assertThat(DucklakeStatTypes.numericStatsSwapped("int64", "not-a-number", "1")).isFalse()
     }

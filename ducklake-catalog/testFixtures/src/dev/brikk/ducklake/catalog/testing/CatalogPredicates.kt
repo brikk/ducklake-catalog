@@ -48,11 +48,6 @@ object CatalogPredicates {
             .and(endSnapshot.isNull().or(endSnapshot.gt(snapshotId)))
     }
 
-    /**
-     * Convenience overload of [activeAt] that resolves the two
-     * columns by name off `table`. Works on aliased generated tables and on dynamic
-     * tables built via [org.jooq.impl.DSL.table].
-     */
     @JvmStatic
     fun activeAt(table: Table<*>, snapshotId: Long): Condition {
         val begin: Field<Long>? = table.field(name("begin_snapshot"), Long::class.java)

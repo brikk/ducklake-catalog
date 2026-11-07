@@ -23,14 +23,7 @@ import java.nio.file.Path
 import java.sql.DriverManager
 import java.util.Comparator
 
-/**
- * End-to-end smoke for [TestingDucklakeDuckDbQuackCatalogServer]: stand the
- * container up, ATTACH a DuckLake catalog via Quack from an in-process JDBC
- * client, write rows, read them back. Proves the container fixture is the
- * usable shape for cross-engine tests — i.e. that the JDBC-client side
- * (INSTALL/LOAD/CREATE SECRET/ATTACH) round-trips correctly against the
- * containerized Quack server.
- */
+/** The native client and Quack server run in separate processes to avoid a connection-ID RPC deadlock. */
 internal class TestDuckDbQuackCatalogServerSmoke {
 
     @Test

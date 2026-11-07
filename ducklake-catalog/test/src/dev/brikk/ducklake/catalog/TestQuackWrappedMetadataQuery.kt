@@ -33,7 +33,7 @@ import java.util.stream.Stream
 
 /**
  * Proves [QuackWrappedMetadataQuery] retains the same-table multi-scan semantics
- * now also supported by direct execution on Quack 2.0. Uses the fixture so we exercise
+ * shared with direct execution on Quack 2.0. Uses the fixture so we exercise
  * a real out-of-process Quack server pinned to the in-tree DuckDB CLI version.
  */
 internal class TestQuackWrappedMetadataQuery {

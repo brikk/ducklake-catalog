@@ -22,9 +22,9 @@ import java.sql.Connection
 import java.sql.DriverManager
 
 /**
- * Pins the read-side contract for delete files (dev-docs/archive/TODO-rectify-from-eval.md R-B1): a reader must
+ * Pins the read-side contract for delete files: a reader must
  * apply `_ducklake_internal_snapshot_id <= S` to EVERY delete file that carries the column, and
- * must not use `ducklake_delete_file.partial_max` as the gate.
+ * must not use `ducklake_delete_file.partial_max` as the check.
  *
  * The spec fact this rests on is demonstrated with stock DuckDB: `flush_inlined_data` writes a
  * delete file whose embedded snapshot ids span several snapshots while `partial_max` stays NULL.
@@ -59,7 +59,6 @@ class TestJdbcDucklakeCatalogDeleteFileSnapshotFilterContract {
         }
     }
 
-    /** Stock DuckDB with this catalog ATTACHed as `lake`, inlining small writes. */
     private fun <T> withDuckDb(block: (Connection) -> T): T =
         NativeDucklake(
             isolated.duckDbAttachUri, isolated.dataDir.toAbsolutePath(),
@@ -67,7 +66,8 @@ class TestJdbcDucklakeCatalogDeleteFileSnapshotFilterContract {
         ).withConnection(block = block)
 
     private fun resolve(tableDataPath: Path, file: DucklakeDataFile): Path =
-        if (file.deleteFilePathIsRelative == true) tableDataPath.resolve(file.deleteFilePath!!) else Path.of(file.deleteFilePath!!)
+        if (file.deleteFilePathIsRelative == true) tableDataPath.resolve(file.deleteFilePath!!)
+        else Path.of(file.deleteFilePath!!)
 
     /** Distinct `_ducklake_internal_snapshot_id` values in [file]'s delete file, ascending. */
     private fun embeddedDeleteSnapshots(table: DucklakeTable, file: DucklakeDataFile, snapshot: Long): List<Long> {
@@ -93,7 +93,9 @@ class TestJdbcDucklakeCatalogDeleteFileSnapshotFilterContract {
                 st.execute("INSERT INTO lake.test_schema.inl VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')")
                 st.execute("DELETE FROM lake.test_schema.inl WHERE id = 1")
                 st.execute("DELETE FROM lake.test_schema.inl WHERE id = 2")
-                st.execute("CALL ducklake_flush_inlined_data('lake', schema_name => 'test_schema', table_name => 'inl')")
+                st.execute(
+                    ("CALL ducklake_flush_inlined_data('lake', schema_name => 'test_schema', " + "table_name => 'inl')")
+                )
             }
         }
 
@@ -122,14 +124,15 @@ class TestJdbcDucklakeCatalogDeleteFileSnapshotFilterContract {
         assertThat(atEarlier.single().deleteFilePath).isEqualTo(file.deleteFilePath)
         assertThat(atEarlier.single().deleteFilePartialMax).isNull()
 
-        // And DuckDB itself (the oracle) sees 3 rows at the earlier snapshot, 2 at the later.
         withDuckDb { c ->
             c.createStatement().use { st ->
                 st.executeQuery("SELECT count(*) FROM lake.test_schema.inl AT (VERSION => $earlier)").use { rs ->
-                    rs.next(); assertThat(rs.getLong(1)).isEqualTo(3)
+                    rs.next()
+                    assertThat(rs.getLong(1)).isEqualTo(3)
                 }
                 st.executeQuery("SELECT count(*) FROM lake.test_schema.inl AT (VERSION => $later)").use { rs ->
-                    rs.next(); assertThat(rs.getLong(1)).isEqualTo(2)
+                    rs.next()
+                    assertThat(rs.getLong(1)).isEqualTo(2)
                 }
             }
         }
@@ -143,7 +146,10 @@ class TestJdbcDucklakeCatalogDeleteFileSnapshotFilterContract {
                 st.execute("INSERT INTO lake.test_schema.feed VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')")
                 st.execute("DELETE FROM lake.test_schema.feed WHERE id = 1")
                 st.execute("DELETE FROM lake.test_schema.feed WHERE id = 2")
-                st.execute("CALL ducklake_flush_inlined_data('lake', schema_name => 'test_schema', table_name => 'feed')")
+                st.execute(
+                    ("CALL ducklake_flush_inlined_data('lake', schema_name => 'test_schema', " +
+                        "table_name => 'feed')")
+                )
             }
         }
         val snapshot = catalog.currentSnapshotId
@@ -160,17 +166,21 @@ class TestJdbcDucklakeCatalogDeleteFileSnapshotFilterContract {
         val atLater = catalog.getDeletionsBetween(table.tableId, sB, sB).filter { !it.fullFileDelete }
         assertThat(atLater).hasSize(1)
         with(atLater.single()) {
-            assertThat(snapshotId).`as`("reported at the file's begin_snapshot, which is BEFORE the window").isEqualTo(sA)
+            assertThat(snapshotId)
+                .`as`("reported at the file's begin_snapshot, which is BEFORE the window")
+                .isEqualTo(sA)
             assertThat(currentDeletePath).isEqualTo(file.deleteFilePath)
-            assertThat(previousDeletePath).`as`("began before the window -> previous is the file itself").isEqualTo(currentDeletePath)
+            assertThat(previousDeletePath)
+                .`as`("began before the window -> previous is the file itself")
+                .isEqualTo(currentDeletePath)
             assertThat(currentDeletePartialMax).isNull()
         }
-        // Window at the EARLIER deletion: begin in window, no predecessor.
+
         val atEarlier = catalog.getDeletionsBetween(table.tableId, sA, sA).filter { !it.fullFileDelete }
         assertThat(atEarlier).hasSize(1)
         assertThat(atEarlier.single().snapshotId).isEqualTo(sA)
         assertThat(atEarlier.single().previousDeletePath).isNull()
-        // A window entirely before the first deletion sees nothing.
+
         assertThat(catalog.getDeletionsBetween(table.tableId, sA - 1, sA - 1).filter { !it.fullFileDelete }).isEmpty()
     }
 
@@ -183,24 +193,29 @@ class TestJdbcDucklakeCatalogDeleteFileSnapshotFilterContract {
         DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { c ->
             c.createStatement().use { st ->
                 fun row(id: Long, end: String, partialMax: String) =
-                    "($id, ${table.tableId}, 1, $end, ${dataFile.dataFileId}, 'd-$id.parquet', true, 'parquet', 1, 10, 4, NULL, $partialMax)"
+                    ("($id, ${table.tableId}, 1, $end, ${dataFile.dataFileId}, 'd-$id.parquet', " +
+                        "true, 'parquet', 1, 10, 4, NULL, " +
+                        "$partialMax)")
                 st.executeUpdate(
                     "INSERT INTO ducklake_delete_file (delete_file_id, table_id, begin_snapshot, end_snapshot, " +
                         "data_file_id, path, path_is_relative, format, delete_count, file_size_bytes, footer_size, " +
                         "encryption_key, partial_max) VALUES " +
-                        row(ids[0], "2", "NULL") + ", " + // retired before the window -> pruned
-                        row(ids[1], "NULL", "2") + ", " + // recorded max before the window -> pruned
-                        row(ids[2], "NULL", "NULL"), // unknown span -> offered
+                        row(ids[0], "2", "NULL") +
+                        ", " + // retired before the window -> pruned
+                        row(ids[1], "NULL", "2") +
+                        ", " + // recorded max before the window -> pruned
+                        row(ids[2], "NULL", "NULL") // unknown span -> offered
                 )
             }
         }
         try {
-            val offered = catalog.getDeletionsBetween(table.tableId, 10, 10)
-                .filter { !it.fullFileDelete && it.currentDeletePath?.startsWith("d-8888") == true }
+            val offered =
+                catalog.getDeletionsBetween(table.tableId, 10, 10).filter {
+                    !it.fullFileDelete && it.currentDeletePath?.startsWith("d-8888") == true
+                }
             assertThat(offered.map { it.currentDeletePath }).containsExactly("d-${ids[2]}.parquet")
             assertThat(offered.single().previousDeletePath).isEqualTo("d-${ids[2]}.parquet")
-        }
-        finally {
+        } finally {
             DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { c ->
                 c.createStatement().use { st ->
                     st.executeUpdate("DELETE FROM ducklake_delete_file WHERE delete_file_id IN (${ids.joinToString()})")
@@ -211,12 +226,21 @@ class TestJdbcDucklakeCatalogDeleteFileSnapshotFilterContract {
 
     @Test
     fun sameSnapshotTransientVersionsRemainCandidatesForReaderSideFiltering() {
-        withDuckDb { c -> c.createStatement().use { st ->
-            st.execute("CREATE TABLE lake.test_schema.transient_cdc (id INTEGER, v INTEGER)")
-            st.execute("CALL lake.set_option('data_inlining_row_limit',0,table_name=>'transient_cdc',schema=>'test_schema')")
-            st.execute("INSERT INTO lake.test_schema.transient_cdc SELECT i,0 FROM range(3) r(i)")
-            st.execute("BEGIN; UPDATE lake.test_schema.transient_cdc SET v=1; DELETE FROM lake.test_schema.transient_cdc WHERE id=0; COMMIT")
-        } }
+        withDuckDb { c ->
+            c.createStatement().use { st ->
+                st.execute("CREATE TABLE lake.test_schema.transient_cdc (id INTEGER, v INTEGER)")
+                st.execute(
+                    ("CALL " +
+                        "lake.set_option('data_inlining_row_limit',0,table_name=>'transient_cdc'," +
+                        "schema=>'test_schema')")
+                )
+                st.execute("INSERT INTO lake.test_schema.transient_cdc SELECT i,0 FROM range(3) r(i)")
+                st.execute(
+                    ("BEGIN; UPDATE lake.test_schema.transient_cdc SET v=1; DELETE FROM " +
+                        "lake.test_schema.transient_cdc WHERE id=0; COMMIT")
+                )
+            }
+        }
         val updated = catalog.currentSnapshotId
         val table = catalog.getTable("test_schema", "transient_cdc", updated)!!
         val added = catalog.getDataFilesAddedBetween(table.tableId, updated, updated).single()
@@ -231,12 +255,14 @@ class TestJdbcDucklakeCatalogDeleteFileSnapshotFilterContract {
         // Do not drop the whole new file: ids 1 and 2 are real postimages. Nor the whole old
         // file: id 0 is a real deletion and ids 1 and 2 are preimages. Position filtering belongs
         // to readers; the catalog must expose BOTH sides, with their origin snapshots intact.
-        withDuckDb { c -> c.createStatement().use { st ->
-            st.execute("DELETE FROM lake.test_schema.transient_cdc WHERE id=1")
-        } }
+        withDuckDb { c ->
+            c.createStatement().use { st ->
+                st.execute("DELETE FROM lake.test_schema.transient_cdc WHERE id=1")
+            }
+        }
         val later = catalog.currentSnapshotId
-        val laterDeletes = catalog.getDeletionsBetween(table.tableId, later, later)
-            .filter { it.dataFilePath == added.path }
+        val laterDeletes =
+            catalog.getDeletionsBetween(table.tableId, later, later).filter { it.dataFilePath == added.path }
         assertThat(laterDeletes).hasSize(1)
         // The new cumulative file is backdated to the first embedded delete snapshot;
         // tagged positions, not a two-column predecessor subtraction, distinguish this window.
@@ -254,7 +280,7 @@ class TestJdbcDucklakeCatalogDeleteFileSnapshotFilterContract {
         val dataFile = catalog.getDataFiles(table.tableId, snapshot).first()
         assertThat(catalog.hasPartialDeleteFilesRequiringSnapshotFilter(table.tableId, snapshot)).isFalse()
 
-        // A foreign-format delete file with partial_max NULL must still trip the gate: NULL does
+        // A foreign-format delete file with partial_max NULL must still trip the check: NULL does
         // not mean "no deletions newer than S".
         DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { c ->
             c.createStatement().use { st ->
@@ -262,16 +288,17 @@ class TestJdbcDucklakeCatalogDeleteFileSnapshotFilterContract {
                     "INSERT INTO ducklake_delete_file (delete_file_id, table_id, begin_snapshot, end_snapshot, " +
                         "data_file_id, path, path_is_relative, format, delete_count, file_size_bytes, footer_size, " +
                         "encryption_key, partial_max) VALUES (999999, ${table.tableId}, $snapshot, NULL, " +
-                        "${dataFile.dataFileId}, 'ducklake-deletes-foreign.bin', true, 'orc', 1, 10, NULL, NULL, NULL)",
+                        "${dataFile.dataFileId}, 'ducklake-deletes-foreign.bin', true, 'orc', 1, 10, NULL, NULL, NULL)"
                 )
             }
         }
         try {
             assertThat(catalog.hasPartialDeleteFilesRequiringSnapshotFilter(table.tableId, snapshot)).isTrue()
-        }
-        finally {
+        } finally {
             DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { c ->
-                c.createStatement().use { st -> st.executeUpdate("DELETE FROM ducklake_delete_file WHERE delete_file_id = 999999") }
+                c.createStatement().use { st ->
+                    st.executeUpdate("DELETE FROM ducklake_delete_file WHERE delete_file_id = 999999")
+                }
             }
         }
         assertThat(catalog.hasPartialDeleteFilesRequiringSnapshotFilter(table.tableId, snapshot)).isFalse()

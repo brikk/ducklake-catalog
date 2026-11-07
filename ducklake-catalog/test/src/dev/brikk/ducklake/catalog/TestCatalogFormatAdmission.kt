@@ -61,7 +61,7 @@ internal class TestCatalogFormatAdmission {
             reader(f).use { c ->
                 assertThat(c.getSpecVersion()).isEqualTo("1.0")
                 readsBoth(c)
-                // Outside a session (pooled autocommit reads) too.
+
                 assertThat(c.getTable("main", "p", c.currentSnapshotId)).isNotNull
             }
             reader(f, DucklakeCatalogFormat.V1_0).use { c -> readsBoth(c) }
@@ -74,7 +74,7 @@ internal class TestCatalogFormatAdmission {
             f.native(parquetAndInline)
             reader(f).use { c ->
                 assertThat(c.getSpecVersion()).isEqualTo("1.1")
-                // The Parquet-only table used to be admitted silently; the inline one failed late.
+
                 refused { session(c) { c.getTable("main", "p", c.currentSnapshotId) } }
                 refused { session(c) { c.getTable("main", "inl", c.currentSnapshotId) } }
                 refused { c.currentSnapshotId }
@@ -92,22 +92,26 @@ internal class TestCatalogFormatAdmission {
             reader(f, DucklakeCatalogFormat.V1_0, spec11 = true).use { c ->
                 val e = assertThatThrownBy { session(c) { c.currentSnapshotId } }
                 e.isInstanceOf(DucklakeCatalogFormatNotAdmittedException::class.java).hasMessageContaining("V1_0")
-                // A lock mismatch refuses writes before the writable-version guard, without touching metadata.
+
                 refused { c.createSchema("forbidden") }
             }
             reader(f, DucklakeCatalogFormat.V1_1, spec11 = true).use { c ->
                 assertThat(session(c) { c.getTable("main", "p", c.currentSnapshotId) }).isNotNull
             }
-            assertThat(f.nativeRows("SELECT value FROM meta.ducklake_metadata WHERE key='version'")).containsExactly(listOf("1.1"))
+            assertThat(f.nativeRows("SELECT value FROM meta.ducklake_metadata WHERE key='version'"))
+                .containsExactly(listOf("1.1"))
         }
         Spec11DuckDbBackendFixture(Spec11ReadRoute.LOCAL_DUCKDB, formatVersion = "1.0").use { f ->
             f.native(parquetAndInline)
             reader(f, DucklakeCatalogFormat.V1_1, spec11 = true).use { c ->
                 assertThatThrownBy { session(c) { c.currentSnapshotId } }
                     .isInstanceOf(DucklakeCatalogFormatNotAdmittedException::class.java)
-                    .satisfies({ assertThat((it as DucklakeCatalogFormatNotAdmittedException).version).isEqualTo("1.0") })
+                    .satisfies({
+                        assertThat((it as DucklakeCatalogFormatNotAdmittedException).version).isEqualTo("1.0")
+                    })
             }
-            assertThat(f.nativeRows("SELECT value FROM meta.ducklake_metadata WHERE key='version'")).containsExactly(listOf("1.0"))
+            assertThat(f.nativeRows("SELECT value FROM meta.ducklake_metadata WHERE key='version'"))
+                .containsExactly(listOf("1.0"))
         }
     }
 

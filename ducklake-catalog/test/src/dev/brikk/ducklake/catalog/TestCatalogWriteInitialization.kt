@@ -44,8 +44,12 @@ internal class TestCatalogWriteInitialization {
         @Test fun addFilesWithoutSnapshots() = empty { it.commitAddFiles(123, fragments()) }
         @Test fun emptyInsertWithoutSnapshots() = empty { it.commitInsert(123, emptyList()) }
         @Test fun emptyAddFilesWithoutSnapshots() = empty { it.commitAddFiles(123, emptyList()) }
-        @Test fun missingSnapshotColumnIsNotInitializationFailureForCreate() = missingColumn { it.createSchema("new_schema") }
-        @Test fun missingSnapshotColumnIsNotInitializationFailureForInsert() = missingColumn { it.commitInsert(123, fragments()) }
+        @Test
+        fun missingSnapshotColumnIsNotInitializationFailureForCreate() = missingColumn { it.createSchema("new_schema") }
+        @Test
+        fun missingSnapshotColumnIsNotInitializationFailureForInsert() = missingColumn {
+            it.commitInsert(123, fragments())
+        }
 
         private fun missing(table: String, action: (JdbcDucklakeCatalog) -> Unit): Unit = fixture().use { f ->
             f.seed()
@@ -57,25 +61,27 @@ internal class TestCatalogWriteInitialization {
             }
         }
 
-        private fun empty(action: (JdbcDucklakeCatalog) -> Unit): Unit = fixture().use { f ->
-            f.seed()
-            // Keep a copy so the reader can recover on the SAME instance after a rejected call.
-            f.reader().use { c ->
-                f.metadata("CREATE TABLE saved_snapshot AS SELECT * FROM ducklake_snapshot")
-                f.metadata("DELETE FROM ducklake_snapshot")
-                assertThatThrownBy { action(c) }
-                    .isInstanceOf(DucklakeCatalogNotInitializedException::class.java)
-                    .hasMessageContaining("ducklake_snapshot has no rows")
-                    .hasMessageContaining("Initialize the catalog once")
-                assertThatThrownBy { c.currentSnapshotId }.isInstanceOf(DucklakeCatalogNotInitializedException::class.java)
-                f.metadata("INSERT INTO ducklake_snapshot SELECT * FROM saved_snapshot")
-                assertThat(c.currentSnapshotId).isZero()
-                assertThat(c.getSchema("new_schema", 0)).isNull()
-                assertThat(c.getTable("main", "new_table", 0)).isNull()
-                c.createSchema("recovered")
-                assertThat(c.getSchema("recovered", c.currentSnapshotId)).isNotNull()
+        private fun empty(action: (JdbcDucklakeCatalog) -> Unit): Unit =
+            fixture().use { f ->
+                f.seed()
+                // Keep a copy so the reader can recover on the SAME instance after a rejected call.
+                f.reader().use { c ->
+                    f.metadata("CREATE TABLE saved_snapshot AS SELECT * FROM ducklake_snapshot")
+                    f.metadata("DELETE FROM ducklake_snapshot")
+                    assertThatThrownBy { action(c) }
+                        .isInstanceOf(DucklakeCatalogNotInitializedException::class.java)
+                        .hasMessageContaining("ducklake_snapshot has no rows")
+                        .hasMessageContaining("Initialize the catalog once")
+                    assertThatThrownBy { c.currentSnapshotId }
+                        .isInstanceOf(DucklakeCatalogNotInitializedException::class.java)
+                    f.metadata("INSERT INTO ducklake_snapshot SELECT * FROM saved_snapshot")
+                    assertThat(c.currentSnapshotId).isZero()
+                    assertThat(c.getSchema("new_schema", 0)).isNull()
+                    assertThat(c.getTable("main", "new_table", 0)).isNull()
+                    c.createSchema("recovered")
+                    assertThat(c.getSchema("recovered", c.currentSnapshotId)).isNotNull()
+                }
             }
-        }
 
         private fun missingColumn(action: (JdbcDucklakeCatalog) -> Unit) = fixture().use { f ->
             f.seed()

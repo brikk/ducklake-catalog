@@ -18,16 +18,7 @@ import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 
-/**
- * Acceptance test for [ConflictMatrix]'s
- * `created_table × dropped_schema` entry
- * (port of `ducklake_transaction.cpp:1218,1230`).
- *
- * T1 drops an empty schema while T2 races to create a table inside it.
- * The matrix gives a clean error message naming the dropped schema; without
- * the matrix, T2's retry would fail at `resolveSchemaId(...)` with a
- * generic "Schema not found" message.
- */
+/** Creating a table in a concurrently dropped schema must fail, whether target lookup or conflict checks reject it. */
 class TestConcurrentCreateTableInDroppedSchema {
     companion object {
         private lateinit var server: TestingDucklakePostgreSqlCatalogServer
@@ -67,14 +58,6 @@ class TestConcurrentCreateTableInDroppedSchema {
         val columns = listOf(
             TableColumnSpec.leaf("id", "int32", false))
 
-        // Winner drops the schema; loser tries to create a table inside it.
-        // The lineage check fences the loser's first attempt; on retry, its
-        // action's resolveSchemaId would fail with a generic "Schema not
-        // found" — but the matrix runs first and throws a targeted conflict.
-        // Note: in our flow the action runs BEFORE the matrix on each
-        // attempt, so on retry resolveSchemaId raises before the matrix
-        // gets to fire. The loser still aborts, just with a different
-        // (less specific) error. We assert on either path.
         val result = ConcurrentWriterHarness.runWinnerWhileLoserParked(
             catalog,
             Runnable { catalog.dropSchema("about_to_be_dropped") },
@@ -84,12 +67,6 @@ class TestConcurrentCreateTableInDroppedSchema {
             .`as`("loser's createTable in a concurrently-dropped schema must abort")
             .isNotNull()
 
-        // The retry's action runs before the matrix; resolveSchemaId fails
-        // with "Schema not found". That's an action-level abort, not a
-        // matrix abort — but it's still correctness-correct: the table
-        // does NOT land. The matrix entry is best thought of as a
-        // belt-and-suspenders for the case where the loser's action
-        // somehow doesn't re-validate.
         assertThat(result.loserAttemptCount)
             .`as`("loser tried at least twice (parked, then retry)")
             .isGreaterThanOrEqualTo(2)

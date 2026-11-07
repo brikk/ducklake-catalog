@@ -48,7 +48,6 @@ class TestConcurrentAlterViewVsAlterView {
             val config = isolated.config(5)
             catalog = JdbcDucklakeCatalog(config)
 
-            // The view exists before the race; both writers want to rewrite its SQL.
             catalog.createView("test_schema", "alter_dueling_view",
                 "SELECT 1 AS x", "trino", listOf("x"), emptyMap())
         }

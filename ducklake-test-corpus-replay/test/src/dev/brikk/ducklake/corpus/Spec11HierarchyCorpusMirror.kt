@@ -42,33 +42,54 @@ internal class Spec11HierarchyCorpusMirror(
         (sql.contains("ducklake_list_files('dl', 't')", true) && sql.contains("data_file LIKE", true))
 
     override fun executeQuery(sql: String): List<List<String?>> {
-        scratch.createStatement().use { s -> s.execute("DROP TABLE IF EXISTS hierarchy_schemas; DROP TABLE IF EXISTS hierarchy_files; " +
-            "CREATE TABLE hierarchy_schemas(database_name VARCHAR,schema_name VARCHAR,parent_schema VARCHAR); " +
-            "CREATE TABLE hierarchy_files(data_file VARCHAR); CREATE SCHEMA IF NOT EXISTS meta; DROP TABLE IF EXISTS meta.ducklake_schema; " +
-            "CREATE TABLE meta.ducklake_schema(schema_id BIGINT,schema_name VARCHAR,parent_schema_id BIGINT)") }
+        scratch.createStatement().use { s ->
+            s.execute(
+                ("DROP TABLE IF EXISTS hierarchy_schemas; DROP TABLE IF EXISTS " + "hierarchy_files; ") +
+                    ("CREATE TABLE hierarchy_schemas(database_name VARCHAR,schema_name " +
+                        "VARCHAR,parent_schema VARCHAR); ") +
+                    ("CREATE TABLE hierarchy_files(data_file VARCHAR); CREATE SCHEMA IF NOT " +
+                        "EXISTS meta; DROP TABLE IF EXISTS meta.ducklake_schema; ") +
+                    "CREATE TABLE meta.ducklake_schema(schema_id BIGINT,schema_name VARCHAR,parent_schema_id BIGINT)"
+            )
+        }
         val c = requireNotNull(catalog)
-        c.readSession(Supplier {
-            val profile = c.readBackendProfile()
-            if (nativeQuack) assertThat(profile.accessRoute).isEqualTo("native-quack")
-            backend?.let { assertThat(profile.accessRoute).isEqualTo(it.expectedRoute) }
-            assertThat(profile.hierarchyAvailable).isTrue()
-            if (backend == null) assertThat(c.readMetadata().getReadMetadataCapabilities().qualifiedNestedSchemaResolution).isTrue()
-            val h = c.readHierarchy()
-            h.listSchemas(profile.snapshotId).forEach { schema ->
-                insert("hierarchy_schemas", listOf(alias, schema.metadata.schema.schemaName, schema.names.dropLast(1).lastOrNull()))
-                insert("meta.ducklake_schema", listOf(schema.metadata.schema.schemaId, schema.metadata.schema.schemaName, schema.metadata.parentSchemaId))
-                // Exercise component lookup separately; identity is never recovered by splitting a dotted name.
-                assertThat(h.findSchema(schema.names, profile.snapshotId)!!.schemaIds).isEqualTo(schema.schemaIds)
+        c.readSession(
+            Supplier {
+                val profile = c.readBackendProfile()
+                if (nativeQuack) assertThat(profile.accessRoute).isEqualTo("native-quack")
+                backend?.let { assertThat(profile.accessRoute).isEqualTo(it.expectedRoute) }
+                assertThat(profile.hierarchyAvailable).isTrue()
+                if (backend == null)
+                    assertThat(c.readMetadata().getReadMetadataCapabilities().qualifiedNestedSchemaResolution).isTrue()
+                val h = c.readHierarchy()
+                h.listSchemas(profile.snapshotId).forEach { schema ->
+                    insert(
+                        "hierarchy_schemas",
+                        listOf(alias, schema.metadata.schema.schemaName, schema.names.dropLast(1).lastOrNull()),
+                    )
+                    insert(
+                        "meta.ducklake_schema",
+                        listOf(
+                            schema.metadata.schema.schemaId,
+                            schema.metadata.schema.schemaName,
+                            schema.metadata.parentSchemaId,
+                        ),
+                    )
+                    // Exercise component lookup separately; identity is never recovered by splitting a dotted name.
+                    assertThat(h.findSchema(schema.names, profile.snapshotId)!!.schemaIds).isEqualTo(schema.schemaIds)
+                }
+                if (sql.contains("ducklake_list_files", true)) {
+                    val table = h.findTable(listOf("main"), "t", profile.snapshotId)!!
+                    h.listRetainedFiles(DucklakeFileKind.DATA, null, 1024)
+                        .filter { it.owner.table.tableId == table.table.tableId }
+                        .forEach { insert("hierarchy_files", listOf(it.resolvedPath)) }
+                }
             }
-            if (sql.contains("ducklake_list_files", true)) {
-                val table = h.findTable(listOf("main"), "t", profile.snapshotId)!!
-                h.listRetainedFiles(DucklakeFileKind.DATA, null, 1024).filter { it.owner.table.tableId == table.table.tableId }
-                    .forEach { insert("hierarchy_files", listOf(it.resolvedPath)) }
-            }
-        })
+        )
         mirrors++
-        val query = sql.replace("duckdb_schemas()", "hierarchy_schemas", true)
-            .replace("ducklake_list_files('dl', 't')", "hierarchy_files", true)
+        val query =
+            sql.replace("duckdb_schemas()", "hierarchy_schemas", true)
+                .replace("ducklake_list_files('dl', 't')", "hierarchy_files", true)
         return scratch.createStatement().use { it.executeQuery(query).use(GoldenComparator::readRows) }
     }
 

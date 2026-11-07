@@ -34,15 +34,25 @@ class TestUpstreamSpec11Defaults {
         val file = SltParser.parse(path, String(bytes, Charsets.UTF_8))
         TestingDucklakeDuckDbQuackCatalogServer().use { server ->
             Spec11InlineCorpusMirror(server).use { engine ->
-                // Backend setup only: every upstream statement, line and golden remains unchanged.
-                val setup = SltStatement(0, "INSTALL quack; LOAD quack; CREATE SECRET (TYPE quack, TOKEN " +
-                    "'${server.getToken().replace("'", "''")}')", expectError = false, expectedError = null, connection = null)
+                val setup =
+                    SltStatement(
+                        0,
+                        "INSTALL quack; LOAD quack; CREATE SECRET (TYPE quack, TOKEN " +
+                            "'${server.getToken().replace("'", "''")}')",
+                        expectError = false,
+                        expectedError = null,
+                        connection = null,
+                    )
                 val prepared = file.copy(records = listOf(setup) + file.records)
-                val result = ReplayDriver(engine, repoRoot = root, metadataRewriter = { server.getQuackAttachUri() }).replay(prepared)
+                val result =
+                    ReplayDriver(engine, repoRoot = root, metadataRewriter = { server.getQuackAttachUri() })
+                        .replay(prepared)
                 assertThat(result.fileSkipReason).isNull()
                 assertThat(result.failed).`as`(path).isEmpty()
                 assertThat(result.skipped).isEmpty()
-                assertThat(engine.mirrors).`as`("$path must execute each intended JVM mirror, not just the native oracle").isEqualTo(mirrors)
+                assertThat(engine.mirrors)
+                    .`as`("$path must execute each intended JVM mirror, not just the native oracle")
+                    .isEqualTo(mirrors)
             }
         }
     }

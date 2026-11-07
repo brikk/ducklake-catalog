@@ -27,21 +27,27 @@ import java.util.Properties
 internal class Spec11DuckDbBackendFixture(
     val route: Spec11ReadRoute, private val migrate: Boolean = false, private val formatVersion: String = "1.1",
 ) : AutoCloseable {
-    val root: Path = Files.createTempDirectory(
-        Files.createDirectories(Path.of(System.getProperty("ducklake.testing.tmpdir", "/tmp/opencode"))), "catalog-r06-")
+    val root: Path =
+        Files.createTempDirectory(
+            Files.createDirectories(Path.of(System.getProperty("ducklake.testing.tmpdir", "/tmp/opencode"))),
+            "catalog-r06-",
+        )
     val data: Path = Files.createDirectories(root.resolve("data"))
     val file: Path = root.resolve("metadata.db")
     private val server: TestingDucklakeDuckDbQuackCatalogServer? =
         if (route == Spec11ReadRoute.LOCAL_DUCKDB) null else TestingDucklakeDuckDbQuackCatalogServer()
     private var initialized = false
     val token: String? get() = server?.getToken()
-    val readerUrl: String get() = when (route) {
-        Spec11ReadRoute.LOCAL_DUCKDB -> "jdbc:duckdb:$file"
-        Spec11ReadRoute.NATIVE_QUACK -> "jdbc:duckdb:quack://${server!!.getHost()}:${server.getMappedPort()}?metadata_catalog=r06_meta"
-        Spec11ReadRoute.JAVA_QUACK -> "jdbc:quack://${server!!.getHost()}:${server.getMappedPort()}"
-        Spec11ReadRoute.POSTGRES -> error("Use Spec11PostgresFixture for PostgreSQL")
-        Spec11ReadRoute.MYSQL -> error("Use Spec11MySqlFixture for MySQL")
-    }
+    val readerUrl: String
+        get() =
+            when (route) {
+                Spec11ReadRoute.LOCAL_DUCKDB -> "jdbc:duckdb:$file"
+                Spec11ReadRoute.NATIVE_QUACK ->
+                    "jdbc:duckdb:quack://${server!!.getHost()}:${server.getMappedPort()}?metadata_catalog=r06_meta"
+                Spec11ReadRoute.JAVA_QUACK -> "jdbc:quack://${server!!.getHost()}:${server.getMappedPort()}"
+                Spec11ReadRoute.POSTGRES -> error("Use Spec11PostgresFixture for PostgreSQL")
+                Spec11ReadRoute.MYSQL -> error("Use Spec11MySqlFixture for MySQL")
+            }
     private fun q(value: String) = "'${value.replace("'", "''")}'"
 
     fun native(sql: String) {
@@ -51,32 +57,41 @@ internal class Spec11DuckDbBackendFixture(
     fun nativeRows(sql: String): List<List<String?>> {
         val target = server?.getQuackAttachUri() ?: file.toString()
         val version = if (!initialized && migrate) "1.0" else formatVersion
-        val attachment = NativeDucklake(
-            "ducklake:$target", data, version = version,
-            options = listOf("METADATA_CATALOG 'meta'", "AUTOMATIC_MIGRATION ${initialized && migrate}"),
-        )
+        val attachment =
+            NativeDucklake(
+                "ducklake:$target",
+                data,
+                version = version,
+                options = listOf("METADATA_CATALOG 'meta'", "AUTOMATIC_MIGRATION ${initialized && migrate}"),
+            )
         return DriverManager.getConnection("jdbc:duckdb:").use { c ->
             attachment.attach(c) { s ->
-            // DuckDB's JDBC metadata reports "1.0"; qualify the published artifact independently.
-            requirePinnedJdbc()
-            s.executeQuery("PRAGMA version").use { r ->
-                assertThat(r.next()).isTrue()
-                assertThat(r.getString(1)).isEqualTo("v2.0.0")
-                assertThat(r.getString(2)).isEqualTo("d54cbbe3df")
-            }
-            s.executeQuery("SELECT extension_version,current_setting('allow_unsigned_extensions') FROM duckdb_extensions() " +
-                "WHERE extension_name='ducklake'").use { r ->
-                assertThat(r.next()).isTrue()
-                assertThat(r.getString(1)).isEqualTo("417a9117f5")
-                assertThat(r.getBoolean(2)).isFalse()
-            }
-            if (server != null) {
-                s.execute("CREATE SECRET(TYPE quack,TOKEN ${q(server.getToken())})")
-                s.executeQuery("SELECT extension_version FROM duckdb_extensions() WHERE extension_name='quack'").use { r ->
+                // DuckDB's JDBC metadata reports "1.0"; verify the published artifact independently.
+                requirePinnedJdbc()
+                s.executeQuery("PRAGMA version").use { r ->
                     assertThat(r.next()).isTrue()
-                    assertThat(r.getString(1)).isEqualTo("f96420ed46")
+                    assertThat(r.getString(1)).isEqualTo("v2.0.0")
+                    assertThat(r.getString(2)).isEqualTo("d54cbbe3df")
                 }
-            }
+                s.executeQuery(
+                        ("SELECT extension_version,current_setting('allow_unsigned_extensions') " +
+                            "FROM duckdb_extensions() ") + "WHERE extension_name='ducklake'"
+                    )
+                    .use { r ->
+                        assertThat(r.next()).isTrue()
+                        assertThat(r.getString(1)).isEqualTo("417a9117f5")
+                        assertThat(r.getBoolean(2)).isFalse()
+                    }
+                if (server != null) {
+                    s.execute("CREATE SECRET(TYPE quack,TOKEN ${q(server.getToken())})")
+                    s.executeQuery(
+                            ("SELECT extension_version FROM duckdb_extensions() WHERE " + "extension_name='quack'")
+                        )
+                        .use { r ->
+                            assertThat(r.next()).isTrue()
+                            assertThat(r.getString(1)).isEqualTo("f96420ed46")
+                        }
+                }
             }
             initialized = true
             c.createStatement().use { s -> executeAndDetach(c, s, sql) }
@@ -109,16 +124,21 @@ internal class Spec11DuckDbBackendFixture(
         s.executeQuery("SELECT max(snapshot_id) FROM ducklake_snapshot").use { r -> check(r.next()); r.getLong(1) }
     } }
 
-    fun inlineInfo(table: String): InlineInfo = metadataConnection().use { c ->
-        c.prepareStatement("SELECT i.table_id,i.schema_version,i.table_name FROM ducklake_inlined_data_tables i " +
-            "JOIN ducklake_table t ON t.table_id=i.table_id WHERE t.table_name=? ORDER BY i.schema_version LIMIT 1").use { s ->
-            s.setString(1, table)
-            s.executeQuery().use { r ->
-                check(r.next())
-                InlineInfo(r.getLong(1), r.getLong(2), r.getString(3))
-            }
+    fun inlineInfo(table: String): InlineInfo =
+        metadataConnection().use { c ->
+            c.prepareStatement(
+                    "SELECT i.table_id,i.schema_version,i.table_name FROM ducklake_inlined_data_tables i " +
+                        ("JOIN ducklake_table t ON t.table_id=i.table_id WHERE t.table_name=? " +
+                            "ORDER BY i.schema_version LIMIT 1")
+                )
+                .use { s ->
+                    s.setString(1, table)
+                    s.executeQuery().use { r ->
+                        check(r.next())
+                        InlineInfo(r.getLong(1), r.getLong(2), r.getString(3))
+                    }
+                }
         }
-    }
 
     data class InlineInfo(val tableId: Long, val schemaVersion: Long, val tableName: String)
 
@@ -127,24 +147,32 @@ internal class Spec11DuckDbBackendFixture(
             setProperty("token", server.getToken())
         })
 
-    fun reader(enableFinal11Reads: Boolean = true): JdbcDucklakeCatalog = JdbcDucklakeCatalog(DucklakeCatalogConfig().apply {
-        catalogDatabaseUrl = readerUrl
-        catalogDatabasePassword = server?.getToken()
-        dataPath = data.toString()
-        maxCatalogConnections = 1
-        this.enableFinal11Reads = enableFinal11Reads
-    })
+    fun reader(enableFinal11Reads: Boolean = true): JdbcDucklakeCatalog =
+        JdbcDucklakeCatalog(
+            DucklakeCatalogConfig().apply {
+                catalogDatabaseUrl = readerUrl
+                catalogDatabasePassword = server?.getToken()
+                dataPath = data.toString()
+                maxCatalogConnections = 1
+                this.enableFinal11Reads = enableFinal11Reads
+            }
+        )
 
     override fun close() {
-        try { server?.close() }
-        finally { Files.walk(root).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } } }
+        try {
+            server?.close()
+        } finally {
+            Files.walk(root).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
+        }
     }
 
     companion object {
         fun requirePinnedJdbc() {
             assertThat(jdbcSha256).isEqualTo("6cb8b0e0fc51b2e45aead2d2c1e1fd09dd10267db2966e69aaab0de67319f826")
         }
-        // Maven Central org.duckdb:duckdb_jdbc:2.0.0.1 .jar.sha256, checked independently of driverVersion.
+        // Maven Central org.duckdb:duckdb_jdbc:2.0.0.1.jar.sha256, checked independently of driverVersion.
         private val jdbcSha256: String by lazy {
             val jar = Path.of(Class.forName("org.duckdb.DuckDBDriver").protectionDomain.codeSource.location.toURI())
             val digest = MessageDigest.getInstance("SHA-256")

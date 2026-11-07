@@ -12,10 +12,11 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
-/** H04: controlled blocking callback, no real backend lock or permanently leaked test worker. */
+/** Controlled blocking callback, no real backend lock or permanently leaked test worker. */
 internal class TestCorpusTimeoutIntegrity {
     private val attach = "statement ok\nATTACH 'ducklake:{TEST_DIR}/meta.db' AS lake (DATA_PATH '{TEST_DIR}/data')\n\n"
-    private val earlier = "query I\nSELECT 1\n----\n2\n\nstatement ok\nSELECT 1\n\nskipif duckdb\nquery I\nSELECT 1\n----\n1\n\n"
+    private val earlier =
+        ("query I\nSELECT 1\n----\n2\n\nstatement ok\nSELECT 1\n\nskipif duckdb\nquery I" + "\nSELECT 1\n----\n1\n\n")
 
     @Test fun timeoutPreservesCompletedFailurePassAndSkipAndStopsLaterFiles(@TempDir root: Path) {
         val release = CountDownLatch(1)
@@ -176,7 +177,8 @@ internal class TestCorpusTimeoutIntegrity {
         }
     }
 
-    @Test fun progressFreezeIsAnImmutablePrefixAndRejectsFurtherWork() {
+    @Test
+    fun progressFreezeIsAnImmutablePrefixAndRejectsFurtherWork() {
         val record = SltParser.parse("p.test", "statement ok\nSELECT 1\n\n").records.single()
         val progress = ReplayProgress()
         progress += RecordOutcome.Fail(record, "original failure")
@@ -184,6 +186,7 @@ internal class TestCorpusTimeoutIntegrity {
         progress += RecordOutcome.Pass(record)
         assertThat(frozen).hasSize(1)
         assertThat(progress.snapshot()).isEqualTo(frozen)
-        assertThatThrownBy { progress.checkActive() }.isInstanceOf(java.util.concurrent.CancellationException::class.java)
+        assertThatThrownBy { progress.checkActive() }
+            .isInstanceOf(java.util.concurrent.CancellationException::class.java)
     }
 }

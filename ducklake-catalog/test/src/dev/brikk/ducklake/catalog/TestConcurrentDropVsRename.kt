@@ -31,7 +31,8 @@ class TestConcurrentDropVsRename {
         @BeforeAll
         fun setUpClass() {
             server = TestingDucklakePostgreSqlCatalogServer()
-            val isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "concurrent-drop-rename")
+            val isolated =
+                JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "concurrent-drop-rename")
             catalog = JdbcDucklakeCatalog(isolated.config(5))
         }
 
@@ -55,7 +56,7 @@ class TestConcurrentDropVsRename {
         val latest = catalog.currentSnapshotId
         assertThat(catalog.getTable("test_schema", "dvr_u", latest)).`as`("renamed table survives").isNotNull
         assertThat(result.loserException).`as`("the stale drop must fail, not drop the renamed table").isNotNull
-        // The loser really raced: it was parked once, then retried against the winner's commit.
+
         assertThat(result.loserAttemptCount).isGreaterThanOrEqualTo(2)
         assertThat(result.loserException).isInstanceOf(DucklakeEntityNotFoundException::class.java)
     }
@@ -71,7 +72,7 @@ class TestConcurrentDropVsRename {
         val latest = catalog.currentSnapshotId
         assertThat(catalog.getView("test_schema", "dvr_w", latest)).`as`("renamed view survives").isNotNull
         assertThat(result.loserException).`as`("the stale drop must fail, not drop the renamed view").isNotNull
-        // The loser really raced: it was parked once, then retried against the winner's commit.
+
         assertThat(result.loserAttemptCount).isGreaterThanOrEqualTo(2)
         assertThat(result.loserException).isInstanceOf(DucklakeEntityNotFoundException::class.java)
     }

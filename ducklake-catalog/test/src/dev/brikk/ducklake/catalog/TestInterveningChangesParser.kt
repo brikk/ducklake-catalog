@@ -27,7 +27,6 @@ import org.junit.jupiter.api.Test
  * malformed input.
  */
 class TestInterveningChangesParser {
-    // ==================== empty / single ====================
 
     @Test
     fun emptyStringYieldsEmptyAggregate() {
@@ -43,8 +42,6 @@ class TestInterveningChangesParser {
         assertThat(out.droppedTables).containsExactly(7L)
     }
 
-    // ==================== quoting round-trip ====================
-
     @Test
     fun quotedSchemaAndTableNameRoundTrip() {
         val out = InterveningChanges.parse("created_table:\"sales\".\"orders\"")
@@ -54,7 +51,7 @@ class TestInterveningChangesParser {
 
     @Test
     fun embeddedCommaInsideQuotedNameStaysOneEntry() {
-        // Without quoting, a naive split on ',' would see three entries.
+
         val out = InterveningChanges.parse("created_table:\"sales\".\"bad,name\"")
         assertThat(out.createdNamesInSchema("sales")).containsExactly("bad,name")
     }
@@ -90,13 +87,9 @@ class TestInterveningChangesParser {
         assertThat(out.insertedTables).containsExactly(7L)
     }
 
-    // ==================== all upstream change kinds ====================
-
     @Test
     fun recognizesAllUpstreamChangeKinds() {
-        // All numeric-id forms upstream's ParseChangeType handles, including kinds
-        // we don't currently emit — must round-trip cleanly so a catalog written
-        // by DuckDB / pg_ducklake doesn't break our parser.
+
         val out = InterveningChanges.parse(
             "dropped_schema:1," +
                 "dropped_table:2," +
@@ -125,7 +118,7 @@ class TestInterveningChangesParser {
         assertThat(out.tablesRewriteDelete).containsExactly(10L)
         assertThat(out.tablesInsertedInlined).containsExactly(11L)
         assertThat(out.tablesDeletedInlined).containsExactly(12L)
-        // flushed_inlined and inline_flush both populate tablesFlushedInlined.
+
         assertThat(out.tablesFlushedInlined).containsExactly(13L, 14L)
     }
 
@@ -149,8 +142,6 @@ class TestInterveningChangesParser {
         assertThat(out.createdEntryKind("analytics", "daily")).isEqualTo("view")
     }
 
-    // ==================== merge across snapshots ====================
-
     @Test
     fun parseAllUnionsSetsAcrossRows() {
         val combined = InterveningChanges.parseAll(
@@ -171,8 +162,6 @@ class TestInterveningChangesParser {
         assertThat(combined.createdSchemas).isEmpty()
         assertThat(combined.droppedTables).isEmpty()
     }
-
-    // ==================== malformed input ====================
 
     @Test
     fun unsupportedChangeKindIsRecordedNotThrown() {
@@ -236,8 +225,6 @@ class TestInterveningChangesParser {
             .hasMessageContaining("Negative")
     }
 
-    // ==================== sanity: parser output shape matches what the matrix consumes ====================
-
     @Test
     fun parsedShapeMatchesMatrixExpectations() {
         val out = InterveningChanges.parse(
@@ -245,13 +232,13 @@ class TestInterveningChangesParser {
                 "created_table:\"foo\".\"bar\"," +
                 "altered_table:42",
         )
-        // What ConflictMatrix.checkCreatedSchema reads:
+
         assertThat(out.createdSchemas).contains("foo")
-        // What ConflictMatrix.checkCreatedTable reads:
+
         assertThat(out.createdTablesByName["foo"]).containsKey("bar")
-        // What ConflictMatrix.checkAlteredTable / checkInsertedIntoTable read:
+
         assertThat(out.alteredTables).containsExactly(42L)
-        // What other variants would NOT find:
+
         assertThat(out.droppedSchemas).isEmpty()
         assertThat(out.droppedTables).isEmpty()
     }

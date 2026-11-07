@@ -21,12 +21,15 @@ import java.sql.SQLException
 class TestCatalogCommitOutcomes {
     @Test
     fun explicitServerRejectionsKeepTheirRetryClassification() {
-        val errors = listOf(
-            SQLException("serialization", "40001"), SQLException("deadlock", "40P01"), SQLException("duplicate", "23505"),
-            SQLException("deadlock", "HY000", 1213),
-            SQLException("TransactionContext Error: Failed to commit: write-write conflict"),
-            SQLException("Constraint Error: Duplicate key violates primary key constraint"),
-        )
+        val errors =
+            listOf(
+                SQLException("serialization", "40001"),
+                SQLException("deadlock", "40P01"),
+                SQLException("duplicate", "23505"),
+                SQLException("deadlock", "HY000", 1213),
+                SQLException("TransactionContext Error: Failed to commit: write-write conflict"),
+                SQLException("Constraint Error: Duplicate key violates primary key constraint"),
+            )
         errors.forEach { error ->
             assertThatThrownBy { CatalogCommitOutcomes.commit("test", 7) { throw error } }.isSameAs(error)
         }

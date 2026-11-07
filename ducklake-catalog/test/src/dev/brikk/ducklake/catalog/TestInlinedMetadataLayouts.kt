@@ -32,40 +32,73 @@ class TestInlinedMetadataLayouts {
             assertThat(sql).contains("\"${names.rowId}\"", "\"${names.beginSnapshot}\"", "\"${names.endSnapshot}\"")
         }
         for (unknown in listOf(null, "1.1", "1.1-dev2", "1.2")) {
-            assertThatThrownBy { InlinedDataTables.metadataColumns(unknown) }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+            assertThatThrownBy { InlinedDataTables.metadataColumns(unknown) }
+                .isInstanceOf(DucklakeInvalidOperationException::class.java)
         }
     }
 
     @Test
     fun spec11ReadNamesRequireOptInAndDoNotEnableDdlOrBootstrap() {
-        assertThat(InlinedDataTables.readMetadataColumns("1.1", true)).isEqualTo(InlinedDataTables.metadataColumns("1.1-dev1"))
-        assertThatThrownBy { InlinedDataTables.readMetadataColumns("1.1", false) }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+        assertThat(InlinedDataTables.readMetadataColumns("1.1", true))
+            .isEqualTo(InlinedDataTables.metadataColumns("1.1-dev1"))
+        assertThatThrownBy { InlinedDataTables.readMetadataColumns("1.1", false) }
+            .isInstanceOf(DucklakeInvalidOperationException::class.java)
         assertThatThrownBy { InlinedDataTables.createTableSql("t", emptyList(), SQLDialect.DUCKDB, "1.1") }
             .isInstanceOf(DucklakeInvalidOperationException::class.java)
         assertThat(DucklakeCatalogConfig().enableFinal11Reads).isFalse()
-        assertThatThrownBy { JdbcDucklakeCatalog(DucklakeCatalogConfig().apply {
-            catalogDatabaseUrl = "jdbc:duckdb:"
-            enableFinal11Reads = true
-        }) }.isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining("existing DuckDB metadata file")
+        assertThatThrownBy {
+                JdbcDucklakeCatalog(
+                    DucklakeCatalogConfig().apply {
+                        catalogDatabaseUrl = "jdbc:duckdb:"
+                        enableFinal11Reads = true
+                    }
+                )
+            }
+            .isInstanceOf(DucklakeInvalidOperationException::class.java)
+            .hasMessageContaining("existing DuckDB metadata file")
         for ((url, message) in listOf("jdbc:h2:unused" to "unsupported catalog route")) {
-            assertThatThrownBy { JdbcDucklakeCatalog(DucklakeCatalogConfig().apply {
-                catalogDatabaseUrl = url
-                enableFinal11Reads = true
-            }) }.isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining(message)
+            assertThatThrownBy {
+                    JdbcDucklakeCatalog(
+                        DucklakeCatalogConfig().apply {
+                            catalogDatabaseUrl = url
+                            enableFinal11Reads = true
+                        }
+                    )
+                }
+                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining(message)
         }
     }
 
     @Test
     fun unsupportedDecimalMetadataIsRejectedBeforeItCanBecomeSqlTypeText() {
         val ctx = org.jooq.impl.DSL.using(SQLDialect.DUCKDB) // No connection: validation must precede any query.
-        for (type in listOf("decimal(0,0)", "decimal(39,0)", "decimal(2,3)", "decimal(10,2)); SELECT 1 --", "decimal(10,2) trailing")) {
+        for (type in
+            listOf(
+                "decimal(0,0)",
+                "decimal(39,0)",
+                "decimal(2,3)",
+                "decimal(10,2)); SELECT 1 --",
+                "decimal(10,2) trailing",
+            )) {
             val column = DucklakeColumn(0, 0, null, 0, 0, "amount", type, true, null)
-            assertThatThrownBy { Spec11ReadCompatibility.projections(ctx, "t", listOf(column), listOf(column), listOf(0L)) }
-                .isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining("inline type")
+            assertThatThrownBy {
+                    Spec11ReadCompatibility.projections(ctx, "t", listOf(column), listOf(column), listOf(0L))
+                }
+                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("inline type")
             // The absent-field/default arm must whitelist metadata before constructing SQL too.
-            assertThatThrownBy { Spec11ReadCompatibility.projections(ctx, "t", emptyList(),
-                listOf(column.copy(initialDefault = "42")), listOf(0L)) }
-                .isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining("inline type")
+            assertThatThrownBy {
+                    Spec11ReadCompatibility.projections(
+                        ctx,
+                        "t",
+                        emptyList(),
+                        listOf(column.copy(initialDefault = "42")),
+                        listOf(0L),
+                    )
+                }
+                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("inline type")
         }
     }
 
@@ -95,22 +128,39 @@ class TestInlinedMetadataLayouts {
         }
     }
 
-    private fun assertReads(catalog: JdbcDucklakeCatalog, info: DucklakeInlinedDataInfo, inserted: Long, columns: List<DucklakeColumn>) {
-        catalog.readSession(java.util.function.Supplier {
-            val tableId = info.tableId
-            assertThat(catalog.getInlinedDataInfos(tableId, inserted).single().hasLiveRows).isTrue()
-            assertThat(catalog.hasInlinedRows(tableId, info.schemaVersion, inserted)).isTrue()
-            assertThat(catalog.countInlinedRows(tableId, info.schemaVersion, inserted)).isEqualTo(2)
-            assertThat(catalog.readInlinedRowIds(tableId, info.schemaVersion, inserted)).containsExactly(0L, 1L)
-            assertThat(catalog.readInlinedBeginSnapshots(tableId, info.schemaVersion, inserted)).containsExactly(inserted, inserted)
-            assertThat(catalog.readInlinedDataDecoded(tableId, info.schemaVersion, inserted, columns))
-                .containsExactly(listOf(11), listOf(22))
-            assertThat(catalog.getInlinedChangesBetweenDecoded(tableId, info.schemaVersion, inserted, inserted,
-                columns.map { it.columnId })).hasSize(2)
-            assertThatThrownBy { catalog.commitInsert(tableId, emptyList()) }
-                .isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining("readSession")
-            Unit
-        })
+    private fun assertReads(
+        catalog: JdbcDucklakeCatalog,
+        info: DucklakeInlinedDataInfo,
+        inserted: Long,
+        columns: List<DucklakeColumn>,
+    ) {
+        catalog.readSession(
+            java.util.function.Supplier {
+                val tableId = info.tableId
+                assertThat(catalog.getInlinedDataInfos(tableId, inserted).single().hasLiveRows).isTrue()
+                assertThat(catalog.hasInlinedRows(tableId, info.schemaVersion, inserted)).isTrue()
+                assertThat(catalog.countInlinedRows(tableId, info.schemaVersion, inserted)).isEqualTo(2)
+                assertThat(catalog.readInlinedRowIds(tableId, info.schemaVersion, inserted)).containsExactly(0L, 1L)
+                assertThat(catalog.readInlinedBeginSnapshots(tableId, info.schemaVersion, inserted))
+                    .containsExactly(inserted, inserted)
+                assertThat(catalog.readInlinedDataDecoded(tableId, info.schemaVersion, inserted, columns))
+                    .containsExactly(listOf(11), listOf(22))
+                assertThat(
+                        catalog.getInlinedChangesBetweenDecoded(
+                            tableId,
+                            info.schemaVersion,
+                            inserted,
+                            inserted,
+                            columns.map { it.columnId },
+                        )
+                    )
+                    .hasSize(2)
+                assertThatThrownBy { catalog.commitInsert(tableId, emptyList()) }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("readSession")
+                Unit
+            }
+        )
     }
 
     private fun migrateInlineColumns(fixture: JdbcDucklakeCatalogTestDataGenerator.IsolatedCatalog, tableName: String) {

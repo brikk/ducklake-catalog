@@ -18,7 +18,7 @@ import org.assertj.core.api.Assertions.assertThatCode
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 
-/** [DucklakeTypeNames] vs upstream `common/ducklake_types.cpp` (dev-docs/archive/TODO-rectify-from-eval.md W-D9). */
+/** [DucklakeTypeNames] vs upstream `common/ducklake_types.cpp`. */
 class TestDucklakeTypeNames {
     @Test
     fun baseNamesAreCaseInsensitiveAndCanonicalisedLowercase() {
@@ -51,31 +51,48 @@ class TestDucklakeTypeNames {
 
     @Test
     fun nestingShapeIsValidated() {
-        val ok = TableColumnSpec(
-            "s", "struct", true,
-            listOf(
-                TableColumnSpec("l", "list", true, listOf(TableColumnSpec.leaf("element", "int32", true))),
-                TableColumnSpec(
-                    "m", "map", true,
-                    listOf(TableColumnSpec.leaf("key", "varchar", false), TableColumnSpec.leaf("value", "float64", true)),
+        val ok =
+            TableColumnSpec(
+                "s",
+                "struct",
+                true,
+                listOf(
+                    TableColumnSpec("l", "list", true, listOf(TableColumnSpec.leaf("element", "int32", true))),
+                    TableColumnSpec(
+                        "m",
+                        "map",
+                        true,
+                        listOf(
+                            TableColumnSpec.leaf("key", "varchar", false),
+                            TableColumnSpec.leaf("value", "float64", true),
+                        ),
+                    ),
                 ),
-            ),
-        )
+            )
         assertThatCode { DucklakeTypeNames.validate(ok) }.doesNotThrowAnyException()
 
         assertThatThrownBy { DucklakeTypeNames.validate(TableColumnSpec("l", "list", true, emptyList())) }
             .hasMessageContaining("exactly one child")
         assertThatThrownBy {
-            DucklakeTypeNames.validate(TableColumnSpec("m", "map", true, listOf(TableColumnSpec.leaf("key", "varchar", false))))
-        }.hasMessageContaining("exactly two children")
+                DucklakeTypeNames.validate(
+                    TableColumnSpec("m", "map", true, listOf(TableColumnSpec.leaf("key", "varchar", false)))
+                )
+            }
+            .hasMessageContaining("exactly two children")
         assertThatThrownBy { DucklakeTypeNames.validate(TableColumnSpec("s", "struct", true, emptyList())) }
             .hasMessageContaining("at least one field")
         assertThatThrownBy {
-            DucklakeTypeNames.validate(TableColumnSpec("x", "int32", true, listOf(TableColumnSpec.leaf("y", "int32", true))))
-        }.hasMessageContaining("cannot have children")
-        // Nested bad names are reported with their path.
+                DucklakeTypeNames.validate(
+                    TableColumnSpec("x", "int32", true, listOf(TableColumnSpec.leaf("y", "int32", true)))
+                )
+            }
+            .hasMessageContaining("cannot have children")
+
         assertThatThrownBy {
-            DucklakeTypeNames.validate(TableColumnSpec("s", "struct", true, listOf(TableColumnSpec.leaf("a", "integer", true))))
-        }.hasMessageContaining("integer")
+                DucklakeTypeNames.validate(
+                    TableColumnSpec("s", "struct", true, listOf(TableColumnSpec.leaf("a", "integer", true)))
+                )
+            }
+            .hasMessageContaining("integer")
     }
 }

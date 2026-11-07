@@ -21,29 +21,7 @@ import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import java.sql.DriverManager
 
-/**
- * Pins the DuckLake spec invariant that ≤1 active delete file may exist per
- * `data_file_id` per snapshot (README:223, checkDeleteFileOverlap:1311-1312).
- *
- * Pre-fix behavior of `applyDeleteFragments`: each commitDelete simply
- * inserted a new delete-file row, so after two commits against the same
- * `data_file_id` the catalog held two active rows.
- *
- * Behavior asserted here:
- *  - The prior active delete file for that `data_file_id` is end-snapshotted
- *    in the same transaction (≤1 active row).
- *  - `ducklake_table_stats.record_count` is NOT touched by a DELETE: it is the
- *    gross row count (upstream semantics; DuckDB uses `record_count == live
- *    count` as the proof that cached column bounds are exact). The live count
- *    is derived instead — `getLiveRowCount` subtracts the active delete file's
- *    `delete_count` (the union total, so no double counting across commits).
- *
- * The sink-side coordination (read prior, union with new, write union) lives in
- * `DucklakeMergeSink`; this test exercises only the catalog half of the fix by
- * directly invoking `commitDelete` with hand-constructed fragments that mimic
- * what a corrected sink would produce. The fragments point to placeholder paths
- * (never opened — catalog-only storage).
- */
+/** Replacing a cumulative delete file leaves one active row and preserves gross counts. Files are not scanned. */
 class TestApplyDeleteFragmentsEndSnapshotsPrior {
     companion object {
         private lateinit var server: TestingDucklakePostgreSqlCatalogServer
@@ -58,7 +36,11 @@ class TestApplyDeleteFragmentsEndSnapshotsPrior {
         @Throws(Exception::class)
         fun setUpClass() {
             server = TestingDucklakePostgreSqlCatalogServer()
-            isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "apply-delete-fragments-end-snapshot")
+            isolated =
+                JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(
+                    server,
+                    "apply-delete-fragments-end-snapshot",
+                )
 
             val config = isolated.config(5)
             val cat = JdbcDucklakeCatalog(config)
@@ -69,7 +51,7 @@ class TestApplyDeleteFragmentsEndSnapshotsPrior {
             tableId = table.tableId
             dataFileId = cat.getDataFiles(tableId, snapshotId).first().dataFileId
             initialRecordCount = cat.getTableStats(tableId)!!.recordCount
-            // simple_table is seeded with 5 rows in a single data file
+
             assertThat(initialRecordCount).isEqualTo(5L)
         }
 
@@ -86,14 +68,14 @@ class TestApplyDeleteFragmentsEndSnapshotsPrior {
     @Test
     @Throws(Exception::class)
     fun twoCommitsOnSameDataFileLeaveExactlyOneActiveDeleteFile() {
-        // First DELETE — one position. No prior delete file; trivially the only active row.
+
         val first = DucklakeDeleteFragment(
             dataFileId,
             "test_data/apply_delete_end_snapshot_first.parquet",
-            /* deleteCount (positions in new file) */ 1L,
-            /* fileSizeBytes */ 256L,
-            /* footerSize */ 64L,
-            /* newDeleteCount (delta for record_count) */ 1L,
+             1L,
+             256L,
+             64L,
+             1L,
         )
         catalog!!.commitDelete(tableId, listOf(first), catalog!!.currentSnapshotId)
 
@@ -114,10 +96,10 @@ class TestApplyDeleteFragmentsEndSnapshotsPrior {
         val second = DucklakeDeleteFragment(
             dataFileId,
             "test_data/apply_delete_end_snapshot_second.parquet",
-            /* deleteCount (positions in new file = prior ∪ new) */ 2L,
-            /* fileSizeBytes */ 256L,
-            /* footerSize */ 64L,
-            /* newDeleteCount (delta only) */ 1L,
+             2L,
+             256L,
+             64L,
+             1L,
         )
         catalog!!.commitDelete(tableId, listOf(second), catalog!!.currentSnapshotId)
 

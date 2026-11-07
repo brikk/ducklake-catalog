@@ -8,7 +8,7 @@ import java.security.MessageDigest
 import java.sql.DriverManager
 import java.util.zip.GZIPInputStream
 
-/** Child-only native oracle: a native SIGSEGV must fail its parent gate, never skip a test. */
+/** Child-only native oracle: a native SIGSEGV must fail its parent check, never skip a test. */
 internal object UpstreamR02NativeWorker {
     @JvmStatic
     fun main(arguments: Array<String>) {
@@ -51,18 +51,28 @@ internal object UpstreamR02NativeWorker {
     }
 
     internal fun assertShippingPeer() {
-        DriverManager.getConnection("jdbc:duckdb:").use { connection -> connection.createStatement().use { statement ->
-            statement.execute("LOAD ducklake")
-            statement.executeQuery("PRAGMA version").use { result ->
-                check(result.next() && result.getString(1) == "v2.0.0" && result.getString(2) == "d54cbbe3df")
+        DriverManager.getConnection("jdbc:duckdb:").use { connection ->
+            connection.createStatement().use { statement ->
+                statement.execute("LOAD ducklake")
+                statement.executeQuery("PRAGMA version").use { result ->
+                    check(result.next() && result.getString(1) == "v2.0.0" && result.getString(2) == "d54cbbe3df")
+                }
+                statement
+                    .executeQuery(
+                        ("SELECT extension_version,installed_from FROM duckdb_extensions() WHERE " +
+                            "extension_name='ducklake'")
+                    )
+                    .use { result ->
+                        check(result.next() && result.getString(1) == "417a9117f5" && result.getString(2) == "core")
+                    }
+                statement.executeQuery("SELECT current_setting('allow_unsigned_extensions')").use { result ->
+                    check(result.next() && !result.getBoolean(1))
+                }
+                println(
+                    ("STRICT NATIVE PEER: JDBC 2.0.0.1, core d54cbbe3df, signed core DuckLake " +
+                        "417a9117f5, unsigned=false")
+                )
             }
-            statement.executeQuery("SELECT extension_version,installed_from FROM duckdb_extensions() WHERE extension_name='ducklake'").use { result ->
-                check(result.next() && result.getString(1) == "417a9117f5" && result.getString(2) == "core")
-            }
-            statement.executeQuery("SELECT current_setting('allow_unsigned_extensions')").use { result ->
-                check(result.next() && !result.getBoolean(1))
-            }
-            println("STRICT NATIVE PEER: JDBC 2.0.0.1, core d54cbbe3df, signed core DuckLake 417a9117f5, unsigned=false")
-        } }
+        }
     }
 }

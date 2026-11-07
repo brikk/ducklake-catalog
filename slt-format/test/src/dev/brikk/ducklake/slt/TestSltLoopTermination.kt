@@ -3,7 +3,7 @@ package dev.brikk.ducklake.slt
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 
-/** H12: EOF is never an implicit endloop, including when the loop would execute zero times. */
+/** EOF is never an implicit endloop, including when the loop would execute zero times. */
 internal class TestSltLoopTermination {
     private fun statement(sql: String) = "statement ok\n$sql\n\n"
     private fun parse(text: String) = SltParser.parse("termination.test", text)
@@ -75,16 +75,23 @@ internal class TestSltLoopTermination {
         assertThat(SltExpander.expand(file, "duckdb").map { it.sql }).containsExactly("SELECT 0", "SELECT 1")
     }
 
-    @Test fun correctlyNestedLoopsAndTheirTailRemainRunnable() {
-        val text = "loop i 0 1\n\nforeach j one two\n\n" + statement("SELECT '\${j}'") +
-            "endloop\n\nendloop\n\n" + statement("SELECT 'tail'")
+    @Test
+    fun correctlyNestedLoopsAndTheirTailRemainRunnable() {
+        val text =
+            "loop i 0 1\n\nforeach j one two\n\n" +
+                statement("SELECT '\${j}'") +
+                "endloop\n\nendloop\n\n" +
+                statement("SELECT 'tail'")
         val file = parse(text)
         assertThat(flattened(file.records).filterIsInstance<SltUnsupported>()).isEmpty()
-        assertThat(SltExpander.expand(file, "duckdb").map { it.sql }).containsExactly("SELECT 'one'", "SELECT 'two'", "SELECT 'tail'")
+        assertThat(SltExpander.expand(file, "duckdb").map { it.sql })
+            .containsExactly("SELECT 'one'", "SELECT 'two'", "SELECT 'tail'")
     }
 
-    @Test fun closedLoopsKeepTheirSourceLineAndFollowingRecords() {
-        val file = parse("# header\n\nforeach i one\n\n" + statement("SELECT 1") + "endloop\n\n" + statement("SELECT 2"))
+    @Test
+    fun closedLoopsKeepTheirSourceLineAndFollowingRecords() {
+        val file =
+            parse("# header\n\nforeach i one\n\n" + statement("SELECT 1") + "endloop\n\n" + statement("SELECT 2"))
         val loop = file.records.first() as SltLoop
         assertThat(loop.line).isEqualTo(3)
         assertThat(loop.body.single().line).isEqualTo(5)
@@ -106,8 +113,15 @@ internal class TestSltLoopTermination {
         }
     }
 
-    @Test fun ignoredLoopHeadersInsideModeSkipDoNotCreateOpenScopes() {
-        val file = parse("mode skip\n\nloop i 0 1\n\n" + statement("SELECT 'ignored'") + "mode unskip\n\n" + statement("SELECT 'tail'"))
+    @Test
+    fun ignoredLoopHeadersInsideModeSkipDoNotCreateOpenScopes() {
+        val file =
+            parse(
+                "mode skip\n\nloop i 0 1\n\n" +
+                    statement("SELECT 'ignored'") +
+                    "mode unskip\n\n" +
+                    statement("SELECT 'tail'")
+            )
         assertThat(file.records).singleElement().isInstanceOf(SltStatement::class.java)
         assertThat(SltExpander.expand(file, "duckdb").map { it.sql }).containsExactly("SELECT 'tail'")
     }

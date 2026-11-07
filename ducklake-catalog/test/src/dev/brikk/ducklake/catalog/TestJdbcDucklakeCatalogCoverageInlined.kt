@@ -25,17 +25,7 @@ import java.nio.file.Path
 import java.sql.Connection
 import java.sql.DriverManager
 
-/**
- * Behaviour tests for the inlined-data [DucklakeCatalog] methods that had no coverage
- * (dev-docs/archive/TODO-rectify-from-eval.md Q-5): [DucklakeCatalog.hasInlinedDeletes],
- * [DucklakeCatalog.getInlinedFileDeletesBetween], [DucklakeCatalog.readInlinedBeginSnapshots] and
- * [DucklakeCatalog.flushInlinedData].
- *
- * Stock DuckDB (default `data_inlining_row_limit`) produces the inlined rows and inlined deletes by
- * writing small INSERTs / DELETEs into the same PostgreSQL catalog; DuckDB's own change feed
- * (`ducklake_table_insertions` / `ducklake_table_deletions`) and `rowid` are the oracle for what the
- * library reads back, and for what it leaves behind after a flush.
- */
+/** Native row IDs and change feeds are the oracle for inline history, deletes and flushes. */
 class TestJdbcDucklakeCatalogCoverageInlined {
     companion object {
         private const val SCHEMA = "test_schema"
@@ -45,7 +35,6 @@ class TestJdbcDucklakeCatalogCoverageInlined {
         private lateinit var isolated: JdbcDucklakeCatalogTestDataGenerator.IsolatedCatalog
         private lateinit var catalog: JdbcDucklakeCatalog
 
-        /** Built once per class (JUnit instantiates the class per test method). */
         private var history: InlinedHistory? = null
 
         @BeforeAll
@@ -71,8 +60,6 @@ class TestJdbcDucklakeCatalogCoverageInlined {
         }
     }
 
-    // ---------------------------------------------------------------- plumbing
-
     private fun <T> withDuckDb(block: (Connection) -> T): T =
         NativeDucklake(isolated.duckDbAttachUri, isolated.dataDir.toAbsolutePath()).withConnection(block = block)
 
@@ -82,12 +69,13 @@ class TestJdbcDucklakeCatalogCoverageInlined {
 
     private fun duckColumn(sql: String): List<String?> = duck(sql).map { it[0] }
 
-    private fun duckExec(vararg sql: String) = withDuckDb { c -> c.createStatement().use { st -> sql.forEach { st.execute(it) } } }
+    private fun duckExec(vararg sql: String) = withDuckDb { c ->
+        c.createStatement().use { st -> sql.forEach { st.execute(it) } }
+    }
 
     private fun pg(sql: String): List<List<String?>> =
         DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { it.rows(sql) }
 
-    /** Catalog-less DuckDB for reading / writing Parquet files. */
     private fun scratch(sql: String): List<List<String?>> =
         DriverManager.getConnection("jdbc:duckdb:").use { it.rows(sql) }
 
@@ -99,8 +87,6 @@ class TestJdbcDucklakeCatalogCoverageInlined {
         val schema = catalog.listSchemas(catalog.currentSnapshotId).single { it.schemaId == t.schemaId }
         return Files.createDirectories(isolated.dataDir.toAbsolutePath().resolve(schema.path).resolve(t.path))
     }
-
-    // ---------------------------------------------------------------- inlined history fixture
 
     /**
      * `inl` (id, v): 1..4 flushed into one Parquet file at [flushed]; `DELETE id = 1` (inlined delete) at
@@ -148,11 +134,44 @@ class TestJdbcDucklakeCatalogCoverageInlined {
     }
 
     private fun taggedDeleteFile(dir: Path, name: String, dataPath: Path, positions: Map<Long, Long>): Long {
-        val rows = positions.entries.joinToString(" UNION ALL ") { (pos, snap) ->
-            "SELECT ${q(dataPath.toString())} AS file_path, $pos::BIGINT AS pos, $snap::BIGINT AS _ducklake_internal_snapshot_id"
-        }
+        val rows =
+            positions.entries.joinToString(" UNION ALL ") { (pos, snap) ->
+                ("SELECT ${q(dataPath.toString())} AS file_path, $pos::BIGINT AS pos, " +
+                    "$snap::BIGINT AS _ducklake_internal_snapshot_id")
+            }
         scratch("COPY (SELECT * FROM ($rows) ORDER BY pos) TO ${q(dir.resolve(name).toString())} (FORMAT PARQUET)")
         return Files.size(dir.resolve(name))
+    }
+
+    private fun commitPriorDeletes(
+        t: DucklakeTable,
+        dataFile: DucklakeDataFile,
+        dir: Path,
+        ids: List<Long>,
+        inlineSnapshot: Long,
+    ): Map<Long, Long> {
+        val committed = inlineSnapshot + 1
+        val dataPath = dir.resolve(dataFile.path)
+        val oldDeletes = (5L..15L).associate { ids.indexOf(it).toLong() to committed }
+        val oldSize = taggedDeleteFile(dir, "prior.parquet", dataPath, oldDeletes)
+        catalog.commitDelete(
+            t.tableId,
+            listOf(
+                DucklakeDeleteFragment(
+                    dataFile.dataFileId,
+                    "prior.parquet",
+                    11,
+                    oldSize,
+                    0,
+                    11,
+                    "parquet",
+                    committed,
+                    committed,
+                )
+            ),
+            inlineSnapshot,
+        )
+        return oldDeletes
     }
 
     @Test
@@ -170,29 +189,46 @@ class TestJdbcDucklakeCatalogCoverageInlined {
         duckExec("DELETE FROM lake.$SCHEMA.flush_merge WHERE id < 5")
         val inlineSnapshot = catalog.currentSnapshotId
         val committed = inlineSnapshot + 1
-        val oldDeletes = (5L..15L).associate { ids.indexOf(it).toLong() to committed }
-        val oldSize = taggedDeleteFile(dir, "prior.parquet", dataPath, oldDeletes)
-        catalog.commitDelete(t.tableId, listOf(DucklakeDeleteFragment(
-            dataFile.dataFileId, "prior.parquet", 11, oldSize, 0, 11, "parquet", committed, committed,
-        )), inlineSnapshot)
+        val oldDeletes = commitPriorDeletes(t, dataFile, dir, ids, inlineSnapshot)
         val mergedDeletes = oldDeletes + (0L..4L).associate { ids.indexOf(it).toLong() to inlineSnapshot }
         val size = taggedDeleteFile(dir, "merged.parquet", dataPath, mergedDeletes)
-        catalog.flushInlinedDataWithSnapshots(t.tableId, emptyList(), listOf(DucklakeDeleteFragment(
-            dataFile.dataFileId, "merged.parquet", 16, size, 0, 5, "parquet", inlineSnapshot, committed,
-        )), committed)
-        assertThat(pg("SELECT count(*) FROM ducklake_delete_file WHERE table_id = ${t.tableId} AND end_snapshot IS NULL"))
+        catalog.flushInlinedDataWithSnapshots(
+            t.tableId,
+            emptyList(),
+            listOf(
+                DucklakeDeleteFragment(
+                    dataFile.dataFileId,
+                    "merged.parquet",
+                    16,
+                    size,
+                    0,
+                    5,
+                    "parquet",
+                    inlineSnapshot,
+                    committed,
+                )
+            ),
+            committed,
+        )
+        assertThat(
+                pg(
+                    ("SELECT count(*) FROM ducklake_delete_file WHERE table_id = ${t.tableId} AND " +
+                        "end_snapshot IS NULL")
+                )
+            )
             .containsExactly(listOf("1"))
         assertThat(catalog.getInlinedDeletes(t.tableId, catalog.currentSnapshotId)).isEmpty()
         assertThat(catalog.getLiveRowCount(t.tableId, catalog.currentSnapshotId)).isEqualTo(4L)
-        assertThat(duckColumn("SELECT id FROM lake.$SCHEMA.flush_merge ORDER BY id")).containsExactly("16", "17", "18", "19")
-        assertThat(duckColumn("SELECT count(*) FROM lake.$SCHEMA.flush_merge AT (VERSION => $inlineSnapshot)")).containsExactly("15")
+        assertThat(duckColumn("SELECT id FROM lake.$SCHEMA.flush_merge ORDER BY id"))
+            .containsExactly("16", "17", "18", "19")
+        assertThat(duckColumn(("SELECT count(*) FROM lake.$SCHEMA.flush_merge AT (VERSION => " + "$inlineSnapshot)")))
+            .containsExactly("15")
         assertThat(duckColumn("SELECT id FROM lake.$SCHEMA.flush_merge AT (VERSION => $committed) ORDER BY id"))
             .containsExactly("16", "17", "18", "19")
-        assertThat(pg("SELECT path FROM ducklake_files_scheduled_for_deletion").map { it[0]!! })
-            .anyMatch { it.endsWith("prior.parquet") }
+        assertThat(pg("SELECT path FROM ducklake_files_scheduled_for_deletion").map { it[0]!! }).anyMatch {
+            it.endsWith("prior.parquet")
+        }
     }
-
-    // ---------------------------------------------------------------- hasInlinedDeletes / getInlinedFileDeletesBetween
 
     @Test
     fun repeatedUpdatesAndDeleteKeepPhysicalDeletionPositionsAcrossNativeFlush() {
@@ -208,14 +244,21 @@ class TestJdbcDucklakeCatalogCoverageInlined {
         val deleted = catalog.currentSnapshotId
         val t = table("repeated")
         val sv = catalog.getInlinedDataInfos(t.tableId, deleted).single().schemaVersion
-        val before = pg("SELECT row_id, v, begin_snapshot, end_snapshot FROM ducklake_inlined_data_${t.tableId}_$sv ORDER BY row_id, begin_snapshot")
+        val before =
+            pg(
+                ("SELECT row_id, v, begin_snapshot, end_snapshot FROM " +
+                    "ducklake_inlined_data_${t.tableId}_$sv ORDER BY row_id, begin_snapshot")
+            )
         assertThat(before.map { it[0] }.distinct()).hasSize(2)
         assertThat(before).hasSize(5)
 
         duckExec("CALL ducklake_flush_inlined_data('lake', schema_name => '$SCHEMA', table_name => 'repeated')")
         val file = catalog.getDataFiles(t.tableId, catalog.currentSnapshotId).single()
         val dir = tableDir(t)
-        val versions = scratch("SELECT v, _ducklake_internal_row_id FROM read_parquet(${q(dir.resolve(file.path).toString())})")
+        val versions =
+            scratch(
+                ("SELECT v, _ducklake_internal_row_id FROM read_parquet(" + "${q(dir.resolve(file.path).toString())})")
+            )
         assertThat(versions).hasSize(5)
         assertThat(versions.map { it[1] }.distinct()).hasSize(2)
 
@@ -224,12 +267,19 @@ class TestJdbcDucklakeCatalogCoverageInlined {
         val feed = catalog.getDeletionsBetween(t.tableId, inserted + 1, deleted).filter { !it.fullFileDelete }
         assertThat(feed).hasSize(1)
         val deletePath = dir.resolve(requireNotNull(feed.single().currentDeletePath))
-        val positionalDeletes = scratch("SELECT pos, _ducklake_internal_snapshot_id FROM read_parquet(${q(deletePath.toString())}) ORDER BY pos")
+        val positionalDeletes =
+            scratch(
+                ("SELECT pos, _ducklake_internal_snapshot_id FROM read_parquet(" +
+                    "${q(deletePath.toString())}) ORDER BY pos")
+            )
         val observed = positionalDeletes.map { (pos, snap) -> listOf(snap, versions[pos!!.toInt()][0]) }
-        assertThat(observed).containsExactlyInAnyOrder(
-            listOf((inserted + 1).toString(), "a"), listOf((inserted + 2).toString(), "x"),
-            listOf((inserted + 3).toString(), "b"), listOf(deleted.toString(), "c"),
-        )
+        assertThat(observed)
+            .containsExactlyInAnyOrder(
+                listOf((inserted + 1).toString(), "a"),
+                listOf((inserted + 2).toString(), "x"),
+                listOf((inserted + 3).toString(), "b"),
+                listOf(deleted.toString(), "c"),
+            )
         for (snapshot in inserted + 1..deleted) {
             assertThat(catalog.getDeletionsBetween(t.tableId, snapshot, snapshot).filter { !it.fullFileDelete })
                 .`as`("a back-dated delete file with NULL partial_max must still be a candidate at $snapshot")
@@ -246,7 +296,12 @@ class TestJdbcDucklakeCatalogCoverageInlined {
         assertThat(catalog.hasInlinedDeletes(h.tableId, h.flushed)).`as`("before the first inlined DELETE").isFalse()
         assertThat(catalog.hasInlinedDeletes(h.tableId, h.del1)).isTrue()
         assertThat(catalog.hasInlinedDeletes(h.tableId, h.del3)).isTrue()
-        assertThat(pg("SELECT count(*) FROM information_schema.tables WHERE table_name = 'ducklake_inlined_delete_${h.tableId}'"))
+        assertThat(
+                pg(
+                    ("SELECT count(*) FROM information_schema.tables WHERE table_name = " +
+                        "'ducklake_inlined_delete_${h.tableId}'")
+                )
+            )
             .containsExactly(listOf("1"))
 
         // A table DuckDB never inline-deleted from has no ducklake_inlined_delete_<t> table at all.
@@ -259,7 +314,12 @@ class TestJdbcDucklakeCatalogCoverageInlined {
         assertThat(catalog.hasInlinedDeletes(noDel.tableId, catalog.currentSnapshotId))
             .`as`("deleting an INLINED row end-snapshots it; it is not an inlined file-delete")
             .isFalse()
-        assertThat(pg("SELECT count(*) FROM information_schema.tables WHERE table_name = 'ducklake_inlined_delete_${noDel.tableId}'"))
+        assertThat(
+                pg(
+                    ("SELECT count(*) FROM information_schema.tables WHERE table_name = " +
+                        "'ducklake_inlined_delete_${noDel.tableId}'")
+                )
+            )
             .containsExactly(listOf("0"))
         assertThat(catalog.getInlinedFileDeletesBetween(noDel.tableId, 0, catalog.currentSnapshotId)).isEmpty()
     }
@@ -284,18 +344,26 @@ class TestJdbcDucklakeCatalogCoverageInlined {
         assertThat(catalog.getInlinedFileDeletesBetween(h.tableId, h.ins2, h.ins2)).isEmpty()
         assertThat(catalog.getInlinedFileDeletesBetween(h.tableId, h.del3, h.del3)).isEmpty()
         assertThat(catalog.getInlinedFileDeletesBetween(h.tableId, h.del3 + 1, h.del3 + 5)).isEmpty()
-        assertThat(catalog.getInlinedDeletes(h.tableId, h.del3)).`as`("consistent with the cumulative view")
+        assertThat(catalog.getInlinedDeletes(h.tableId, h.del3))
+            .`as`("consistent with the cumulative view")
             .containsExactly(java.util.Map.entry(h.file.dataFileId, setOf(pos1, pos3)))
         // getDataFilesByIds is the companion read for resolving those positions to a file.
         assertThat(catalog.getDataFilesByIds(h.tableId, setOf(h.file.dataFileId)).single().path).isEqualTo(h.file.path)
 
-        // Oracle: DuckDB's own change feed reports exactly those rows as deleted at those snapshots.
-        assertThat(duckColumn("SELECT id FROM ducklake_table_deletions('lake', '$SCHEMA', 'inl', ${h.del1}, ${h.del1})")).containsExactly("1")
-        assertThat(duckColumn("SELECT id FROM ducklake_table_deletions('lake', '$SCHEMA', 'inl', ${h.del2}, ${h.del2})")).containsExactly("3")
+        assertThat(
+                duckColumn(
+                    ("SELECT id FROM ducklake_table_deletions('lake', '$SCHEMA', 'inl', " + "${h.del1}, ${h.del1})")
+                )
+            )
+            .containsExactly("1")
+        assertThat(
+                duckColumn(
+                    ("SELECT id FROM ducklake_table_deletions('lake', '$SCHEMA', 'inl', " + "${h.del2}, ${h.del2})")
+                )
+            )
+            .containsExactly("3")
         assertThat(duckColumn("SELECT id FROM lake.$SCHEMA.inl ORDER BY id")).containsExactly("2", "4", "5", "7")
     }
-
-    // ---------------------------------------------------------------- readInlinedBeginSnapshots
 
     @Test
     fun inlinedBeginSnapshotsAlignWithRowsAndRowIdsAndDuckDbInsertions() {
@@ -309,39 +377,72 @@ class TestJdbcDucklakeCatalogCoverageInlined {
         assertThat(rows.map { it[idIndex] }).`as`("live inlined rows: 5 (6 was deleted) and 7").containsExactly(5, 7)
         assertThat(begins).`as`("each row's own insert snapshot, in row_id order").containsExactly(h.ins2, h.ins3)
         assertThat(rowIds).hasSameSizeAs(begins).isSorted()
-        assertThat(rowIds.first()).`as`("row ids continue after the 4 file rows").isEqualTo(requireNotNull(h.file.rowIdStart) + h.file.recordCount)
+        assertThat(rowIds.first())
+            .`as`("row ids continue after the 4 file rows")
+            .isEqualTo(requireNotNull(h.file.rowIdStart) + h.file.recordCount)
 
         assertThat(catalog.readInlinedBeginSnapshots(h.tableId, h.schemaVersion, h.ins3))
             .`as`("before 6 was deleted: three live rows")
             .containsExactly(h.ins2, h.ins2, h.ins3)
-        assertThat(catalog.readInlinedBeginSnapshots(h.tableId, h.schemaVersion, h.ins2)).containsExactly(h.ins2, h.ins2)
-        assertThat(catalog.readInlinedBeginSnapshots(h.tableId, h.schemaVersion, h.flushed)).`as`("no inlined row live yet").isEmpty()
-        assertThat(catalog.readInlinedBeginSnapshots(h.tableId, h.schemaVersion + 99, h.del3)).`as`("absent inlined table").isEmpty()
-        assertThat(begins).isEqualTo(
-            pg("SELECT begin_snapshot FROM ducklake_inlined_data_${h.tableId}_${h.schemaVersion} WHERE end_snapshot IS NULL ORDER BY row_id")
-                .map { it[0]!!.toLong() },
-        )
+        assertThat(catalog.readInlinedBeginSnapshots(h.tableId, h.schemaVersion, h.ins2))
+            .containsExactly(h.ins2, h.ins2)
+        assertThat(catalog.readInlinedBeginSnapshots(h.tableId, h.schemaVersion, h.flushed))
+            .`as`("no inlined row live yet")
+            .isEmpty()
+        assertThat(catalog.readInlinedBeginSnapshots(h.tableId, h.schemaVersion + 99, h.del3))
+            .`as`("absent inlined table")
+            .isEmpty()
+        assertThat(begins)
+            .isEqualTo(
+                pg(
+                        ("SELECT begin_snapshot FROM ducklake_inlined_data_${h.tableId}_" +
+                            "${h.schemaVersion} WHERE end_snapshot IS NULL ORDER BY row_id")
+                    )
+                    .map { it[0]!!.toLong() }
+            )
 
-        // Oracle: DuckDB attributes the same rows to the same insert snapshots.
-        assertThat(duckColumn("SELECT id FROM ducklake_table_insertions('lake', '$SCHEMA', 'inl', ${h.ins2}, ${h.ins2}) ORDER BY id"))
+        assertThat(
+                duckColumn(
+                    ("SELECT id FROM ducklake_table_insertions('lake', '$SCHEMA', 'inl', " +
+                        "${h.ins2}, ${h.ins2}) ORDER BY id")
+                )
+            )
             .containsExactly("5", "6")
-        assertThat(duckColumn("SELECT id FROM ducklake_table_insertions('lake', '$SCHEMA', 'inl', ${h.ins3}, ${h.ins3})"))
+        assertThat(
+                duckColumn(
+                    ("SELECT id FROM ducklake_table_insertions('lake', '$SCHEMA', 'inl', " + "${h.ins3}, ${h.ins3})")
+                )
+            )
             .containsExactly("7")
-        assertThat(duckColumn("SELECT rowid FROM lake.$SCHEMA.inl WHERE id IN (5, 7) ORDER BY id").map { it!!.toLong() })
+        assertThat(
+                duckColumn("SELECT rowid FROM lake.$SCHEMA.inl WHERE id IN (5, 7) ORDER BY id").map { it!!.toLong() }
+            )
             .`as`("DuckDB's rowid for the inlined rows is the catalog row_id")
             .isEqualTo(rowIds)
     }
 
-    // ---------------------------------------------------------------- flushInlinedData
-
-    /** Writes the live inlined rows (with their original row ids embedded) to `<dir>/flushed.parquet`; returns its size. */
-    private fun writeFlushFile(dir: Path, rows: List<List<Any?>>, rowIds: List<Long>, cols: Map<String, DucklakeColumn>): Long {
-        val select = rows.indices.joinToString(" UNION ALL ") { i ->
-            "SELECT ${rows[i][0]}::INTEGER AS id, ${q(rows[i][1].toString())} AS v, ${rowIds[i]}::BIGINT AS _ducklake_internal_row_id"
-        }
-        val fieldIds = "{id: ${cols.getValue("id").columnId}, v: ${cols.getValue("v").columnId}, _ducklake_internal_row_id: $ROW_ID_FIELD_ID}"
+    /**
+     * Writes the live inlined rows (with their original row ids embedded) to `<dir>/flushed.parquet`; returns its size.
+     */
+    private fun writeFlushFile(
+        dir: Path,
+        rows: List<List<Any?>>,
+        rowIds: List<Long>,
+        cols: Map<String, DucklakeColumn>,
+    ): Long {
+        val select =
+            rows.indices.joinToString(" UNION ALL ") { i ->
+                ("SELECT ${rows[i][0]}::INTEGER AS id, ${q(rows[i][1].toString())} AS v, " +
+                    "${rowIds[i]}::BIGINT AS _ducklake_internal_row_id")
+            }
+        val fieldIds =
+            ("{id: ${cols.getValue("id").columnId}, v: ${cols.getValue("v").columnId}, " +
+                "_ducklake_internal_row_id: $ROW_ID_FIELD_ID}")
         val target = dir.resolve("flushed.parquet")
-        scratch("COPY ($select ORDER BY _ducklake_internal_row_id) TO ${q(target.toString())} (FORMAT PARQUET, FIELD_IDS $fieldIds)")
+        scratch(
+            ("COPY ($select ORDER BY _ducklake_internal_row_id) TO " +
+                "${q(target.toString())} (FORMAT PARQUET, FIELD_IDS $fieldIds)")
+        )
         return Files.size(target)
     }
 
@@ -360,35 +461,51 @@ class TestJdbcDucklakeCatalogCoverageInlined {
         val rows = catalog.readInlinedDataDecoded(t.tableId, sv, inlined, cols.values.sortedBy { it.columnOrder })
         val rowIds = catalog.readInlinedRowIds(t.tableId, sv, inlined)
         assertThat(rows).hasSize(3)
-        val nextRowIdBefore = pg("SELECT next_row_id FROM ducklake_table_stats WHERE table_id = ${t.tableId}").single()[0]
+        val nextRowIdBefore =
+            pg(("SELECT next_row_id FROM ducklake_table_stats WHERE table_id = " + "${t.tableId}")).single()[0]
         val duckBefore = duck("SELECT id, v FROM lake.$SCHEMA.fl2 ORDER BY id")
 
         val dir = tableDir(t)
         val size = writeFlushFile(dir, rows, rowIds, cols)
-        val fragment = DucklakeWriteFragment(
-            "flushed.parquet", size, 0L, 3L,
-            listOf(
-                DucklakeFileColumnStats(cols.getValue("id").columnId, 24L, 3L, 0L, "10", "30", false),
-                DucklakeFileColumnStats(cols.getValue("v").columnId, 24L, 3L, 0L, "x", "z", false),
-            ),
-        )
+        val fragment =
+            DucklakeWriteFragment(
+                "flushed.parquet",
+                size,
+                0L,
+                3L,
+                listOf(
+                    DucklakeFileColumnStats(cols.getValue("id").columnId, 24L, 3L, 0L, "10", "30", false),
+                    DucklakeFileColumnStats(cols.getValue("v").columnId, 24L, 3L, 0L, "x", "z", false),
+                ),
+            )
         assertThatThrownBy { catalog.flushInlinedData(t.tableId, listOf(fragment), rowIds.min()) }
-            .isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining("readSnapshotId")
+            .isInstanceOf(DucklakeInvalidOperationException::class.java)
+            .hasMessageContaining("readSnapshotId")
         assertThat(catalog.currentSnapshotId).isEqualTo(inlined)
         assertThat(catalog.getDataFiles(t.tableId, inlined)).isEmpty()
         assertThat(catalog.getInlinedDataInfos(t.tableId, inlined).single().hasLiveRows).isTrue()
         assertThat(catalog.countInlinedRows(t.tableId, sv, inlined)).isEqualTo(3L)
-        assertThat(pg("SELECT DISTINCT end_snapshot FROM ducklake_inlined_data_${t.tableId}_$sv")).containsExactly(listOf(null))
+        assertThat(pg("SELECT DISTINCT end_snapshot FROM ducklake_inlined_data_${t.tableId}_$sv"))
+            .containsExactly(listOf(null))
         assertThat(catalog.getTableStats(t.tableId)!!.recordCount).isEqualTo(3L)
-        assertThat(pg("SELECT next_row_id FROM ducklake_table_stats WHERE table_id = ${t.tableId}").single()[0]).isEqualTo(nextRowIdBefore)
+        assertThat(pg(("SELECT next_row_id FROM ducklake_table_stats WHERE table_id = " + "${t.tableId}")).single()[0])
+            .isEqualTo(nextRowIdBefore)
         assertThat(catalog.getLiveRowCount(t.tableId, inlined)).isEqualTo(3L)
 
         // The private output was never registered; original inline rows and history remain intact.
         assertThat(duck("SELECT id, v FROM lake.$SCHEMA.fl2 ORDER BY id")).isEqualTo(duckBefore)
-        assertThat(duck("SELECT id, v FROM lake.$SCHEMA.fl2 AT (VERSION => $inlined) ORDER BY id")).isEqualTo(duckBefore)
-        assertThat(duckColumn("SELECT rowid FROM lake.$SCHEMA.fl2 ORDER BY rowid").map { it!!.toLong() }).isEqualTo(rowIds)
-        assertThat(duck("SELECT file_count, delete_file_count FROM ducklake_table_info('lake') WHERE table_name = 'fl2'"))
+        assertThat(duck("SELECT id, v FROM lake.$SCHEMA.fl2 AT (VERSION => $inlined) ORDER BY id"))
+            .isEqualTo(duckBefore)
+        assertThat(duckColumn("SELECT rowid FROM lake.$SCHEMA.fl2 ORDER BY rowid").map { it!!.toLong() })
+            .isEqualTo(rowIds)
+        assertThat(
+                duck(
+                    ("SELECT file_count, delete_file_count FROM ducklake_table_info('lake') " +
+                        "WHERE table_name = 'fl2'")
+                )
+            )
             .containsExactly(listOf("0", "0"))
-        assertThat(duckColumn("SELECT data_file FROM ducklake_list_files('lake', 'fl2', schema => '$SCHEMA')")).isEmpty()
+        assertThat(duckColumn(("SELECT data_file FROM ducklake_list_files('lake', 'fl2', schema => '" + "$SCHEMA')")))
+            .isEmpty()
     }
 }

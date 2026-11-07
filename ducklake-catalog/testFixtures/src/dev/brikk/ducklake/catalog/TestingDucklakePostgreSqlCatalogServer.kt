@@ -17,12 +17,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer
 import org.testcontainers.utility.DockerImageName
 import java.sql.DriverManager
 
-/**
- * Shared Testcontainer wrapper for the PostgreSQL-backed DuckLake catalog. Exposed via
- * `java-test-fixtures` so both `ducklake-catalog` and `trino-ducklake`
- * test suites use the same container image, credentials, and JDBC URL shape — drift in
- * one used to silently leave the other stale.
- */
+/** Catalog and connector tests share one PostgreSQL image, credential convention and JDBC URL shape. */
 class TestingDucklakePostgreSqlCatalogServer : AutoCloseable {
 
     private val container: PostgreSQLContainer = PostgreSQLContainer(DockerImageName.parse(IMAGE))
@@ -42,8 +37,7 @@ class TestingDucklakePostgreSqlCatalogServer : AutoCloseable {
     fun getJdbcUrl(): String = container.jdbcUrl
 
     fun getJdbcUrl(databaseName: String): String {
-        // Testcontainers JDBC URL format: jdbc:postgresql://host:port/database
-        // Replace the default database name with the requested one
+
         return container.jdbcUrl.replace("/$DEFAULT_DATABASE", "/$databaseName")
     }
 
@@ -61,10 +55,6 @@ class TestingDucklakePostgreSqlCatalogServer : AutoCloseable {
             " password=" + PASSWORD
     }
 
-    /**
-     * Creates a new database in the PostgreSQL container.
-     * Used for test isolation — each test class gets its own database.
-     */
     @Throws(Exception::class)
     fun createDatabase(databaseName: String) {
         DriverManager.getConnection(getJdbcUrl(), USER, PASSWORD).use { connection ->

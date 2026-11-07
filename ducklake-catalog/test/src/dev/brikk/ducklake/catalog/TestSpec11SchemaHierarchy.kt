@@ -22,7 +22,10 @@ import java.time.OffsetDateTime
 
 class TestSpec11SchemaHierarchy {
     private fun schema(id: Long, name: String, parent: Long? = null, path: String? = null): DucklakeSchemaMetadata =
-        DucklakeSchemaMetadata(DucklakeSchema(id, UUID(0, id), 0, null, name, path, if (path == null) null else true), parent)
+        DucklakeSchemaMetadata(
+            DucklakeSchema(id, UUID(0, id), 0, null, name, path, if (path == null) null else true),
+            parent,
+        )
 
     @Test
     fun stableIdsSeparateSameNamesLiteralDotsQuotesAndAsciiCase() {
@@ -39,10 +42,17 @@ class TestSpec11SchemaHierarchy {
 
     @Test
     fun missingParentsCyclesDuplicateIdsAndAmbiguousSiblingsFail() {
-        for (rows in listOf(listOf(schema(1, "x", 99)), listOf(schema(1, "x", 1)),
-            listOf(schema(1, "x", 2), schema(2, "y", 1)), listOf(schema(1, "x"), schema(1, "y")),
-            listOf(schema(1, "x"), schema(2, "X")), listOf(schema(1, "p"), schema(2, "x", 1), schema(3, "X", 1)))) {
-            assertThatThrownBy { Spec11SchemaHierarchy(rows, null) }.isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        for (rows in
+            listOf(
+                listOf(schema(1, "x", 99)),
+                listOf(schema(1, "x", 1)),
+                listOf(schema(1, "x", 2), schema(2, "y", 1)),
+                listOf(schema(1, "x"), schema(1, "y")),
+                listOf(schema(1, "x"), schema(2, "X")),
+                listOf(schema(1, "p"), schema(2, "x", 1), schema(3, "X", 1)),
+            )) {
+            assertThatThrownBy { Spec11SchemaHierarchy(rows, null) }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
         }
     }
 
@@ -63,17 +73,20 @@ class TestSpec11SchemaHierarchy {
         assertThat(path("file", true, null)).isNull()
         assertThat(path("x", true, "base")).isEqualTo("basex") // Stored directory separators are not fabricated.
         assertThatThrownBy { path("x", null, "base/") }.isInstanceOf(DucklakeCatalogCorruptionException::class.java)
-        assertThatThrownBy { path("x".repeat(16384), true, "root/") }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+        assertThatThrownBy { path("x".repeat(16384), true, "root/") }
+            .isInstanceOf(DucklakeInvalidOperationException::class.java)
         assertThat(Spec11SchemaHierarchy.decodedPath("Ä//%2f".toByteArray(Charsets.UTF_8))).isEqualTo("Ä//%2f")
         assertThatThrownBy { Spec11SchemaHierarchy.decodedPath(byteArrayOf(0xff.toByte())) }
-            .isInstanceOf(DucklakeCatalogCorruptionException::class.java).hasMessageContaining("invalid UTF-8")
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            .hasMessageContaining("invalid UTF-8")
     }
 
     @Test
     fun graphAndNameBudgetsFailWithoutRecursingOnTheJvmStack() {
         fun chain(size: Int) = (1..size).map { schema(it.toLong(), "n$it", if (it == 1) null else it - 1L) }
         assertThat(Spec11SchemaHierarchy(chain(64), null).get(64)!!.schemaIds).hasSize(64)
-        assertThatThrownBy { Spec11SchemaHierarchy(chain(65), null) }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+        assertThatThrownBy { Spec11SchemaHierarchy(chain(65), null) }
+            .isInstanceOf(DucklakeInvalidOperationException::class.java)
         assertThatThrownBy { Spec11SchemaHierarchy((0..4096).map { schema(it.toLong(), "s$it") }, null) }
             .isInstanceOf(DucklakeInvalidOperationException::class.java)
         val graph = Spec11SchemaHierarchy(listOf(schema(1, "root")), null)
@@ -86,9 +99,12 @@ class TestSpec11SchemaHierarchy {
     fun qualifiedSchemaJsonPreservesIdentityComponentsAndUnknownPath() {
         val value = Spec11SchemaHierarchy(listOf(schema(1, "a.b")), null).get(1)!!
         val codec = JsonCodecFactory().jsonCodec(DucklakeQualifiedSchema::class.java)
-        assertThat(codec.toJson(value)).isEqualTo(
-            """{"metadata":{"schema":{"schemaId":1,"schemaUuid":"00000000-0000-0000-0000-000000000001","beginSnapshot":0,"schemaName":"a.b"},""" +
-                """"parentSchemaId":null},"schemaIds":[1],"names":["a.b"],"dataPath":null}""")
+        assertThat(codec.toJson(value))
+            .isEqualTo(
+                """{"metadata":{"schema":{"schemaId":1,""" +
+                    """"schemaUuid":"00000000-0000-0000-0000-000000000001","beginSnapshot":0,"schemaName":"a.b"},""" +
+                    """"parentSchemaId":null},"schemaIds":[1],"names":["a.b"],"dataPath":null}"""
+            )
         assertThat(codec.fromJson(codec.toJsonBytes(value))).isEqualTo(value)
     }
 
@@ -105,15 +121,29 @@ class TestSpec11SchemaHierarchy {
 
     @Test
     fun scheduledFileJsonRetainsQueueIdentityAndInstant() {
-        val value = DucklakeResolvedScheduledFile(1, "queue.parquet", true, OffsetDateTime.parse("2000-01-01T00:00:00Z"), "s3://b/queue.parquet")
+        val value =
+            DucklakeResolvedScheduledFile(
+                1,
+                "queue.parquet",
+                true,
+                OffsetDateTime.parse("2000-01-01T00:00:00Z"),
+                "s3://b/queue.parquet",
+            )
         val codec = JsonCodecFactory().jsonCodec(DucklakeResolvedScheduledFile::class.java)
         assertThat(codec.fromJson(codec.toJsonBytes(value))).isEqualTo(value)
-        assertThat(codec.toJson(value)).contains("\"dataFileId\":1", "\"pathIsRelative\":true", "\"path\":\"queue.parquet\"",
-            "\"resolvedPath\":\"s3://b/queue.parquet\"")
+        assertThat(codec.toJson(value))
+            .contains(
+                "\"dataFileId\":1",
+                "\"pathIsRelative\":true",
+                "\"path\":\"queue.parquet\"",
+                "\"resolvedPath\":\"s3://b/queue.parquet\"",
+            )
         val reference = DucklakeScheduledPathReference(DucklakeScheduledPathCursor(1, "A//%2f", true), "s3://b/A//%2f")
         val paths = JsonCodecFactory().jsonCodec(DucklakeScheduledPathReference::class.java)
-        assertThat(paths.toJson(reference)).isEqualTo(
-            """{"cursor":{"dataFileId":1,"path":"A//%2f","pathIsRelative":true},"resolvedPath":"s3://b/A//%2f"}""")
+        assertThat(paths.toJson(reference))
+            .isEqualTo(
+                """{"cursor":{"dataFileId":1,"path":"A//%2f","pathIsRelative":true},"resolvedPath":"s3://b/A//%2f"}"""
+            )
         assertThat(paths.fromJson(paths.toJsonBytes(reference))).isEqualTo(reference)
     }
 }

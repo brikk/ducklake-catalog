@@ -4,7 +4,7 @@ import dev.brikk.ducklake.slt.SltParser
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 
-/** Real oracle attachment SQL; the control adapter records only dispatch/gating, not engine correctness. */
+/** Real oracle attachment SQL; the control adapter records only dispatch/eligibility, not engine correctness. */
 internal class TestReplayAttachmentTransitions {
     private val query = "query I\nSELECT 1\n----\n1\n\n"
 
@@ -17,7 +17,13 @@ internal class TestReplayAttachmentTransitions {
         override fun close() = Unit
     }
 
-    private fun attach(target: String, alias: String = "lake", extra: String = "", modifier: String = "", data: Boolean = true): String {
+    private fun attach(
+        target: String,
+        alias: String = "lake",
+        extra: String = "",
+        modifier: String = "",
+        data: Boolean = true,
+    ): String {
         val path = if (data) "DATA_PATH '{TEST_DIR}/$target-data', " else ""
         return "ATTACH $modifier 'ducklake:{TEST_DIR}/$target.db' AS $alias " +
             "(${path}DUCKLAKE_VERSION '1.0', AUTOMATIC_MIGRATION FALSE$extra)"
@@ -92,19 +98,36 @@ internal class TestReplayAttachmentTransitions {
         assertThat(coverage.mirrorSkipReasons).containsExactlyEntriesOf(mapOf("detached" to 1))
     }
 
-    @Test fun ordinaryDetachReattachReusesTheRewriteAndSuccessfulDataPath() {
+    @Test
+    fun ordinaryDetachReattachReusesTheRewriteAndSuccessfulDataPath() {
         val engine = Engine()
         var rewrites = 0
-        val driver = ReplayDriver(engine, metadataRewriter = { original ->
-            rewrites++
-            original.replace(".db", "-rewritten.db")
-        })
-        val result = driver.replay(file(statement(attach("a")) + query + statement("DETACH lake") + query +
-            statement(attach("a", "other", data = false)) + query))
+        val driver =
+            ReplayDriver(
+                engine,
+                metadataRewriter = { original ->
+                    rewrites++
+                    original.replace(".db", "-rewritten.db")
+                },
+            )
+        val result =
+            driver.replay(
+                file(
+                    statement(attach("a")) +
+                        query +
+                        statement("DETACH lake") +
+                        query +
+                        statement(attach("a", "other", data = false)) +
+                        query
+                )
+            )
         assertThat(result.failed).isEmpty()
         assertThat(rewrites).isEqualTo(1)
         assertThat(engine.attachments.map { it.catalogAlias }).containsExactly("lake", "other")
-        assertThat(engine.attachments.map { it.metadataUri }.distinct()).singleElement().asString().endsWith("a-rewritten.db")
+        assertThat(engine.attachments.map { it.metadataUri }.distinct())
+            .singleElement()
+            .asString()
+            .endsWith("a-rewritten.db")
         assertThat(engine.attachments.map { it.dataPath }.distinct()).hasSize(1)
         assertThat(engine.attachments.first().dataPath).endsWith("a-data")
         assertThat(result.queryCoverage!!.mirrorPasses).isEqualTo(2)
@@ -170,9 +193,11 @@ internal class TestReplayAttachmentTransitions {
         assertThat(second.queryCoverage!!.mirrorSkipReasons).isEmpty()
     }
 
-    @Test fun anUnmirrorableSecondLakeStillDisablesSingleLakeMirroring() {
+    @Test
+    fun anUnmirrorableSecondLakeStillDisablesSingleLakeMirroring() {
         val engine = Engine()
-        val coverage = replay(engine, statement(attach("a")) + query + statement(attach("b", "other", data = false)) + query)
+        val coverage =
+            replay(engine, statement(attach("a")) + query + statement(attach("b", "other", data = false)) + query)
         assertThat(engine.attachments).hasSize(1)
         assertThat(coverage.mirrorPasses).isEqualTo(1)
         assertThat(coverage.mirrorSkipReasons).containsExactlyEntriesOf(mapOf("multiple-lakes" to 1))

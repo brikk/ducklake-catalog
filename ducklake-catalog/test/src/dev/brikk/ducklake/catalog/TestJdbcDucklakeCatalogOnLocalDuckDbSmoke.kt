@@ -21,24 +21,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.DriverManager
 
-/**
- * Coverage smoke for [JdbcDucklakeCatalog] against a local DuckDB
- * `.db` file. Exercises a representative slice of catalog CRUD —
- * schema and table create/list/drop — to validate that the same jOOQ DSL we
- * run against PostgreSQL round-trips correctly against DuckDB-as-catalog.
- *
- * This isolates local DuckDB SQL behavior from remote transport behavior. Native
- * Quack separately routes metadata queries through its wrapper and explicit server
- * transactions; it is not qualified merely by this local smoke test. See
- * `docs/COMPATIBILITY.md` for the maintained routes and their limits.
- *
- * Connection model: bootstrap the `.db` file via an in-process
- * DuckDB JDBC connection that ATTACHes it as a DuckLake catalog (creates the
- * `ducklake_*` metadata schema), then close. [JdbcDucklakeCatalog]
- * opens the same file directly with a plain `jdbc:duckdb:/path/to/lake.db`
- * URL — no DuckLake-on-X wrapper at runtime, so UPDATE/DELETE on metadata
- * rows hit regular base tables.
- */
+/** The local catalog opens initialized metadata as ordinary DuckDB tables, without a DuckLake runtime wrapper. */
 class TestJdbcDucklakeCatalogOnLocalDuckDbSmoke {
     companion object {
         private var fixture: TestingDucklakeLocalDuckDbCatalogFixture? = null
@@ -57,10 +40,6 @@ class TestJdbcDucklakeCatalogOnLocalDuckDbSmoke {
             dataDir = catalogDir.resolve("data")
             Files.createDirectories(dataDir)
 
-            // Bootstrap the .db file by ATTACHing it as a DuckLake catalog via an
-            // in-memory JDBC connection. This materialises the ducklake_* metadata
-            // schema inside lake.db. The connection is closed before the catalog
-            // pool opens the file directly.
             NativeDucklake(
                 "ducklake:${catalogFile.toAbsolutePath()}", dataDir.toAbsolutePath(), version = "1.0",
             ).withConnection { }
@@ -101,8 +80,6 @@ class TestJdbcDucklakeCatalogOnLocalDuckDbSmoke {
             .findFirst()
             .orElseThrow { AssertionError("schema not visible after createSchema") }
 
-        // Mix of types — exercise integer + varchar + boolean + date paths through
-        // the column-spec → ducklake_column insert codepath.
         val cols = listOf(
             TableColumnSpec.leaf("id", "int32", false),
             TableColumnSpec.leaf("name", "VARCHAR", true),
@@ -149,22 +126,37 @@ class TestJdbcDucklakeCatalogOnLocalDuckDbSmoke {
         catalog.createTable("main", "partial_scope", listOf(TableColumnSpec.leaf("id", "int32", true)), null, null)
         val tableId = catalog.getTable("main", "partial_scope", catalog.currentSnapshotId)!!.tableId
         val columnId = catalog.getTableColumns(tableId, catalog.currentSnapshotId).single().columnId
-        val fragment = DucklakeWriteFragment("source.parquet", 100L, 0L, 2L,
-            listOf(DucklakeFileColumnStats(columnId, 8L, 2L, 0L, "1", "2", false)))
+        val fragment =
+            DucklakeWriteFragment(
+                "source.parquet",
+                100L,
+                0L,
+                2L,
+                listOf(DucklakeFileColumnStats(columnId, 8L, 2L, 0L, "1", "2", false)),
+            )
         catalog.commitInsert(tableId, listOf(fragment))
         val before = catalog.currentSnapshotId
         val source = catalog.getDataFiles(tableId, before).single()
         DriverManager.getConnection("jdbc:duckdb:$catalogFile").use { connection ->
             connection.createStatement().use { statement ->
                 statement.execute("CREATE SCHEMA unrelated_partial")
-                statement.execute("CREATE TABLE unrelated_partial.ducklake_inlined_delete_$tableId " +
-                    "(file_id BIGINT, row_id BIGINT, begin_snapshot BIGINT)")
-                statement.execute("INSERT INTO unrelated_partial.ducklake_inlined_delete_$tableId VALUES (${source.dataFileId}, 0, $before)")
+                statement.execute(
+                    "CREATE TABLE unrelated_partial.ducklake_inlined_delete_$tableId " +
+                        "(file_id BIGINT, row_id BIGINT, begin_snapshot BIGINT)"
+                )
+                statement.execute(
+                    ("INSERT INTO unrelated_partial.ducklake_inlined_delete_$tableId VALUES (" +
+                        "${source.dataFileId}, 0, $before)")
+                )
             }
         }
 
-        catalog.rewriteDataFilesPartial(tableId, setOf(source.dataFileId),
-            listOf(PartialMergedFile(fragment.copy(path = "merged.parquet"), before, before)), before)
+        catalog.rewriteDataFilesPartial(
+            tableId,
+            setOf(source.dataFileId),
+            listOf(PartialMergedFile(fragment.copy(path = "merged.parquet"), before, before)),
+            before,
+        )
 
         assertThat(catalog.currentSnapshotId).isEqualTo(before + 1)
         assertThat(catalog.getDataFiles(tableId, before).single().path).isEqualTo("merged.parquet")

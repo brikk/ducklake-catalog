@@ -9,16 +9,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.DriverManager
 
-/**
- * Identity control: replays corpus files through the DuckDB oracle ONLY and
- * validates live results against the files' golden text. Green here means the
- * parser, templating, connection routing, and comparator are faithful — the
- * precondition for trusting any engine adapter comparison.
- *
- * Requires the `ducklake` extension to be installable (network on first run,
- * cached in ~/.duckdb afterwards); the whole class is assumption-skipped when
- * it isn't, mirroring the lance/vortex network-gating convention.
- */
+/** Corpus goldens validate the oracle before adapter comparisons; extension availability is a prerequisite. */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class TestIdentityControl {
 
@@ -29,14 +20,15 @@ class TestIdentityControl {
         )
 
     /**
-     * Per-file curated skips with reasons — the long-tail curation surface.
-     * Keep reasons precise; every entry is a candidate future fix.
+     * Per-file curated skips with reasons — the long-tail curation surface. Keep reasons precise; every entry is a
+     * candidate future fix.
      */
     private val skipList: Map<String, String> =
         mapOf(
             "add_files/add_files_json_without_extension.test" to
                 "official 2.0 binaries statically load JSON; unloaded-JSON precondition is unavailable. " +
-                    "TestShippingCorpusCapabilities preserves the original failure and verifies every remaining import check",
+                    ("TestShippingCorpusCapabilities preserves the original failure and " +
+                        "verifies every remaining import check")
         )
 
     companion object {

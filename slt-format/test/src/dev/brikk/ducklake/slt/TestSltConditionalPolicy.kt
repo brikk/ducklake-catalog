@@ -4,11 +4,12 @@ import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 
-/** H11: upstream CheckLoopCondition applies skip/only policy to every term, not the aggregate. */
+/** Upstream CheckLoopCondition applies skip/only policy to every term, not the aggregate. */
 internal class TestSltConditionalPolicy {
     private fun statement(sql: String) = "statement ok\n$sql\n\n"
     private fun loop(name: String, values: String, body: String) = "foreach $name $values\n\n${body}endloop\n\n"
-    private fun expand(text: String) = SltExpander.expand(SltParser.parse("condition-policy.test", text), "duckdb").map { it.sql }
+    private fun expand(text: String) =
+        SltExpander.expand(SltParser.parse("condition-policy.test", text), "duckdb").map { it.sql }
 
     @Test fun contradictorySkipTermsStillSkipWhenEitherTermMatches() {
         val text = loop("i", "0 1", "skipif i=0&&i=1\n" + statement("SELECT \${i}"))

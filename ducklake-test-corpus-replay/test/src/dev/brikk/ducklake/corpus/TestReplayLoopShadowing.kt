@@ -7,7 +7,7 @@ import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
 import java.nio.file.Path
 
-/** H13: source SQL, conditional lookup, golden paths, effects and mirror coverage use the right scopes. */
+/** Source SQL, conditional lookup, golden paths, effects and mirror coverage use the right scopes. */
 internal class TestReplayLoopShadowing {
     private fun statement(sql: String) = "statement ok\n$sql\n\n"
     private fun query(sql: String, expected: String, types: String = "I") = "query $types\n$sql\n----\n$expected\n\n"
@@ -50,11 +50,16 @@ internal class TestReplayLoopShadowing {
         assertThat(replay(loop("i", "outer", loop("i", "inner", body))).passed).isEqualTo(1)
     }
 
-    @Test fun leavingAnInnerFrameDoesNotLeakItIntoLaterStatementsOrLoops() {
-        val body = loop("i", "inner", statement("INSERT INTO audit VALUES('{i}')")) + statement("INSERT INTO audit VALUES('after:{i}')")
-        val text = statement("CREATE TABLE audit(v VARCHAR)") + loop("i", "outer", body) +
-            loop("i", "later", statement("INSERT INTO audit VALUES('{i}')")) +
-            query("SELECT v FROM audit ORDER BY rowid", "outer\nafter:outer\nlater", "T")
+    @Test
+    fun leavingAnInnerFrameDoesNotLeakItIntoLaterStatementsOrLoops() {
+        val body =
+            loop("i", "inner", statement("INSERT INTO audit VALUES('{i}')")) +
+                statement("INSERT INTO audit VALUES('after:{i}')")
+        val text =
+            statement("CREATE TABLE audit(v VARCHAR)") +
+                loop("i", "outer", body) +
+                loop("i", "later", statement("INSERT INTO audit VALUES('{i}')")) +
+                query("SELECT v FROM audit ORDER BY rowid", "outer\nafter:outer\nlater", "T")
         assertThat(replay(text).passed).isEqualTo(5)
     }
 
@@ -65,18 +70,32 @@ internal class TestReplayLoopShadowing {
         assertThat(replay(text).passed).isEqualTo(3)
     }
 
-    @Test fun mirrorReceivesOuterSqlOnlyAfterTheInnerConditionAllowsIt() {
+    @Test
+    fun mirrorReceivesOuterSqlOnlyAfterTheInnerConditionAllowsIt() {
         val calls = mutableListOf<String>()
-        val engine = object : ReplayReadEngine {
-            override val name = "shadow-control"
-            override fun connect(attachment: OracleAttachment) = Unit
-            override fun executeQuery(sql: String): List<List<String?>> { calls += sql; return listOf(listOf("outside")) }
-            override fun close() = Unit
-        }
-        val setup = statement("LOAD ducklake") + statement("ATTACH 'ducklake:{TEST_DIR}/meta.db' AS lake " +
-            "(DATA_PATH '{TEST_DIR}/data',DUCKLAKE_VERSION '1.0',AUTOMATIC_MIGRATION FALSE)")
+        val engine =
+            object : ReplayReadEngine {
+                override val name = "shadow-control"
+
+                override fun connect(attachment: OracleAttachment) = Unit
+
+                override fun executeQuery(sql: String): List<List<String?>> {
+                    calls += sql
+                    return listOf(listOf("outside"))
+                }
+
+                override fun close() = Unit
+            }
+        val setup =
+            statement("LOAD ducklake") +
+                statement(
+                    "ATTACH 'ducklake:{TEST_DIR}/meta.db' AS lake " +
+                        "(DATA_PATH '{TEST_DIR}/data',DUCKLAKE_VERSION '1.0',AUTOMATIC_MIGRATION FALSE)"
+                )
         val body = "onlyif i=inside\n" + query("SELECT '{i}'", "outside", "T")
-        val result = ReplayDriver(engine).replay(SltParser.parse("shadow-mirror.test", setup + loop("i", "outside", loop("i", "inside", body))))
+        val result =
+            ReplayDriver(engine)
+                .replay(SltParser.parse("shadow-mirror.test", setup + loop("i", "outside", loop("i", "inside", body))))
         assertThat(result.failed).isEmpty()
         assertThat(calls).containsExactly("SELECT 'outside'")
         assertThat(result.queryCoverage!!.oraclePasses).isEqualTo(1)
@@ -99,10 +118,15 @@ internal class TestReplayLoopShadowing {
         assertThat(replay(text).passed).isEqualTo(1)
     }
 
-    @Test fun ordinaryGoldenRowsAreStillNotLoopSubstituted() {
+    @Test
+    fun ordinaryGoldenRowsAreStillNotLoopSubstituted() {
         val body = query("SELECT {i}", "\${i}")
         val result = ReplayDriver().replay(SltParser.parse("shadow-golden.test", loop("i", "1", loop("i", "2", body))))
-        assertThat(result.failed).singleElement().extracting { it.reason }.asString().contains("expected [\${i}], got [1]")
+        assertThat(result.failed)
+            .singleElement()
+            .extracting { it.reason }
+            .asString()
+            .contains("expected [\${i}], got [1]")
         assertThat(result.passed).isZero()
     }
 }

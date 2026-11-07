@@ -21,20 +21,28 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.function.Supplier
 import javax.sql.DataSource
 
-/** Review R04: a session whose promised SQL-server isolation was not established never runs its action. */
+/** A session whose promised SQL-server isolation was not established never runs its action. */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 internal class TestReadSessionSetupFailures {
     private lateinit var server: TestingDucklakePostgreSqlCatalogServer
     private lateinit var root: Path
     private val names = AtomicInteger()
 
-    @BeforeAll fun start() {
-        root = Files.createTempDirectory(Path.of(System.getProperty("ducklake.testing.tmpdir", "/tmp/opencode")), "catalog-review-r04-")
+    @BeforeAll
+    fun start() {
+        root =
+            Files.createTempDirectory(
+                Path.of(System.getProperty("ducklake.testing.tmpdir", "/tmp/opencode")),
+                "catalog-review-r04-",
+            )
         server = TestingDucklakePostgreSqlCatalogServer()
         NativeDucklake(
-            server.getDuckDbAttachUri(), root, version = "1.0",
-            options = listOf("AUTOMATIC_MIGRATION FALSE"),
-        ).withConnection { }
+                server.getDuckDbAttachUri(),
+                root,
+                version = "1.0",
+                options = listOf("AUTOMATIC_MIGRATION FALSE"),
+            )
+            .withConnection {}
     }
 
     @AfterAll fun stop() {
@@ -112,36 +120,53 @@ internal class TestReadSessionSetupFailures {
         }
     }
 
-    @Test fun theNextSessionReestablishesIsolationAndNestingDoesNotRepeatSetup() {
-        open().use { reader -> open().use { writer ->
-            val fault = SQLException("controlled one-shot isolation fault", "08006")
-            Fault(reader, "setTransactionIsolation", fault).use { probe ->
-                assertThatThrownBy { reader.readSession(Supplier { error("callback must not run") }) }.isSameAs(fault)
-                probe.assertIdle()
-                val before = writer.currentSnapshotId
-                reader.readSession(Supplier {
-                    assertThat(probe.current!!.transactionIsolation).isEqualTo(Connection.TRANSACTION_REPEATABLE_READ)
-                    assertThat(probe.current!!.isReadOnly).isTrue()
-                    assertThat(reader.currentSnapshotId).isEqualTo(before)
-                    writer.createSchema("r04_recovered_${names.incrementAndGet()}")
-                    assertThat(reader.currentSnapshotId).isEqualTo(before)
-                    assertThat(reader.readSession(Supplier { reader.currentSnapshotId })).isEqualTo(before)
-                    assertThatThrownBy { reader.createSchema("must_not_write") }.isInstanceOf(DucklakeInvalidOperationException::class.java)
-                })
-                assertThat(probe.isolationCalls).isEqualTo(2)
-                assertThat(probe.closed).isEqualTo(2)
-                probe.assertIdle()
-                assertThat(reader.currentSnapshotId).isEqualTo(before + 1)
-                probe.assertReset()
+    @Test
+    fun theNextSessionReestablishesIsolationAndNestingDoesNotRepeatSetup() {
+        open().use { reader ->
+            open().use { writer ->
+                val fault = SQLException("controlled one-shot isolation fault", "08006")
+                Fault(reader, "setTransactionIsolation", fault).use { probe ->
+                    assertThatThrownBy { reader.readSession(Supplier { error("callback must not run") }) }
+                        .isSameAs(fault)
+                    probe.assertIdle()
+                    val before = writer.currentSnapshotId
+                    reader.readSession(
+                        Supplier {
+                            assertThat(probe.current!!.transactionIsolation)
+                                .isEqualTo(Connection.TRANSACTION_REPEATABLE_READ)
+                            assertThat(probe.current!!.isReadOnly).isTrue()
+                            assertThat(reader.currentSnapshotId).isEqualTo(before)
+                            writer.createSchema("r04_recovered_${names.incrementAndGet()}")
+                            assertThat(reader.currentSnapshotId).isEqualTo(before)
+                            assertThat(reader.readSession(Supplier { reader.currentSnapshotId })).isEqualTo(before)
+                            assertThatThrownBy { reader.createSchema("must_not_write") }
+                                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                        }
+                    )
+                    assertThat(probe.isolationCalls).isEqualTo(2)
+                    assertThat(probe.closed).isEqualTo(2)
+                    probe.assertIdle()
+                    assertThat(reader.currentSnapshotId).isEqualTo(before + 1)
+                    probe.assertReset()
+                }
             }
-        } }
+        }
     }
 
-    @Test fun callerFailureDoesNotLeakAThreadLocalOrPinnedConnection() {
+    @Test
+    fun callerFailureDoesNotLeakAThreadLocalOrPinnedConnection() {
         open().use { reader ->
             val callerFailure = IllegalStateException("controlled callback failure")
             Fault(reader, "unused", SQLException("must not throw")).use { probe ->
-                assertThatThrownBy { reader.readSession(Supplier { reader.currentSnapshotId; throw callerFailure }) }.isSameAs(callerFailure)
+                assertThatThrownBy {
+                        reader.readSession(
+                            Supplier {
+                                reader.currentSnapshotId
+                                throw callerFailure
+                            }
+                        )
+                    }
+                    .isSameAs(callerFailure)
                 probe.assertIdle()
                 probe.assertReset()
                 assertThat(reader.readSession(Supplier { reader.currentSnapshotId })).isGreaterThanOrEqualTo(0)
@@ -150,11 +175,13 @@ internal class TestReadSessionSetupFailures {
         }
     }
 
-    @Test fun strictOptInAlreadyRejectsTheSameFailureAndRetainsThatBoundary() {
+    @Test
+    fun strictOptInAlreadyRejectsTheSameFailureAndRetainsThatBoundary() {
         open(strict = true).use { reader ->
             val fault = SQLException("controlled strict setup failure", "08006")
             Fault(reader, "setTransactionIsolation", fault).use { probe ->
-                assertThatThrownBy { reader.readSession(Supplier { error("strict callback must not run") }) }.isSameAs(fault)
+                assertThatThrownBy { reader.readSession(Supplier { error("strict callback must not run") }) }
+                    .isSameAs(fault)
                 assertThat(probe.closed).isEqualTo(1)
                 probe.assertIdle()
             }
@@ -189,7 +216,11 @@ internal class TestReadSessionSetupFailures {
     }
 
     /** Test-only proxy around a real one-connection pool, never a replacement production extension point. */
-    private class Fault(private val catalog: JdbcDucklakeCatalog, methodName: String, private val failure: SQLException) : AutoCloseable {
+    private class Fault(
+        private val catalog: JdbcDucklakeCatalog,
+        methodName: String,
+        private val failure: SQLException,
+    ) : AutoCloseable {
         private val faultName = methodName
         private val field = JdbcDucklakeCatalog::class.java.getDeclaredField("dataSource").apply { isAccessible = true }
         private val pool = field.get(catalog) as HikariDataSource
@@ -207,18 +238,23 @@ internal class TestReadSessionSetupFailures {
             val source = object : DataSource by pool {
                 override fun getConnection(): Connection {
                     val delegate = pool.connection
-                    return (Proxy.newProxyInstance(javaClass.classLoader, arrayOf(Connection::class.java)) { _, method, args ->
-                        when (method.name) {
-                            "setTransactionIsolation" -> isolationCalls++
-                            "setReadOnly" -> readOnlyCalls++
-                            "close" -> closed++
-                        }
-                        if (method.name == methodName && remaining-- > 0) throw failure
-                        val result = invoke(method, delegate, args)
-                        // PostgreSQL establishes isolation with an in-transaction statement; treat it as the
-                        // isolation setter for fault injection and counting.
-                        if (method.name == "createStatement" && result is Statement) isolationStatement(result) else result
-                    } as Connection).also { current = it }
+                    return (Proxy.newProxyInstance(javaClass.classLoader, arrayOf(Connection::class.java)) {
+                            _,
+                            method,
+                            args ->
+                            when (method.name) {
+                                "setTransactionIsolation" -> isolationCalls++
+                                "setReadOnly" -> readOnlyCalls++
+                                "close" -> closed++
+                            }
+                            if (method.name == methodName && remaining-- > 0) throw failure
+                            val result = invoke(method, delegate, args)
+                            // PostgreSQL establishes isolation with an in-transaction statement; treat it as the
+                            // isolation setter for fault injection and counting.
+                            if (method.name == "createStatement" && result is Statement) isolationStatement(result)
+                            else result
+                        } as Connection)
+                        .also { current = it }
                 }
             }
             field.set(catalog, source)
@@ -226,7 +262,10 @@ internal class TestReadSessionSetupFailures {
 
         private fun isolationStatement(delegate: Statement): Statement =
             Proxy.newProxyInstance(javaClass.classLoader, arrayOf(Statement::class.java)) { _, method, args ->
-                if (method.name == "execute" && args?.firstOrNull() == JdbcDucklakeCatalog.POSTGRES_READ_SESSION_ISOLATION) {
+                if (
+                    method.name == "execute" &&
+                        args?.firstOrNull() == JdbcDucklakeCatalog.POSTGRES_READ_SESSION_ISOLATION
+                ) {
                     isolationCalls++
                     if (faultName == "setTransactionIsolation" && remaining-- > 0) throw failure
                 }

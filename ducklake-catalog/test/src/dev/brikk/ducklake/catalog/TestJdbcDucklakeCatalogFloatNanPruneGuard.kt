@@ -74,8 +74,6 @@ class TestJdbcDucklakeCatalogFloatNanPruneGuard {
             DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password)
     }
 
-    // -- max side: NaN invalidates the stored max ---------------------------------------------
-
     @Test
     fun floatFileWithNanIsRetainedOnAboveMaxPredicate() {
         // File's recorded range is [1.0, 10.0]; contains_nan = TRUE means the true max is above
@@ -128,8 +126,6 @@ class TestJdbcDucklakeCatalogFloatNanPruneGuard {
             .doesNotContain(fileId)
     }
 
-    // -- min side: NaN never invalidates the stored min ---------------------------------------
-
     @Test
     fun nanDoesNotDisableMinSidePruning() {
         // contains_nan = TRUE, but a `col <= 0.5` predicate is below the recorded min (1.0). NaN is
@@ -146,8 +142,6 @@ class TestJdbcDucklakeCatalogFloatNanPruneGuard {
             .`as`("contains_nan must not disable the min-side prune (NaN is never below the min)")
             .doesNotContain(fileId)
     }
-
-    // -- helpers ------------------------------------------------------------------------------
 
     /** Creates a one-column `float64` table, inserts a single file spanning [min, max], returns ids. */
     private fun seedSingleDoubleFile(min: String, max: String): Triple<Long, Long, Long> {
@@ -167,12 +161,12 @@ class TestJdbcDucklakeCatalogFloatNanPruneGuard {
 
         val stats = DucklakeFileColumnStats(
             colId,
-            /* columnSizeBytes */ 16L,
-            /* valueCount */ 2L,
-            /* nullCount */ 0L,
+             16L,
+             2L,
+             0L,
             min,
             max,
-            /* containsNan */ false,
+             false,
         )
         catalog!!.commitInsert(
             table.tableId,

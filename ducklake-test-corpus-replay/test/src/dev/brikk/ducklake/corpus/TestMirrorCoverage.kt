@@ -21,14 +21,22 @@ internal class TestMirrorCoverage {
     }
 
     private fun replay(text: String, engine: ReplayReadEngine? = null, cap: Int = 40): CorpusReport =
-        CorpusReport(listOf(ReplayDriver(engine, mirrorCapPerFile = cap).replay(SltParser.parse("coverage.test", text))))
+        CorpusReport(
+            listOf(ReplayDriver(engine, mirrorCapPerFile = cap).replay(SltParser.parse("coverage.test", text)))
+        )
 
-    @Test fun anAlwaysRejectingEngineReportsNoVerifiedMirrorsAndItsReason() {
+    @Test
+    fun anAlwaysRejectingEngineReportsNoVerifiedMirrorsAndItsReason() {
         val engine = Engine(false)
         val report = replay(attach + query, engine)
         assertThat(engine.calls).isZero()
         assertThat(report.failures).isEmpty()
-        assertThat(report.summary()).contains("1 oracle/golden passes", "mirrors: 0 attempted, 0 passed, 0 failed, 1 skipped", "dialect-rejected")
+        assertThat(report.summary())
+            .contains(
+                "1 oracle/golden passes",
+                "mirrors: 0 attempted, 0 passed, 0 failed, 1 skipped",
+                "dialect-rejected",
+            )
         assertThatThrownBy { report.requireMirrorPasses(1) }.isInstanceOf(IllegalStateException::class.java)
     }
 
@@ -39,22 +47,26 @@ internal class TestMirrorCoverage {
         assertThat(report.summary()).contains("mirrors: 0 attempted, 0 passed, 0 failed, 1 skipped", "not-attached")
     }
 
-    @Test fun actualMirrorPassesAndCapSkipsAreSeparateFromOraclePasses() {
+    @Test
+    fun actualMirrorPassesAndCapSkipsAreSeparateFromOraclePasses() {
         val engine = Engine()
         val report = replay(attach + query + query, engine, cap = 1)
         assertThat(engine.calls).isEqualTo(1)
-        assertThat(report.summary()).contains("2 oracle/golden passes", "mirrors: 1 attempted, 1 passed, 0 failed, 1 skipped", "mirror-cap")
+        assertThat(report.summary())
+            .contains("2 oracle/golden passes", "mirrors: 1 attempted, 1 passed, 0 failed, 1 skipped", "mirror-cap")
         report.requireMirrorPasses(1)
     }
 
-    @Test fun transactionMirrorRejectionsAreVisibleAndIdentityControlRemainsExplicit() {
+    @Test
+    fun transactionMirrorRejectionsAreVisibleAndIdentityControlRemainsExplicit() {
         val engine = Engine()
         val report = replay(attach + "statement ok\nBEGIN\n\n" + query + "statement ok\nROLLBACK\n\n", engine)
         assertThat(engine.calls).isZero()
         assertThat(report.summary()).contains("transaction-open", "mirrors: 0 attempted, 0 passed, 0 failed, 1 skipped")
         val identity = replay(query)
         assertThat(identity.totalPassed).isEqualTo(1)
-        assertThat(identity.summary()).contains("1 identity-control", "mirrors: 0 attempted, 0 passed, 0 failed, 0 skipped")
+        assertThat(identity.summary())
+            .contains("1 identity-control", "mirrors: 0 attempted, 0 passed, 0 failed, 0 skipped")
     }
 
     @Test fun failedAndExplicitlySkippedMirrorsStillCountAsActualAttempts() {
@@ -102,7 +114,8 @@ internal class TestMirrorCoverage {
         assertThat(wrong.failures).hasSize(1)
     }
 
-    @Test fun manualOrCopiedResultsAreUnmeasuredNotFabricatedMirrorSuccess() {
+    @Test
+    fun manualOrCopiedResultsAreUnmeasuredNotFabricatedMirrorSuccess() {
         val original = replay(attach + query, Engine()).files.single()
         assertThat(original.queryCoverage!!.mirrorPasses).isEqualTo(1)
         val copy = original.copy()
@@ -113,7 +126,8 @@ internal class TestMirrorCoverage {
         assertThat(report.totalMirrorPasses).isZero()
         assertThatThrownBy { report.requireMirrorPasses(1) }.isInstanceOf(IllegalStateException::class.java)
         assertThatThrownBy { report.requireMirrorPasses(0) }.isInstanceOf(IllegalArgumentException::class.java)
-        assertThat(FileResult::class.java.getConstructor(String::class.java, String::class.java, List::class.java)).isNotNull()
+        assertThat(FileResult::class.java.getConstructor(String::class.java, String::class.java, List::class.java))
+            .isNotNull()
     }
 
     @Test fun coverageSurvivesRequirementHaltsAndDriverReuseDoesNotAccumulateIt() {

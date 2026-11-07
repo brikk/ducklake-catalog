@@ -30,7 +30,6 @@ import org.junit.jupiter.api.Test
  * `"..."` and escape embedded `"` by doubling (`""`).
  */
 class TestJdbcDucklakeCatalogChangesMadeFormat {
-    // ==================== formatChangesMade: plain joiner ====================
 
     @Test
     fun testEmptyListProducesEmptyString() {
@@ -59,8 +58,7 @@ class TestJdbcDucklakeCatalogChangesMadeFormat {
 
     @Test
     fun testNumericIdEntriesStayUnquoted() {
-        // Spec: `dropped_*`, `altered_*`, `inserted_into_table`, `deleted_from_table` use raw
-        // integers (parsed by StringUtil::ToUnsigned upstream), never quoted.
+
         assertThat(
             WriteChange.formatChangesMade(
                 listOf(
@@ -80,8 +78,6 @@ class TestJdbcDucklakeCatalogChangesMadeFormat {
                     "inline_flush:7,rewrite_delete:8,merge_adjacent:9",
             )
     }
-
-    // ==================== CreatedTable: "schema"."name" ====================
 
     @Test
     fun testCreatedTableProducesFullyQualifiedQuotedForm() {
@@ -108,8 +104,6 @@ class TestJdbcDucklakeCatalogChangesMadeFormat {
             .isEqualTo("created_table:\"odd.schema\".\"odd.table\"")
     }
 
-    // ==================== CreatedView: "schema"."name" ====================
-
     @Test
     fun testCreatedViewProducesFullyQualifiedQuotedForm() {
         assertThat(WriteChange.CreatedView(SCHEMA_ID, "analytics", "daily_summary").toChangesMadeEntry())
@@ -121,8 +115,6 @@ class TestJdbcDucklakeCatalogChangesMadeFormat {
         assertThat(WriteChange.CreatedView(SCHEMA_ID, "a\"b", "c\"d").toChangesMadeEntry())
             .isEqualTo("created_view:\"a\"\"b\".\"c\"\"d\"")
     }
-
-    // ==================== CreatedSchema: single quoted value ====================
 
     @Test
     fun testCreatedSchemaWrapsNameInQuotes() {

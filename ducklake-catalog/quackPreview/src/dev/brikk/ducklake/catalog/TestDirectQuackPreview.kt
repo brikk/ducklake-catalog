@@ -66,11 +66,20 @@ class TestDirectQuackPreview {
         return Files.createDirectories(legacy.data.resolve(schema.path).resolve(table.path))
     }
 
-    private fun file(table: DucklakeTable, name: String, sql: String, count: Long, embeddedId: Boolean = false): DucklakeWriteFragment {
+    private fun file(
+        table: DucklakeTable,
+        name: String,
+        sql: String,
+        count: Long,
+        embeddedId: Boolean = false,
+    ): DucklakeWriteFragment {
         val id = catalog.getTableColumns(table.tableId, catalog.currentSnapshotId).single().columnId
         val path = directory(table).resolve(name)
         val fieldIds = "i: $id" + if (embeddedId) ", _ducklake_internal_row_id: 2147483540" else ""
-        legacy.execute("COPY ($sql) TO ${PreviewQuackServer.literal(path.toString())} (FORMAT PARQUET,FIELD_IDS {$fieldIds})")
+        legacy.execute(
+            ("COPY ($sql) TO ${PreviewQuackServer.literal(path.toString())} (FORMAT " +
+                "PARQUET,FIELD_IDS {$fieldIds})")
+        )
         return DucklakeWriteFragment(name, Files.size(path), 0, count, emptyList())
     }
 
@@ -90,10 +99,17 @@ class TestDirectQuackPreview {
             assertThat(c.metaData.driverVersion).isEqualTo("0.13.0")
             assertThat(PreviewQuackServer.jdbcRows(c, "PRAGMA version").single().take(2))
                 .containsExactly(PreviewQuackServer.VERSION, PreviewQuackServer.CORE)
-            assertThat(PreviewQuackServer.jdbcRows(c,
-                "SELECT extension_name,extension_version FROM duckdb_extensions() " +
-                    "WHERE extension_name IN ('quack','ducklake') AND loaded ORDER BY 1"))
-                .containsExactly(listOf("ducklake", PreviewQuackServer.DUCKLAKE), listOf("quack", PreviewQuackServer.QUACK))
+            assertThat(
+                    PreviewQuackServer.jdbcRows(
+                        c,
+                        "SELECT extension_name,extension_version FROM duckdb_extensions() " +
+                            "WHERE extension_name IN ('quack','ducklake') AND loaded ORDER BY 1",
+                    )
+                )
+                .containsExactly(
+                    listOf("ducklake", PreviewQuackServer.DUCKLAKE),
+                    listOf("quack", PreviewQuackServer.QUACK),
+                )
         }
         assertThat(catalog.getSpecVersion()).isEqualTo("1.0")
     }
@@ -104,12 +120,22 @@ class TestDirectQuackPreview {
         val scalar = catalog.getTable("main", "scalar_seed", snapshot)!!
         val columns = catalog.getTableColumns(scalar.tableId, snapshot)
         val version = catalog.getInlinedDataInfos(scalar.tableId, snapshot).single().schemaVersion
-        assertThat(catalog.readInlinedDataDecoded(scalar.tableId, version, snapshot, columns)).containsExactly(listOf(11), listOf(22))
+        assertThat(catalog.readInlinedDataDecoded(scalar.tableId, version, snapshot, columns))
+            .containsExactly(listOf(11), listOf(22))
         assertThat(catalog.readInlinedRowIds(scalar.tableId, version, snapshot)).containsExactly(0L, 1L)
         val nested = catalog.getTable("main", "nested_seed", snapshot)!!
         val nestedVersion = catalog.getInlinedDataInfos(nested.tableId, snapshot).single().schemaVersion
-        assertThat(catalog.readInlinedDataDecoded(nested.tableId, nestedVersion, snapshot, catalog.getTableColumns(nested.tableId, snapshot)))
-            .containsExactly(listOf(linkedMapOf("a" to 42, "b" to listOf(1, null)), linkedMapOf(1 to linkedMapOf("v" to "x"))))
+        assertThat(
+                catalog.readInlinedDataDecoded(
+                    nested.tableId,
+                    nestedVersion,
+                    snapshot,
+                    catalog.getTableColumns(nested.tableId, snapshot),
+                )
+            )
+            .containsExactly(
+                listOf(linkedMapOf("a" to 42, "b" to listOf(1, null)), linkedMapOf(1 to linkedMapOf("v" to "x")))
+            )
     }
 
     @Test
@@ -121,18 +147,32 @@ class TestDirectQuackPreview {
         val source = catalog.getDataFiles(table.tableId, inserted).single()
         val deletion = directory(table).resolve("delete.parquet")
         val sourcePath = directory(table).resolve(fragment.path)
-        legacy.execute("COPY (SELECT ${PreviewQuackServer.literal(sourcePath.toString())}::VARCHAR AS file_path,0::BIGINT AS pos) " +
-            "TO ${PreviewQuackServer.literal(deletion.toString())} (FORMAT PARQUET)")
-        catalog.commitDelete(table.tableId,
-            listOf(DucklakeDeleteFragment(source.dataFileId, "delete.parquet", 1, Files.size(deletion), 0, 1)), inserted)
+        legacy.execute(
+            "COPY (SELECT ${PreviewQuackServer.literal(sourcePath.toString())}::VARCHAR AS file_path," +
+                "0::BIGINT AS pos) " +
+                "TO ${PreviewQuackServer.literal(deletion.toString())} (FORMAT PARQUET)"
+        )
+        catalog.commitDelete(
+            table.tableId,
+            listOf(DucklakeDeleteFragment(source.dataFileId, "delete.parquet", 1, Files.size(deletion), 0, 1)),
+            inserted,
+        )
         val deleted = catalog.currentSnapshotId
-        assertThat(legacy.native("SELECT i,rowid FROM lake.${table.tableName} ORDER BY i")).containsExactly(listOf("2", "1"))
+        assertThat(legacy.native("SELECT i,rowid FROM lake.${table.tableName} ORDER BY i"))
+            .containsExactly(listOf("2", "1"))
         assertThat(legacy.native("SELECT i,rowid FROM lake.${table.tableName} AT (VERSION=>$inserted) ORDER BY i"))
             .containsExactly(listOf("1", "0"), listOf("2", "1"))
-        assertThat(legacy.native("SELECT rowid,change_type,i FROM ducklake_table_changes('lake','main','${table.tableName}',$deleted,$deleted)"))
+        assertThat(
+                legacy.native(
+                    ("SELECT rowid,change_type,i FROM ducklake_table_changes('lake','main','" +
+                        "${table.tableName}',$deleted,$deleted)")
+                )
+            )
             .containsExactly(listOf("0", "delete", "1"))
-        assertThat(catalog.getDeletionsBetween(table.tableId, deleted, deleted).single().dataFilePath).isEqualTo(fragment.path)
-        val rewritten = file(table, "rewritten.parquet", "SELECT 2::INTEGER AS i,1::BIGINT AS _ducklake_internal_row_id", 1, true)
+        assertThat(catalog.getDeletionsBetween(table.tableId, deleted, deleted).single().dataFilePath)
+            .isEqualTo(fragment.path)
+        val rewritten =
+            file(table, "rewritten.parquet", "SELECT 2::INTEGER AS i,1::BIGINT AS _ducklake_internal_row_id", 1, true)
         catalog.rewriteDataFiles(table.tableId, setOf(source.dataFileId), listOf(rewritten), deleted)
         assertThat(catalog.getDataFiles(table.tableId, catalog.currentSnapshotId).single().rowIdStart).isNull()
         assertThat(legacy.native("SELECT i,rowid FROM lake.${table.tableName}")).containsExactly(listOf("2", "1"))
@@ -176,9 +216,9 @@ class TestDirectQuackPreview {
             result.get(20, TimeUnit.SECONDS)
             assertThat(attempts.get()).isEqualTo(2)
             val snapshot = catalog.currentSnapshotId
-            assertThat(catalog.getSchema(loser, snapshot)!!.schemaId).isNotEqualTo(catalog.getSchema(winner, snapshot)!!.schemaId)
-        }
-        finally {
+            assertThat(catalog.getSchema(loser, snapshot)!!.schemaId)
+                .isNotEqualTo(catalog.getSchema(winner, snapshot)!!.schemaId)
+        } finally {
             release.countDown()
             executor.shutdownNow()
             check(executor.awaitTermination(20, TimeUnit.SECONDS))
@@ -190,11 +230,13 @@ class TestDirectQuackPreview {
     fun analyzeRecomputesAfterAConcurrentAppendWithoutLosingTheNativeRow() {
         val table = create()
         val columnId = catalog.getTableColumns(table.tableId, catalog.currentSnapshotId).single().columnId
-        val first = file(table, "first.parquet", "SELECT 1::INTEGER AS i", 1).copy(
-            columnStats = listOf(DucklakeFileColumnStats(columnId, 4, 1, 0, "1", "1", false)))
+        val first =
+            file(table, "first.parquet", "SELECT 1::INTEGER AS i", 1)
+                .copy(columnStats = listOf(DucklakeFileColumnStats(columnId, 4, 1, 0, "1", "1", false)))
         catalog.commitInsert(table.tableId, listOf(first))
-        val second = file(table, "second.parquet", "SELECT 1000::INTEGER AS i", 1).copy(
-            columnStats = listOf(DucklakeFileColumnStats(columnId, 4, 1, 0, "1000", "1000", false)))
+        val second =
+            file(table, "second.parquet", "SELECT 1000::INTEGER AS i", 1)
+                .copy(columnStats = listOf(DucklakeFileColumnStats(columnId, 4, 1, 0, "1000", "1000", false)))
         val parked = CountDownLatch(1)
         val release = CountDownLatch(1)
         val attempts = AtomicInteger()
@@ -213,10 +255,11 @@ class TestDirectQuackPreview {
             result.get(20, TimeUnit.SECONDS)
             assertThat(attempts.get()).isGreaterThanOrEqualTo(2)
             assertThat(catalog.getTableStats(table.tableId)!!.recordCount).isEqualTo(2L)
-            assertThat(catalog.getColumnStats(table.tableId, catalog.currentSnapshotId).single().maxValue).isEqualTo("1000")
-            assertThat(legacy.native("SELECT i FROM lake.${table.tableName} WHERE i=1000")).containsExactly(listOf("1000"))
-        }
-        finally {
+            assertThat(catalog.getColumnStats(table.tableId, catalog.currentSnapshotId).single().maxValue)
+                .isEqualTo("1000")
+            assertThat(legacy.native("SELECT i FROM lake.${table.tableName} WHERE i=1000"))
+                .containsExactly(listOf("1000"))
+        } finally {
             release.countDown()
             executor.shutdownNow()
             check(executor.awaitTermination(20, TimeUnit.SECONDS))
@@ -259,9 +302,11 @@ class TestDirectQuackPreview {
             throw DucklakePostCommitException("preview finalization", SQLException("after acknowledgement", "40001"))
         }
         try {
-            assertThatThrownBy { catalog.commitInsert(table.tableId, listOf(fragment)) }.isInstanceOf(DucklakePostCommitException::class.java)
+            assertThatThrownBy { catalog.commitInsert(table.tableId, listOf(fragment)) }
+                .isInstanceOf(DucklakePostCommitException::class.java)
+        } finally {
+            catalog.backendCommitAction = null
         }
-        finally { catalog.backendCommitAction = null }
         assertThat(calls.get()).isEqualTo(1)
         assertThat(catalog.currentSnapshotId).isEqualTo(before + 1)
         assertThat(Files.exists(directory(table).resolve(fragment.path))).isTrue()
@@ -276,37 +321,73 @@ class TestDirectQuackPreview {
         val columns = catalog.getTableColumns(table.tableId, before)
         val version = catalog.getInlinedDataInfos(table.tableId, before).single().schemaVersion
         var winner = -1L
-        catalog.readSession(Supplier {
-            assertThat(catalog.currentSnapshotId).isEqualTo(before)
-            val snapshots = catalog.listSnapshots()
-            legacy.native("INSERT INTO lake.$name VALUES (3)")
-            legacy.connection().use { winner = PreviewQuackServer.jdbcRows(it, "SELECT max(snapshot_id) FROM ducklake_snapshot").single().single()!!.toLong() }
-            assertThat(winner).isEqualTo(before + 1)
-            assertThat(catalog.listSnapshots()).isEqualTo(snapshots)
-            assertThat(catalog.getSnapshot(winner)).isNull()
-            assertThat(catalog.getSnapshotAtOrBefore(Instant.now().plusSeconds(60))!!.snapshotId).isEqualTo(before)
-            assertThat(catalog.getInlinedChangesBetweenDecoded(table.tableId, version, before, before, columns.map { it.columnId })
-                .map { it.values }).containsExactly(listOf(1), listOf(2))
-            assertThat(catalog.readInlinedDataDecoded(table.tableId, version, before, columns)).containsExactly(listOf(1), listOf(2))
-        })
+        catalog.readSession(
+            Supplier {
+                assertThat(catalog.currentSnapshotId).isEqualTo(before)
+                val snapshots = catalog.listSnapshots()
+                legacy.native("INSERT INTO lake.$name VALUES (3)")
+                legacy.connection().use {
+                    winner =
+                        PreviewQuackServer.jdbcRows(it, "SELECT max(snapshot_id) FROM ducklake_snapshot")
+                            .single()
+                            .single()!!
+                            .toLong()
+                }
+                assertThat(winner).isEqualTo(before + 1)
+                assertThat(catalog.listSnapshots()).isEqualTo(snapshots)
+                assertThat(catalog.getSnapshot(winner)).isNull()
+                assertThat(catalog.getSnapshotAtOrBefore(Instant.now().plusSeconds(60))!!.snapshotId).isEqualTo(before)
+                assertThat(
+                        catalog
+                            .getInlinedChangesBetweenDecoded(
+                                table.tableId,
+                                version,
+                                before,
+                                before,
+                                columns.map { it.columnId },
+                            )
+                            .map { it.values }
+                    )
+                    .containsExactly(listOf(1), listOf(2))
+                assertThat(catalog.readInlinedDataDecoded(table.tableId, version, before, columns))
+                    .containsExactly(listOf(1), listOf(2))
+            }
+        )
         assertThat(catalog.currentSnapshotId).isEqualTo(winner)
-        assertThat(catalog.readInlinedDataDecoded(table.tableId, version, winner, columns)).containsExactly(listOf(1), listOf(2), listOf(3))
-        assertThat(catalog.getInlinedChangesBetweenDecoded(table.tableId, version, winner, winner, columns.map { it.columnId })
-            .map { it.values }).containsExactly(listOf(3))
-        assertThat(catalog.getSnapshotAtOrBefore(catalog.getSnapshot(winner)!!.snapshotTime)!!.snapshotId).isEqualTo(winner)
+        assertThat(catalog.readInlinedDataDecoded(table.tableId, version, winner, columns))
+            .containsExactly(listOf(1), listOf(2), listOf(3))
+        assertThat(
+                catalog
+                    .getInlinedChangesBetweenDecoded(
+                        table.tableId,
+                        version,
+                        winner,
+                        winner,
+                        columns.map { it.columnId },
+                    )
+                    .map { it.values }
+            )
+            .containsExactly(listOf(3))
+        assertThat(catalog.getSnapshotAtOrBefore(catalog.getSnapshot(winner)!!.snapshotTime)!!.snapshotId)
+            .isEqualTo(winner)
     }
 
     @Test
     fun boundedQueueAcknowledgementPreservesTheUnselectedEntry() {
-        legacy.connection().use { connection -> connection.createStatement().use { st ->
-            st.execute("INSERT INTO ducklake_files_scheduled_for_deletion VALUES " +
-                "(9000001,'preview-old.parquet',true,TIMESTAMPTZ '1990-01-01')," +
-                "(9000002,'preview-next.parquet',true,TIMESTAMPTZ '1995-01-01')")
-        } }
+        legacy.connection().use { connection ->
+            connection.createStatement().use { st ->
+                st.execute(
+                    "INSERT INTO ducklake_files_scheduled_for_deletion VALUES " +
+                        "(9000001,'preview-old.parquet',true,TIMESTAMPTZ '1990-01-01')," +
+                        "(9000002,'preview-next.parquet',true,TIMESTAMPTZ '1995-01-01')"
+                )
+            }
+        }
         val batch = catalog.listScheduledFileBatch(Instant.parse("2000-01-01T00:00:00Z"), 1)
         assertThat(batch.single().path).isEqualTo("preview-old.parquet")
         catalog.removeSelectedScheduledFiles(batch)
-        assertThat(catalog.listScheduledFileBatch(Instant.parse("2000-01-01T00:00:00Z"), 1).single().path).isEqualTo("preview-next.parquet")
+        assertThat(catalog.listScheduledFileBatch(Instant.parse("2000-01-01T00:00:00Z"), 1).single().path)
+            .isEqualTo("preview-next.parquet")
     }
 
     @Test
@@ -324,7 +405,9 @@ class TestDirectQuackPreview {
     fun failedRawServerTransactionRollsBackAndTheJavaConnectionCanBeReused() {
         legacy.connection().use { connection ->
             connection.autoCommit = false
-            assertThatThrownBy { connection.createStatement().use { it.executeQuery("SELECT * FROM missing_preview_relation") } }
+            assertThatThrownBy {
+                    connection.createStatement().use { it.executeQuery("SELECT * FROM missing_preview_relation") }
+                }
                 .isInstanceOf(SQLException::class.java)
             connection.rollback()
             assertThat(PreviewQuackServer.jdbcRows(connection, "SELECT 42")).containsExactly(listOf("42"))
@@ -334,19 +417,36 @@ class TestDirectQuackPreview {
     @Test
     fun optInSpec11ReaderReturnsNativeScalarAndNestedInlineValuesWithoutPublishing() {
         modern.catalog(enableFinal11Reads = true).use { c ->
-            assertThatThrownBy { c.currentSnapshotId }.isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining("readSession")
+            assertThatThrownBy { c.currentSnapshotId }
+                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("readSession")
             val before = c.readSession(Supplier { c.currentSnapshotId })
-            c.readSession(Supplier {
-                val table = c.getTable("main", "scalar_seed", before)!!
-                val columns = c.getTableColumns(table.tableId, before)
-                val version = c.getInlinedDataInfos(table.tableId, before).single().schemaVersion
-                assertThat(c.readInlinedDataDecoded(table.tableId, version, before, columns)).containsExactly(listOf(11), listOf(22))
-                assertThat(c.readInlinedRowIds(table.tableId, version, before)).containsExactly(0L, 1L)
-                val nested = c.getTable("main", "nested_seed", before)!!
-                val info = c.getInlinedDataInfos(nested.tableId, before).single()
-                assertThat(c.readInlinedDataDecoded(nested.tableId, info.schemaVersion, before, c.getTableColumns(nested.tableId, before)))
-                    .containsExactly(listOf(linkedMapOf("a" to 42, "b" to listOf(1, null)), linkedMapOf(1 to linkedMapOf("v" to "x"))))
-            })
+            c.readSession(
+                Supplier {
+                    val table = c.getTable("main", "scalar_seed", before)!!
+                    val columns = c.getTableColumns(table.tableId, before)
+                    val version = c.getInlinedDataInfos(table.tableId, before).single().schemaVersion
+                    assertThat(c.readInlinedDataDecoded(table.tableId, version, before, columns))
+                        .containsExactly(listOf(11), listOf(22))
+                    assertThat(c.readInlinedRowIds(table.tableId, version, before)).containsExactly(0L, 1L)
+                    val nested = c.getTable("main", "nested_seed", before)!!
+                    val info = c.getInlinedDataInfos(nested.tableId, before).single()
+                    assertThat(
+                            c.readInlinedDataDecoded(
+                                nested.tableId,
+                                info.schemaVersion,
+                                before,
+                                c.getTableColumns(nested.tableId, before),
+                            )
+                        )
+                        .containsExactly(
+                            listOf(
+                                linkedMapOf("a" to 42, "b" to listOf(1, null)),
+                                linkedMapOf(1 to linkedMapOf("v" to "x")),
+                            )
+                        )
+                }
+            )
             c.readSession(Supplier { assertThat(c.currentSnapshotId).isEqualTo(before) })
         }
     }
@@ -358,18 +458,30 @@ class TestDirectQuackPreview {
             val before = c.currentSnapshotId
             val table = c.getTable("main", "scalar_seed", before)!!
             val columns = c.getTableColumns(table.tableId, before)
-            val version = modern.connection().use {
-                PreviewQuackServer.jdbcRows(it, "SELECT schema_version FROM ducklake_inlined_data_tables WHERE table_id=${table.tableId}")
-                    .single().single()!!.toLong()
-            }
+            val version =
+                modern.connection().use {
+                    PreviewQuackServer.jdbcRows(
+                            it,
+                            ("SELECT schema_version FROM ducklake_inlined_data_tables WHERE table_id=" +
+                                "${table.tableId}"),
+                        )
+                        .single()
+                        .single()!!
+                        .toLong()
+                }
             assertThatThrownBy { c.readInlinedDataDecoded(table.tableId, version, before, columns) }
-                .isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining("Unknown inlined metadata layout")
-            assertThatThrownBy { c.createSchema("must_not_publish") }.isInstanceOf(DucklakeUnsupportedCatalogVersionException::class.java)
-            assertThatThrownBy { c.analyzeTable(table.tableId) }.isInstanceOf(DucklakeUnsupportedCatalogVersionException::class.java)
-            assertThatThrownBy { c.expireSnapshots(setOf(1L)) }.isInstanceOf(DucklakeUnsupportedCatalogVersionException::class.java)
+                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("Unknown inlined metadata layout")
+            assertThatThrownBy { c.createSchema("must_not_publish") }
+                .isInstanceOf(DucklakeUnsupportedCatalogVersionException::class.java)
+            assertThatThrownBy { c.analyzeTable(table.tableId) }
+                .isInstanceOf(DucklakeUnsupportedCatalogVersionException::class.java)
+            assertThatThrownBy { c.expireSnapshots(setOf(1L)) }
+                .isInstanceOf(DucklakeUnsupportedCatalogVersionException::class.java)
             assertThat(c.currentSnapshotId).isEqualTo(before)
             assertThat(c.getSchema("must_not_publish", before)).isNull()
-            assertThat(modern.native("SELECT i FROM lake.scalar_seed ORDER BY i")).containsExactly(listOf("11"), listOf("22"))
+            assertThat(modern.native("SELECT i FROM lake.scalar_seed ORDER BY i"))
+                .containsExactly(listOf("11"), listOf("22"))
         }
     }
 }

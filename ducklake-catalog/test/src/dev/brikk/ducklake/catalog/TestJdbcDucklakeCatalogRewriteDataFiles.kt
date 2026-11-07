@@ -81,20 +81,26 @@ class TestJdbcDucklakeCatalogRewriteDataFiles {
 
     private fun uniquePath(tag: String): String = "test_data/rewrite_${tag}_${pathSeq.incrementAndGet()}.parquet"
 
-    private fun fragmentFor(path: String, recordCount: Long, fileSizeBytes: Long, minId: Long, maxId: Long): DucklakeWriteFragment {
-        val idStats = DucklakeFileColumnStats(
-            idColumnId,
-            /* columnSizeBytes */ 32L,
-            /* valueCount */ recordCount,
-            /* nullCount */ 0L,
-            minId.toString(),
-            maxId.toString(),
-            /* containsNan */ false,
-        )
-        return DucklakeWriteFragment(path, fileSizeBytes, /* footerSize */ 64L, recordCount, listOf(idStats))
+    private fun fragmentFor(
+        path: String,
+        recordCount: Long,
+        fileSizeBytes: Long,
+        minId: Long,
+        maxId: Long,
+    ): DucklakeWriteFragment {
+        val idStats =
+            DucklakeFileColumnStats(
+                idColumnId,
+                32L,
+                recordCount,
+                0L,
+                minId.toString(),
+                maxId.toString(),
+                false,
+            )
+        return DucklakeWriteFragment(path, fileSizeBytes, 64L, recordCount, listOf(idStats))
     }
 
-    /** Insert one data file via the normal INSERT path; return its (path, dataFileId). */
     private fun insertFile(recordCount: Long, fileSizeBytes: Long, minId: Long, maxId: Long): Pair<String, Long> {
         val path = uniquePath("src")
         catalog.commitInsert(tableId, listOf(fragmentFor(path, recordCount, fileSizeBytes, minId, maxId)))
@@ -159,7 +165,6 @@ class TestJdbcDucklakeCatalogRewriteDataFiles {
             .`as`("compaction allocates no new row ids: merged rows keep their embedded originals")
             .isEqualTo(nextRowIdBefore)
 
-        // Time travel: the pre-compaction snapshot still resolves the sources, not the merged file.
         val atReadSnapshot = catalog.getDataFiles(tableId, readSnapshot).map { it.path }
         assertThat(atReadSnapshot)
             .`as`("older snapshot still sees the (end-snapshotted) source files")
@@ -173,18 +178,17 @@ class TestJdbcDucklakeCatalogRewriteDataFiles {
         val (_, idC) = insertFile(10L, 1024L, 200L, 209L)
         val deleteReadSnapshot = catalog.currentSnapshotId
 
-        // Delete 3 of C's rows (the merged file will hold the 7 survivors).
         catalog.commitDelete(
             tableId,
             listOf(
                 DucklakeDeleteFragment(
                     idC,
                     uniquePath("del"),
-                    /* deleteCount */ 3L,
-                    /* fileSizeBytes */ 256L,
-                    /* footerSize */ 64L,
-                    /* newDeleteCount */ 3L,
-                ),
+                    3L,
+                    256L,
+                    64L,
+                    3L,
+                )
             ),
             deleteReadSnapshot,
         )
@@ -195,8 +199,13 @@ class TestJdbcDucklakeCatalogRewriteDataFiles {
         val liveBefore = catalog.getLiveRowCount(tableId, readSnapshot)
 
         val mergedPath = uniquePath("merged")
-        // 7 live rows (10 − 3 deleted).
-        catalog.rewriteDataFiles(tableId, setOf(idC), listOf(fragmentFor(mergedPath, 7L, 900L, 200L, 209L)), readSnapshot)
+
+        catalog.rewriteDataFiles(
+            tableId,
+            setOf(idC),
+            listOf(fragmentFor(mergedPath, 7L, 900L, 200L, 209L)),
+            readSnapshot,
+        )
 
         assertThat(activeDeleteFileCount(idC))
             .`as`("source's delete file end-snapshotted — merged file already has deletes applied")
@@ -225,10 +234,10 @@ class TestJdbcDucklakeCatalogRewriteDataFiles {
         val winnerDelete = DucklakeDeleteFragment(
             idD,
             uniquePath("winnerdel"),
-            /* deleteCount */ 1L,
-            /* fileSizeBytes */ 256L,
-            /* footerSize */ 64L,
-            /* newDeleteCount */ 1L,
+             1L,
+             256L,
+             64L,
+             1L,
         )
 
         val result = ConcurrentWriterHarness.runWinnerWhileLoserParked(
@@ -303,7 +312,7 @@ class TestJdbcDucklakeCatalogRewriteDataFiles {
     @Test
     @Throws(Exception::class)
     fun partialRewriteBackDatesMergedFileAndReclaimsSources() {
-        // Two files at DIFFERENT begin snapshots (separate commits).
+
         val (pathE, idE) = insertFile(10L, 1024L, 400L, 409L)
         val beginE = beginSnapshotOf(pathE)
         val (pathF, idF) = insertFile(10L, 2048L, 410L, 419L)
@@ -317,18 +326,15 @@ class TestJdbcDucklakeCatalogRewriteDataFiles {
         catalog.rewriteDataFilesPartial(tableId, setOf(idE, idF),
             listOf(PartialMergedFile(fragmentFor(mergedPath, 20L, 1500L, 400L, 419L), beginE, beginF)), readSnapshot)
 
-        // Merged file back-dated to min(begin), tagged partial_max = max(begin).
         val (mergedBegin, mergedPartialMax) = fileRow(mergedPath)
         assertThat(mergedBegin).`as`("back-dated begin = min source begin").isEqualTo(beginE)
         assertThat(mergedPartialMax).`as`("partial_max = max source begin").isEqualTo(beginF)
 
-        // Sources DELETED entirely (not end-snapshotted) + scheduled for physical deletion.
         assertThat(dataFileRowCount(idE)).`as`("source E row deleted entirely").isEqualTo(0L)
         assertThat(dataFileRowCount(idF)).`as`("source F row deleted entirely").isEqualTo(0L)
         assertThat(scheduledForDeletion(idE)).`as`("source E scheduled for deletion").isEqualTo(1L)
         assertThat(scheduledForDeletion(idF)).`as`("source F scheduled for deletion").isEqualTo(1L)
 
-        // Live row count preserved; merged file is the only active one of the three.
         assertThat(catalog.getTableStats(tableId)!!.recordCount).isEqualTo(statsBefore.recordCount)
         val activePaths = catalog.getDataFiles(tableId, catalog.currentSnapshotId).map { it.path }
         assertThat(activePaths).contains(mergedPath).doesNotContain(pathE, pathF)

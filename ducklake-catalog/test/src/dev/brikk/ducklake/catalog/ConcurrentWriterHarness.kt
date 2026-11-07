@@ -43,10 +43,10 @@ import java.util.concurrent.atomic.AtomicInteger
  * ```
  * ConcurrentWriterHarness.Result result = ConcurrentWriterHarness.runWinnerWhileLoserParked(
  *         catalog,
- *         () -> catalog.createSchema("winner_schema"),
- *         () -> catalog.createSchema("loser_schema"));
- * assertThat(result.loserAttemptCount()).isEqualTo(2);
- * assertThat(result.loserException()).isNull();
+ *          -> catalog.createSchema("winner_schema"),
+ *          -> catalog.createSchema("loser_schema"));
+ * assertThat(result.loserAttemptCount).isEqualTo(2);
+ * assertThat(result.loserException).isNull;
  * ```
  */
 object ConcurrentWriterHarness {

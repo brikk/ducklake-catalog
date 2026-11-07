@@ -18,16 +18,7 @@ import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 
-/**
- * Integration test proving that the catalog's optimistic-retry loop actually
- * re-runs the transaction against a real Postgres-backed catalog when a
- * competing commit advances the snapshot lineage between this transaction's
- * read and its INSERT.
- *
- * Determinism is provided by [ConcurrentWriterHarness], which uses
- * the `beforeWriteTransactionAction` test seam in
- * [JdbcDucklakeCatalog] to park the loser before its first mutation.
- */
+/** A latch parks the first writer attempt before mutation so a real competing commit forces a deterministic retry. */
 class TestJdbcDucklakeCatalogConcurrentCommit {
     companion object {
         private var server: TestingDucklakePostgreSqlCatalogServer? = null

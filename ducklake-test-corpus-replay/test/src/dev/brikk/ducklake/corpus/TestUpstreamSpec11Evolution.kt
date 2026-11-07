@@ -35,8 +35,13 @@ class TestUpstreamSpec11Evolution {
         "alter/rename_struct_field_default.test", "aae190bed94e2eaba07c61ced8b87242f273c4dcd0ee577c379b536c734e3a90", 3)
 
     @Test
-    fun `upstream reordered native types are mirrored before flush and native goldens continue afterward`() = replayAndAssert(
-        "alter/struct_evolution_reorder.test", "3a742b719b404443b270e2d3b47f6b7b307d75fa9ac3358af1eed8846e71f7c2", 3, true)
+    fun `upstream reordered native types are mirrored before flush and native goldens continue afterward`() =
+        replayAndAssert(
+            "alter/struct_evolution_reorder.test",
+            "3a742b719b404443b270e2d3b47f6b7b307d75fa9ac3358af1eed8846e71f7c2",
+            3,
+            true,
+        )
 
     @Test
     fun `upstream integer widening and narrowing rejection are retained`() = replayAndAssert(
@@ -46,20 +51,34 @@ class TestUpstreamSpec11Evolution {
         val root = Path.of(System.getProperty("ducklake.corpus.root")).parent.parent
         val bytes = Files.readAllBytes(root.resolve("test/sql/$path"))
         assertThat(MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) })
-            .`as`("pristine upstream DuckLake 417a9117 $path").isEqualTo(digest)
+            .`as`("pristine upstream DuckLake 417a9117 $path")
+            .isEqualTo(digest)
         val file = SltParser.parse(path, String(bytes, Charsets.UTF_8))
         TestingDucklakeDuckDbQuackCatalogServer().use { server ->
-            Spec11InlineCorpusMirror(server, allowUnqualified = beforeFlush,
-                mirrorLimit = if (beforeFlush) mirrors else Int.MAX_VALUE).use { engine ->
-                val setup = SltStatement(0, "INSTALL quack; LOAD quack; CREATE SECRET(TYPE quack,TOKEN " +
-                    "'${server.getToken().replace("'", "''")}')", false, null, null)
-                val prepared = file.copy(records = listOf(setup) + file.records)
-                val result = ReplayDriver(engine, repoRoot = root, metadataRewriter = { server.getQuackAttachUri() }).replay(prepared)
-                assertThat(result.fileSkipReason).isNull()
-                assertThat(result.failed).`as`(path).isEmpty()
-                assertThat(result.skipped).isEmpty()
-                assertThat(engine.mirrors).`as`("$path required JVM read count").isEqualTo(mirrors)
-            }
+            Spec11InlineCorpusMirror(
+                    server,
+                    allowUnqualified = beforeFlush,
+                    mirrorLimit = if (beforeFlush) mirrors else Int.MAX_VALUE,
+                )
+                .use { engine ->
+                    val setup =
+                        SltStatement(
+                            0,
+                            "INSTALL quack; LOAD quack; CREATE SECRET(TYPE quack,TOKEN " +
+                                "'${server.getToken().replace("'", "''")}')",
+                            false,
+                            null,
+                            null,
+                        )
+                    val prepared = file.copy(records = listOf(setup) + file.records)
+                    val result =
+                        ReplayDriver(engine, repoRoot = root, metadataRewriter = { server.getQuackAttachUri() })
+                            .replay(prepared)
+                    assertThat(result.fileSkipReason).isNull()
+                    assertThat(result.failed).`as`(path).isEmpty()
+                    assertThat(result.skipped).isEmpty()
+                    assertThat(engine.mirrors).`as`("$path required JVM read count").isEqualTo(mirrors)
+                }
         }
     }
 }

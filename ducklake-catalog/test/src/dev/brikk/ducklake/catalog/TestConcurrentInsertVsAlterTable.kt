@@ -73,18 +73,18 @@ class TestConcurrentInsertVsAlterTable {
     fun insertRacingColumnRenameConflicts() {
         val loserFragment = DucklakeWriteFragment(
             "test_data/insert_vs_alter_table_loser.parquet",
-            /* fileSizeBytes */ 1024L,
-            /* footerSize */ 64L,
-            /* recordCount */ 5L,
+             1024L,
+             64L,
+             5L,
             listOf(
                 DucklakeFileColumnStats(
                     idColumnId,
                     32L,
-                    /* valueCount */ 5L,
-                    /* nullCount */ 0L,
+                     5L,
+                     0L,
                     "1",
                     "100",
-                    /* containsNan */ false,
+                     false,
                 ),
             ),
         )

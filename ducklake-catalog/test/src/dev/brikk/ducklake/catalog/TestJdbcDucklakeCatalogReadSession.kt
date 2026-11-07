@@ -23,7 +23,7 @@ import java.util.concurrent.Executors
 import java.util.function.Supplier
 
 /**
- * [DucklakeCatalog.readSession] (dev-docs/archive/TODO-rectify-from-eval.md R-D1): every read on the calling thread
+ * [DucklakeCatalog.readSession]: every read on the calling thread
  * inside the block sees ONE snapshot of the catalog, even while another writer commits or physically
  * deletes rows in between; other threads and reads after the block see the latest state; writes
  * inside a session are refused; nesting reuses the outer session.
@@ -75,18 +75,18 @@ class TestJdbcDucklakeCatalogReadSession {
                 val pool = Executors.newSingleThreadExecutor()
                 try {
                     otherThreadSaw = pool.submit<Long> { reader.currentSnapshotId }.get()
-                }
-                finally {
+                } finally {
                     pool.shutdownNow()
                 }
-            },
+            }
         )
         assertThat(insideFirst).isEqualTo(before)
         assertThat(insideAfterCommit).`as`("pinned snapshot: the concurrent commit is invisible").isEqualTo(before)
         assertThat(insideSchemas).doesNotContain("committed_during_session")
         assertThat(otherThreadSaw).`as`("other threads are not pinned").isEqualTo(before + 1)
         assertThat(reader.currentSnapshotId).`as`("after the block the latest state is visible").isEqualTo(before + 1)
-        assertThat(reader.listSchemas(reader.currentSnapshotId).map { it.schemaName }).contains("committed_during_session")
+        assertThat(reader.listSchemas(reader.currentSnapshotId).map { it.schemaName })
+            .contains("committed_during_session")
     }
 
     @Test
@@ -108,16 +108,21 @@ class TestJdbcDucklakeCatalogReadSession {
                 // end-snapshotted, so an unpinned second read would no longer see it.
                 DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { c ->
                     c.createStatement().use { st ->
-                        st.executeUpdate("DELETE FROM ducklake_file_partition_value WHERE data_file_id = ${victim.dataFileId}")
-                        st.executeUpdate("DELETE FROM ducklake_file_column_stats WHERE data_file_id = ${victim.dataFileId}")
+                        st.executeUpdate(
+                            ("DELETE FROM ducklake_file_partition_value WHERE data_file_id = " + "${victim.dataFileId}")
+                        )
+                        st.executeUpdate(
+                            ("DELETE FROM ducklake_file_column_stats WHERE data_file_id = " + "${victim.dataFileId}")
+                        )
                         st.executeUpdate("DELETE FROM ducklake_data_file WHERE data_file_id = ${victim.dataFileId}")
                     }
                 }
                 filesInside = reader.getDataFiles(table.tableId, s)
                 partitionsInside = reader.getFilePartitionValues(table.tableId, s)
-            },
+            }
         )
-        assertThat(filesInside.map { it.dataFileId }).`as`("second read inside the session still consistent")
+        assertThat(filesInside.map { it.dataFileId })
+            .`as`("second read inside the session still consistent")
             .containsExactlyInAnyOrderElementsOf(filesBefore.map { it.dataFileId })
         assertThat(partitionsInside.keys).contains(victim.dataFileId)
         assertThat(reader.getDataFiles(table.tableId, snapshot).map { it.dataFileId })
@@ -133,15 +138,17 @@ class TestJdbcDucklakeCatalogReadSession {
                 assertThatThrownBy { reader.createSchema("nope") }
                     .isInstanceOf(DucklakeInvalidOperationException::class.java)
                     .hasMessageContaining("readSession")
-                assertThatThrownBy { reader.analyzeTable(reader.getTable("test_schema", "simple_table", outer)!!.tableId) }
+                assertThatThrownBy {
+                        reader.analyzeTable(reader.getTable("test_schema", "simple_table", outer)!!.tableId)
+                    }
                     .isInstanceOf(DucklakeInvalidOperationException::class.java)
                 assertThatThrownBy { reader.removeScheduledFileRows(listOf(1L)) }
                     .isInstanceOf(DucklakeInvalidOperationException::class.java)
                 val nested = reader.readSession(Supplier { reader.currentSnapshotId })
                 assertThat(nested).isEqualTo(outer)
-            },
+            }
         )
-        // The failed writes left nothing behind and the session is fully released.
+
         assertThat(reader.getSchema("nope", reader.currentSnapshotId)).isNull()
         reader.createSchema("after_session_ok")
         assertThat(reader.getSchema("after_session_ok", reader.currentSnapshotId)).isNotNull()

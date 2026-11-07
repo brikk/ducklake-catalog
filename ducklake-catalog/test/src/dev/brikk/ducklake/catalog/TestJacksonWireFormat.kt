@@ -19,25 +19,7 @@ import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 
-/**
- * Golden wire-format lock for the `@JacksonSerializedInternalJavaCompatibleClass` catalog types.
- *
- * Each case serializes a representative instance through the SAME airlift
- * [JsonCodec] the production Trino fragment paths use, then asserts the JSON
- * string EXACTLY equals an embedded golden literal so the wire shape is frozen.
- * This is the regression net for an upcoming `Optional` -> `T?` change on the
- * Jackson-typed fields: the goldens below capture the CURRENT behaviour, so any
- * shape drift (e.g. `Optional` switching from value-or-absent to
- * `{"present":...}`, or empties becoming explicit `null`) fails loudly.
- *
- * Observed `Optional` behaviour with this codec (airlift registers the JDK8
- * module): a present `Optional`/`OptionalLong`/`OptionalInt` serializes as the
- * bare value; an empty one is OMITTED from the object entirely (not `null`, not
- * `{"present":false}`).
- *
- * [DucklakeNameMap] / [DucklakeNameMapEntry] are `@JvmRecord` like the rest and
- * round-trip through record components (see the dedicated cases below).
- */
+/** The production airlift codec is the wire-format oracle, including omitted nullable fields and record components. */
 class TestJacksonWireFormat {
     private fun <T> codec(type: Class<T>): JsonCodec<T> = JsonCodecFactory().jsonCodec(type)
 
@@ -51,8 +33,6 @@ class TestJacksonWireFormat {
         val c = codec(type)
         assertThat(c.fromJson(c.toJsonBytes(instance))).isEqualTo(instance)
     }
-
-    // --- DucklakeColumn (Optional<Long> endSnapshot, parentColumn) ---
 
     @Test
     fun columnOptionalPresent() {
@@ -77,8 +57,6 @@ class TestJacksonWireFormat {
         )
         assertRoundTrip(DucklakeColumn::class.java, instance)
     }
-
-    // --- DucklakeFileColumnStats (Optional<String> minValue, maxValue) ---
 
     @Test
     fun fileColumnStatsOptionalPresent() {
@@ -105,7 +83,7 @@ class TestJacksonWireFormat {
 
     @Test
     fun fileColumnStatsUnknownCountsAndNanAreOmitted() {
-        // W-D4: unknown statistics are nullable and simply absent on the wire; absent fields read back as null.
+        // unknown statistics are nullable and simply absent on the wire; absent fields read back as null.
         val instance = DucklakeFileColumnStats(1L, 512L, null, null, "a", "z", null)
         assertJson(
             DucklakeFileColumnStats::class.java,
@@ -114,8 +92,6 @@ class TestJacksonWireFormat {
         )
         assertRoundTrip(DucklakeFileColumnStats::class.java, instance)
     }
-
-    // --- DucklakeDeleteFragment (no Optional fields) ---
 
     @Test
     fun deleteFragment() {
@@ -132,8 +108,6 @@ class TestJacksonWireFormat {
         assertRoundTrip(DucklakeDeleteFragment::class.java,
             DucklakeDeleteFragment(11L, "del.puffin", 5L, 1024L, 0L, 2L, "puffin"))
     }
-
-    // --- DucklakeWriteFragment (OptionalLong partitionId, Optional<DucklakeNameMap> nameMap) ---
 
     @Test
     fun writeFragmentOptionalPresent() {
@@ -166,11 +140,9 @@ class TestJacksonWireFormat {
                 """"fileSizeBytes":1024,"footerSize":200,"recordCount":100,""" +
                 """"columnStats":[],"partitionValues":{}}""",
         )
-        // Round-trips because the empty fragment carries no name map (Optional.empty()).
+        // Round-trips because the empty fragment carries no name map (Optional.empty).
         assertRoundTrip(DucklakeWriteFragment::class.java, instance)
     }
-
-    // --- DucklakePartitionField (OptionalInt arity) ---
 
     @Test
     fun partitionFieldArityPresent() {
@@ -194,8 +166,6 @@ class TestJacksonWireFormat {
         assertRoundTrip(DucklakePartitionField::class.java, instance)
     }
 
-    // --- DucklakePartitionSpec (nested DucklakePartitionField list) ---
-
     @Test
     fun partitionSpec() {
         val instance = DucklakePartitionSpec(
@@ -210,8 +180,6 @@ class TestJacksonWireFormat {
         )
         assertRoundTrip(DucklakePartitionSpec::class.java, instance)
     }
-
-    // --- PartitionFieldSpec (OptionalInt arity) ---
 
     @Test
     fun partitionFieldSpecArityPresent() {
@@ -235,12 +203,6 @@ class TestJacksonWireFormat {
         assertRoundTrip(PartitionFieldSpec::class.java, instance)
     }
 
-    // --- DucklakeNameMapEntry / DucklakeNameMap (now proper @JvmRecord round-trip) ---
-    //
-    // Both are now @JvmRecord + @JacksonSerializedInternalJavaCompatibleClass.
-    // The airlift codec (RecordAutoDetectModule + ParameterNamesModule) correctly
-    // serializes and deserializes them via record components.
-
     @Test
     fun nameMapEntryRoundTrips() {
         val c = codec(DucklakeNameMapEntry::class.java)
@@ -258,8 +220,6 @@ class TestJacksonWireFormat {
     private fun <T> assertRoundTrip(c: JsonCodec<T>, instance: T) {
         assertThat(c.fromJson(c.toJsonBytes(instance))).isEqualTo(instance)
     }
-
-    // --- DucklakeDataFile (Optional<Long>/<String>/<Boolean> fields) ---
 
     @Test
     fun dataFileOptionalPresent() {
@@ -314,8 +274,6 @@ class TestJacksonWireFormat {
         assertThat(c.fromJson(c.toJson(instance.copy(rowIdStart = 0))).rowIdStart).isEqualTo(0L)
     }
 
-    // --- DucklakeSnapshotChange (Optional<String> fields) ---
-
     @Test
     fun snapshotChangeOptionalPresent() {
         val instance = DucklakeSnapshotChange(
@@ -345,8 +303,6 @@ class TestJacksonWireFormat {
         assertRoundTrip(DucklakeSnapshotChange::class.java, instance)
     }
 
-    // --- DucklakeColumnStats (Optional<String> minValue, maxValue) ---
-
     @Test
     fun columnStatsOptionalPresent() {
         val instance = DucklakeColumnStats(1L, 100L, 5L, 512L, "a", "z")
@@ -369,8 +325,6 @@ class TestJacksonWireFormat {
         )
         assertRoundTrip(DucklakeColumnStats::class.java, instance)
     }
-
-    // --- DucklakeSchema (Optional<Long> endSnapshot, Optional<String> path, Optional<Boolean> pathIsRelative) ---
 
     @Test
     fun schemaOptionalPresent() {
@@ -402,8 +356,6 @@ class TestJacksonWireFormat {
         assertRoundTrip(DucklakeSchema::class.java, instance)
     }
 
-    // --- DucklakeTable (Optional<Long> endSnapshot, Optional<String> path, Optional<Boolean> pathIsRelative) ---
-
     @Test
     fun tableOptionalPresent() {
         val uuid = java.util.UUID.fromString("00000000-0000-0000-0000-000000000002")
@@ -433,8 +385,6 @@ class TestJacksonWireFormat {
         )
         assertRoundTrip(DucklakeTable::class.java, instance)
     }
-
-    // --- DucklakeView (columnAliases list + tags map, nullable endSnapshot) ---
 
     @Test
     fun viewWithAliasesAndTags() {

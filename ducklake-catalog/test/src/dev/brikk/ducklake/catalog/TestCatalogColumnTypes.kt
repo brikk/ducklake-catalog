@@ -22,10 +22,14 @@ internal class TestCatalogColumnTypes {
         assertThat(CatalogColumnTypes.load(ctx, 9, 30)).isEqualTo(mapOf(1L to "float64", 3L to "int64", 5L to "int32"))
     }
 
-    @Test fun nestedLeafIdentitiesAreNotDiscardedByARootOnlyFilter() = database { ctx ->
-        ctx.execute("INSERT INTO ducklake_column VALUES(1,'struct',9,1,NULL,NULL),(2,'list',9,1,NULL,1)," +
-            "(3,'float64',9,1,NULL,2),(4,'int64',9,1,NULL,1)")
-        assertThat(CatalogColumnTypes.load(ctx, 9, 1)).isEqualTo(mapOf(1L to "struct", 2L to "list", 3L to "float64", 4L to "int64"))
+    @Test
+    fun nestedLeafIdentitiesAreNotDiscardedByARootOnlyFilter() = database { ctx ->
+        ctx.execute(
+            "INSERT INTO ducklake_column VALUES(1,'struct',9,1,NULL,NULL),(2,'list',9,1,NULL,1)," +
+                "(3,'float64',9,1,NULL,2),(4,'int64',9,1,NULL,1)"
+        )
+        assertThat(CatalogColumnTypes.load(ctx, 9, 1))
+            .isEqualTo(mapOf(1L to "struct", 2L to "list", 3L to "float64", 4L to "int64"))
     }
 
     @Test fun wideSchemasUseBoundedKeysetQueries() = database { ctx ->
@@ -67,10 +71,12 @@ internal class TestCatalogColumnTypes {
         }
     }
 
-    @Test fun typeTextIsCappedInSqlRatherThanAfterUnboundedTransfer() = database { ctx ->
+    @Test
+    fun typeTextIsCappedInSqlRatherThanAfterUnboundedTransfer() = database { ctx ->
         ctx.execute("INSERT INTO ducklake_column VALUES(1,repeat('x',10000),9,1,NULL,NULL)")
         val (recording, sql) = recording(ctx)
-        assertThatThrownBy { CatalogColumnTypes.load(recording, 9, 1) }.isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy { CatalogColumnTypes.load(recording, 9, 1) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
         assertThat(sql).singleElement().asString().contains("257", "substring", "limit 1025")
     }
 

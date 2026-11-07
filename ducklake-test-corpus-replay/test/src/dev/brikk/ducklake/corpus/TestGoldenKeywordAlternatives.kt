@@ -11,7 +11,7 @@ import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
 import java.nio.file.Path
 
-/** H16: CompareValues keeps raw cells; expanded keywords are exact-text alternatives, not new control syntax. */
+/** CompareValues keeps raw cells; expanded keywords are exact-text alternatives, not new control syntax. */
 internal class TestGoldenKeywordAlternatives {
     private val raw = "\${FOO}"
     private val oneHash = "1 values hashing to b026324c6904b2a9cb4b88d6d61c81d1"
@@ -24,16 +24,32 @@ internal class TestGoldenKeywordAlternatives {
         val definitions = env.entries.mapIndexed { index, (name, value) -> SltTestEnv(index + 1, name, value) }
         return parsed.copy(records = definitions + parsed.records)
     }
-    private fun run(sql: String, expected: List<String>, types: String = "T", env: Map<String, String> = mapOf("FOO" to "bar"),
-        sort: String = "nosort") = ReplayDriver().replay(file(query(sql, expected, types, sort), env))
-    private fun passes(sql: String, expected: List<String>, types: String = "T", env: Map<String, String> = mapOf("FOO" to "bar"),
-        sort: String = "nosort") = run(sql, expected, types, env, sort).also {
-        assertThat(it.fileSkipReason).isNull()
-        assertThat(it.failed).isEmpty()
-        assertThat(it.skipped).isEmpty()
-        assertThat(it.passed).isEqualTo(1)
-    }
-    private fun fails(sql: String, expected: List<String>, types: String = "T", env: Map<String, String> = mapOf("FOO" to "bar")) {
+    private fun run(
+        sql: String,
+        expected: List<String>,
+        types: String = "T",
+        env: Map<String, String> = mapOf("FOO" to "bar"),
+        sort: String = "nosort",
+    ) = ReplayDriver().replay(file(query(sql, expected, types, sort), env))
+    private fun passes(
+        sql: String,
+        expected: List<String>,
+        types: String = "T",
+        env: Map<String, String> = mapOf("FOO" to "bar"),
+        sort: String = "nosort",
+    ) =
+        run(sql, expected, types, env, sort).also {
+            assertThat(it.fileSkipReason).isNull()
+            assertThat(it.failed).isEmpty()
+            assertThat(it.skipped).isEmpty()
+            assertThat(it.passed).isEqualTo(1)
+        }
+    private fun fails(
+        sql: String,
+        expected: List<String>,
+        types: String = "T",
+        env: Map<String, String> = mapOf("FOO" to "bar"),
+    ) {
         val result = run(sql, expected, types, env)
         assertThat(result.fileSkipReason).isNull()
         assertThat(result.skipped).isEmpty()
@@ -62,8 +78,14 @@ internal class TestGoldenKeywordAlternatives {
             passes("SELECT v FROM (VALUES(1,${literal()}),(2,'bar'))t(i,v) ORDER BY i", listOf(raw, raw), sort = sort)
         }
     }
-    @Test fun rowsortCanKeepALiteralRawTokenAheadOfItsCompanion() {
-        passes("SELECT ${literal("X")} UNION ALL SELECT 'a'", listOf("\${X}", "a"), env = mapOf("X" to "z"), sort = "rowsort")
+    @Test
+    fun rowsortCanKeepALiteralRawTokenAheadOfItsCompanion() {
+        passes(
+            "SELECT ${literal("X")} UNION ALL SELECT 'a'",
+            listOf("\${X}", "a"),
+            env = mapOf("X" to "z"),
+            sort = "rowsort",
+        )
     }
     @Test fun rowsortUsesValidGivenPositionsBeforeRawTokenSorting() {
         passes("SELECT 'z' UNION ALL SELECT 'a'", listOf("a", "\${X}"), env = mapOf("X" to "z"), sort = "rowsort")
@@ -118,11 +140,18 @@ internal class TestGoldenKeywordAlternatives {
         fails("SELECT 'true'", listOf("\${B}"), "I", mapOf("B" to "1"))
     }
 
-    @Test fun aRawExactMatchDoesNotAttemptAnUnneededHugeExpansion() {
-        passes("SELECT repeat(${literal("X")},1000)", listOf("\${X}".repeat(1000)), env = mapOf("X" to "x".repeat(100_000)))
+    @Test
+    fun aRawExactMatchDoesNotAttemptAnUnneededHugeExpansion() {
+        passes(
+            "SELECT repeat(${literal("X")},1000)",
+            listOf("\${X}".repeat(1000)),
+            env = mapOf("X" to "x".repeat(100_000)),
+        )
     }
-    @Test fun aNeededHugeExpansionStillHitsTheExistingResourceBudget() {
-        val result = run("SELECT 'not-the-raw-token'", listOf("\${X}".repeat(1000)), env = mapOf("X" to "x".repeat(100_000)))
+    @Test
+    fun aNeededHugeExpansionStillHitsTheExistingResourceBudget() {
+        val result =
+            run("SELECT 'not-the-raw-token'", listOf("\${X}".repeat(1000)), env = mapOf("X" to "x".repeat(100_000)))
         assertThat(result.fileSkipReason).startsWith("RESOURCE LIMIT:")
         assertThat(result.passed).isZero()
         assertThat(result.queryCoverage!!.oraclePasses).isZero()
@@ -142,15 +171,25 @@ internal class TestGoldenKeywordAlternatives {
 
     private fun mirrorCase(sql: String, expected: String, returned: String): Pair<FileResult, List<String>> {
         val calls = mutableListOf<String>()
-        val engine = object : ReplayReadEngine {
-            override val name = "keyword-golden-control"
-            override fun connect(attachment: OracleAttachment) = Unit
-            override fun executeQuery(sql: String): List<List<String?>> { calls += sql; return listOf(listOf(returned)) }
-            override fun close() = Unit
-        }
-        val setup = "statement ok\nLOAD ducklake\n\nstatement ok\nATTACH 'ducklake:{TEST_DIR}/meta.db' AS lake " +
-            "(DATA_PATH '{TEST_DIR}/data',DUCKLAKE_VERSION '1.0',AUTOMATIC_MIGRATION FALSE)\n\n"
-        val result = ReplayDriver(engine).replay(file(setup + query(sql, listOf(expected), "T", "nosort"), mapOf("FOO" to "bar")))
+        val engine =
+            object : ReplayReadEngine {
+                override val name = "keyword-golden-control"
+
+                override fun connect(attachment: OracleAttachment) = Unit
+
+                override fun executeQuery(sql: String): List<List<String?>> {
+                    calls += sql
+                    return listOf(listOf(returned))
+                }
+
+                override fun close() = Unit
+            }
+        val setup =
+            "statement ok\nLOAD ducklake\n\nstatement ok\nATTACH 'ducklake:{TEST_DIR}/meta.db' AS lake " +
+                "(DATA_PATH '{TEST_DIR}/data',DUCKLAKE_VERSION '1.0',AUTOMATIC_MIGRATION FALSE)\n\n"
+        val result =
+            ReplayDriver(engine)
+                .replay(file(setup + query(sql, listOf(expected), "T", "nosort"), mapOf("FOO" to "bar")))
         return result to calls
     }
     @Test fun aRawGoldenPassMirrorsTheOriginalRowsNotExpandedExpectations() {
@@ -180,13 +219,18 @@ internal class TestGoldenKeywordAlternatives {
         assertThat(result.failed).isEmpty()
         assertThat(result.passed).isEqualTo(2)
     }
-    @Test fun comparisonWithoutAnExpansionCallbackKeepsTheOldPublicContract() {
+    @Test
+    fun comparisonWithoutAnExpansionCallbackKeepsTheOldPublicContract() {
         val q = SltQuery(1, "SELECT 1", "T", SortMode.NOSORT, null, null, listOf(raw))
-        assertThat(GoldenComparator.compare(q, listOf(listOf(raw)), listOf("VARCHAR"))).isEqualTo(GoldenComparator.Comparison.Match)
+        assertThat(GoldenComparator.compare(q, listOf(listOf(raw)), listOf("VARCHAR")))
+            .isEqualTo(GoldenComparator.Comparison.Match)
         assertThat(GoldenComparator.compare(q, listOf(listOf("bar")), listOf("VARCHAR")))
             .isInstanceOf(GoldenComparator.Comparison.Mismatch::class.java)
     }
-    @Test fun unknownKeywordsRemainLiteral() { passes("SELECT ${literal("UNKNOWN")}", listOf("\${UNKNOWN}"), env = emptyMap()) }
+    @Test
+    fun unknownKeywordsRemainLiteral() {
+        passes("SELECT ${literal("UNKNOWN")}", listOf("\${UNKNOWN}"), env = emptyMap())
+    }
     @Test fun rawWhitespaceRemainsSignificantAroundAMacro() {
         passes("SELECT ' '||${literal()}||' '", listOf(" $raw "))
         fails("SELECT ${literal()}", listOf(" $raw "))
@@ -198,14 +242,29 @@ internal class TestGoldenKeywordAlternatives {
         assertThat(result.passed).isEqualTo(1)
     }
 
-    @Test fun rawExactNativeBooleanAndHashMatchesDoNotInvokeTheCallback() {
+    @Test
+    fun rawExactNativeBooleanAndHashMatchesDoNotInvokeTheCallback() {
         val q = SltQuery(1, "SELECT 1", "T", SortMode.NOSORT, null, null, listOf(raw))
         val never: (String) -> String = { error("unexpected expansion") }
         assertThat(GoldenComparator.compare(q, listOf(listOf(raw)), listOf("VARCHAR"), never))
             .isEqualTo(GoldenComparator.Comparison.Match)
-        assertThat(GoldenComparator.compare(q.copy(expected = listOf("1")), listOf(listOf("true")), listOf("BOOLEAN"), never))
+        assertThat(
+                GoldenComparator.compare(
+                    q.copy(expected = listOf("1")),
+                    listOf(listOf("true")),
+                    listOf("BOOLEAN"),
+                    never,
+                )
+            )
             .isEqualTo(GoldenComparator.Comparison.Match)
-        assertThat(GoldenComparator.compare(q.copy(expected = listOf(oneHash)), listOf(listOf("1")), listOf("INTEGER"), never))
+        assertThat(
+                GoldenComparator.compare(
+                    q.copy(expected = listOf(oneHash)),
+                    listOf(listOf("1")),
+                    listOf("INTEGER"),
+                    never,
+                )
+            )
             .isEqualTo(GoldenComparator.Comparison.Match)
     }
 

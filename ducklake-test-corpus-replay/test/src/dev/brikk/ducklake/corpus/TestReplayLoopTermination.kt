@@ -7,18 +7,25 @@ import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
 import java.nio.file.Path
 
-/** H12: malformed loop bodies and even the file prefix must not produce oracle/backend effects. */
+/** Malformed loop bodies and even the file prefix must not produce oracle/backend effects. */
 internal class TestReplayLoopTermination {
     private fun statement(sql: String) = "statement ok\n$sql\n\n"
-    private fun copy(path: Path) = statement("COPY (SELECT 1 AS value) TO '${path.toString().replace("'", "''")}' (FORMAT CSV)")
+    private fun copy(path: Path) =
+        statement(("COPY (SELECT 1 AS value) TO '${path.toString().replace("'", "''")}' " + "(FORMAT CSV)"))
 
     private fun refused(root: Path, header: String, nested: Boolean = false) {
         val prefix = root.resolve("prefix.csv")
         val body = root.resolve("body.csv")
-        val text = copy(prefix) + "$header\n\n" +
-            (if (nested) "loop j 0 1\n\n" else "") + copy(body) + (if (nested) "endloop\n" else "")
+        val text =
+            copy(prefix) +
+                "$header\n\n" +
+                (if (nested) "loop j 0 1\n\n" else "") +
+                copy(body) +
+                (if (nested) "endloop\n" else "")
         val result = ReplayDriver().replay(SltParser.parse("unterminated.test", text))
-        assertThat(Files.exists(prefix)).describedAs("prefix SQL must not execute before unsupported preflight").isFalse()
+        assertThat(Files.exists(prefix))
+            .describedAs("prefix SQL must not execute before unsupported preflight")
+            .isFalse()
         assertThat(Files.exists(body)).describedAs("an unclosed body must not execute").isFalse()
         assertThat(result.fileSkipReason).contains("unsupported construct 'loop'").doesNotContain("CRASH", "TIMEOUT")
         assertThat(result.outcomes).isEmpty()
@@ -27,35 +34,61 @@ internal class TestReplayLoopTermination {
 
     @Test fun aTruncatedNumericLoopCannotExecuteItsBodyOrPrefix(@TempDir root: Path) = refused(root, "loop i 0 1")
 
-    @Test fun aTruncatedForeachCannotExecuteItsBodyOrPrefix(@TempDir root: Path) {
+    @Test
+    fun aTruncatedForeachCannotExecuteItsBodyOrPrefix(@TempDir root: Path) {
         val prefix = root.resolve("prefix.csv")
         val body = root.resolve("body.csv")
-        val result = ReplayDriver().replay(SltParser.parse("foreach.test", copy(prefix) + "foreach i one\n\n" + copy(body)))
+        val result =
+            ReplayDriver().replay(SltParser.parse("foreach.test", copy(prefix) + "foreach i one\n\n" + copy(body)))
         assertThat(Files.exists(prefix)).isFalse()
         assertThat(Files.exists(body)).isFalse()
         assertThat(result.fileSkipReason).contains("unsupported construct 'foreach'")
         assertThat(result.outcomes).isEmpty()
     }
 
-    @Test fun zeroIterationLoopsMustStillBeTerminatedBeforeAnythingExecutes(@TempDir root: Path) = refused(root, "loop i 1 1")
-    @Test fun anInnerEndloopDoesNotPermitAnUnclosedOuterBodyToRun(@TempDir root: Path) = refused(root, "loop i 0 1", true)
+    @Test
+    fun zeroIterationLoopsMustStillBeTerminatedBeforeAnythingExecutes(@TempDir root: Path) = refused(root, "loop i 1 1")
+    @Test
+    fun anInnerEndloopDoesNotPermitAnUnclosedOuterBodyToRun(@TempDir root: Path) = refused(root, "loop i 0 1", true)
     @Test fun aModelledConditionalDoesNotMakeTheMissingTerminatorSafe(@TempDir root: Path) =
         refused(root, "onlyif duckdb\nloop i 0 1")
 
-    @Test fun staticUnsupportedPreflightPreventsBackendRewritingAndMirrorConnection() {
+    @Test
+    fun staticUnsupportedPreflightPreventsBackendRewritingAndMirrorConnection() {
         var rewrites = 0
         var connects = 0
         var queries = 0
-        val engine = object : ReplayReadEngine {
-            override val name = "termination-preflight-control"
-            override fun connect(attachment: OracleAttachment) { connects++ }
-            override fun executeQuery(sql: String): List<List<String?>> { queries++; return listOf(listOf("1")) }
-            override fun close() = Unit
-        }
-        val setup = statement("LOAD ducklake") + statement("ATTACH 'ducklake:{TEST_DIR}/meta.db' AS lake " +
-            "(DATA_PATH '{TEST_DIR}/data',DUCKLAKE_VERSION '1.0',AUTOMATIC_MIGRATION FALSE)")
+        val engine =
+            object : ReplayReadEngine {
+                override val name = "termination-preflight-control"
+
+                override fun connect(attachment: OracleAttachment) {
+                    connects++
+                }
+
+                override fun executeQuery(sql: String): List<List<String?>> {
+                    queries++
+                    return listOf(listOf("1"))
+                }
+
+                override fun close() = Unit
+            }
+        val setup =
+            statement("LOAD ducklake") +
+                statement(
+                    "ATTACH 'ducklake:{TEST_DIR}/meta.db' AS lake " +
+                        "(DATA_PATH '{TEST_DIR}/data',DUCKLAKE_VERSION '1.0',AUTOMATIC_MIGRATION FALSE)"
+                )
         val text = setup + "loop i 0 1\n\nquery I\nSELECT 1\n----\n1\n\n"
-        val result = ReplayDriver(engine, metadataRewriter = { rewrites++; it }).replay(SltParser.parse("preflight.test", text))
+        val result =
+            ReplayDriver(
+                    engine,
+                    metadataRewriter = {
+                        rewrites++
+                        it
+                    },
+                )
+                .replay(SltParser.parse("preflight.test", text))
         assertThat(result.fileSkipReason).contains("unsupported construct 'loop'")
         assertThat(result.outcomes).isEmpty()
         assertThat(rewrites).isZero()
@@ -79,10 +112,13 @@ internal class TestReplayLoopTermination {
         assertThat(result.crashes).isEmpty()
     }
 
-    @Test fun theSameFixtureWithARealTerminatorExecutesBothOwnedWrites(@TempDir root: Path) {
+    @Test
+    fun theSameFixtureWithARealTerminatorExecutesBothOwnedWrites(@TempDir root: Path) {
         val prefix = root.resolve("prefix.csv")
         val body = root.resolve("body.csv")
-        val result = ReplayDriver().replay(SltParser.parse("closed.test", copy(prefix) + "loop i 0 1\n\n" + copy(body) + "endloop\n"))
+        val result =
+            ReplayDriver()
+                .replay(SltParser.parse("closed.test", copy(prefix) + "loop i 0 1\n\n" + copy(body) + "endloop\n"))
         assertThat(result.fileSkipReason).isNull()
         assertThat(result.failed).isEmpty()
         assertThat(result.skipped).isEmpty()

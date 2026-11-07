@@ -85,11 +85,6 @@ class TestJdbcDucklakeCatalogDropTableStatsInterop {
             }
         }
 
-    /**
-     * Shared tail: the stats rows are gone, our reader reports no table stats, DuckDB still loads
-     * the catalog and time-travels into the dropped table, and expiring every snapshot that kept
-     * the table alive — natively and through our own expiry — needs no stats rows.
-     */
     private fun assertDroppedTableStatsAreGone(name: String, tableId: Long, createdAt: Long, droppedAt: Long) {
         assertThat(statsRowCounts(tableId)).`as`("stats rows after drop").isEqualTo(0L to 0L)
         assertThat(catalog.getTableStats(tableId)).isNull()
@@ -110,12 +105,20 @@ class TestJdbcDucklakeCatalogDropTableStatsInterop {
             c.createStatement().use { st ->
                 st.execute("CALL ducklake_expire_snapshots('lake', versions => [${alive.joinToString()}])")
             }
-            assertThat(duckDbScalar(c, "SELECT count(*) FROM lake.snapshots() WHERE snapshot_id IN (${alive.joinToString()})"))
+            assertThat(
+                    duckDbScalar(
+                        c,
+                        ("SELECT count(*) FROM lake.snapshots() WHERE snapshot_id IN (" + "${alive.joinToString()})"),
+                    )
+                )
                 .isZero()
-            // The catalog still loads and serves the surviving tables afterwards.
+
             assertThat(duckDbScalar(c, "SELECT count(*) FROM lake.test_schema.simple_table")).isEqualTo(5L)
         }
-        assertThat(count("SELECT count(*) FROM ducklake_snapshot WHERE snapshot_id IN (${alive.joinToString()})")).isZero()
+        assertThat(
+                count(("SELECT count(*) FROM ducklake_snapshot WHERE snapshot_id IN (" + "${alive.joinToString()})"))
+            )
+            .isZero()
         assertThat(catalog.getTable("test_schema", name, catalog.currentSnapshotId)).isNull()
     }
 
@@ -142,34 +145,47 @@ class TestJdbcDucklakeCatalogDropTableStatsInterop {
         val name = "jvm_dropped"
         val createdAt = catalog.currentSnapshotId + 1
         catalog.createTable(
-            "test_schema", name,
+            "test_schema",
+            name,
             listOf(TableColumnSpec.leaf("id", "int32", true), TableColumnSpec.leaf("label", "varchar", true)),
-            null, null,
+            null,
+            null,
         )
         val tableId = catalog.getTable("test_schema", name, catalog.currentSnapshotId)!!.tableId
-        val columns = catalog.getTableColumns(tableId, catalog.currentSnapshotId).associate { it.columnName to it.columnId }
+        val columns =
+            catalog.getTableColumns(tableId, catalog.currentSnapshotId).associate { it.columnName to it.columnId }
         // A real file, with DuckLake field ids, so DuckDB can time-travel into the table after the drop.
         val path = withDuckDb { c ->
             val file = isolated.dataDir.resolve("jvm_dropped.parquet").toAbsolutePath()
             c.createStatement().use { st ->
                 st.execute(
                     "COPY (SELECT * FROM (VALUES (1, 'one'), (2, 'two')) t(id, label)) TO '$file' " +
-                        "(FORMAT PARQUET, FIELD_IDS {id: ${columns.getValue("id")}, label: ${columns.getValue("label")}})",
+                        ("(FORMAT PARQUET, FIELD_IDS {id: ${columns.getValue("id")}, label: " +
+                            "${columns.getValue("label")}})")
                 )
             }
             file.toString()
         }
         catalog.commitInsert(
             tableId,
-            listOf(DucklakeWriteFragment(
-                path = path, pathIsRelative = false, fileFormat = "parquet",
-                fileSizeBytes = java.io.File(path).length(), footerSize = 0L, recordCount = 2L,
-                columnStats = listOf(
-                    DucklakeFileColumnStats(columns.getValue("id"), 8L, 2L, 0L, "1", "2", false),
-                    DucklakeFileColumnStats(columns.getValue("label"), 8L, 2L, 0L, "one", "two", false),
-                ),
-                partitionValues = emptyMap(), partitionId = null, nameMap = null,
-            )),
+            listOf(
+                DucklakeWriteFragment(
+                    path = path,
+                    pathIsRelative = false,
+                    fileFormat = "parquet",
+                    fileSizeBytes = java.io.File(path).length(),
+                    footerSize = 0L,
+                    recordCount = 2L,
+                    columnStats =
+                        listOf(
+                            DucklakeFileColumnStats(columns.getValue("id"), 8L, 2L, 0L, "1", "2", false),
+                            DucklakeFileColumnStats(columns.getValue("label"), 8L, 2L, 0L, "one", "two", false),
+                        ),
+                    partitionValues = emptyMap(),
+                    partitionId = null,
+                    nameMap = null,
+                )
+            ),
         )
         assertThat(statsRowCounts(tableId)).`as`("commitInsert wrote table + column stats").isEqualTo(1L to 2L)
 

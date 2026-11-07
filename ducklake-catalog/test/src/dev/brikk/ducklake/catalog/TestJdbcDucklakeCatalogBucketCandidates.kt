@@ -18,20 +18,25 @@ import org.junit.jupiter.api.Test
 import java.sql.DriverManager
 import java.sql.Statement
 
-/** UF-04: the catalog transports stored bucket assignments; it does not hash predicates or prune. */
+/** The catalog transports stored bucket assignments; it does not hash predicates or prune. */
 class TestJdbcDucklakeCatalogBucketCandidates {
     @Test
     fun nanAndNestedZeroBucketsRemainUnmodifiedAndAllFilesAreOffered() {
         TestingDucklakePostgreSqlCatalogServer().use { server ->
             val fixture = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "bucket-candidates")
             val config = fixture.config(1)
-            DriverManager.getConnection("jdbc:duckdb:").use { native -> native.createStatement().use { st ->
-                st.execute("LOAD ducklake; LOAD postgres")
-                st.execute("ATTACH '${fixture.duckDbAttachUri}' AS lake (DATA_PATH '${fixture.dataDir.toAbsolutePath()}',METADATA_CATALOG 'meta')")
-                JdbcDucklakeCatalog(config).use { catalog ->
-                    verifyCases(catalog, st)
+            DriverManager.getConnection("jdbc:duckdb:").use { native ->
+                native.createStatement().use { st ->
+                    st.execute("LOAD ducklake; LOAD postgres")
+                    st.execute(
+                        ("ATTACH '${fixture.duckDbAttachUri}' AS lake (DATA_PATH '" +
+                            "${fixture.dataDir.toAbsolutePath()}',METADATA_CATALOG 'meta')")
+                    )
+                    JdbcDucklakeCatalog(config).use { catalog ->
+                        verifyCases(catalog, st)
+                    }
                 }
-            } }
+            }
         }
     }
 
@@ -54,18 +59,25 @@ class TestJdbcDucklakeCatalogBucketCandidates {
         val table = catalog.getTable("test_schema", name, snapshot)!!
         val column = catalog.getTableColumns(table.tableId, snapshot).single { it.columnName == "d" }
         val spec = catalog.getPartitionSpecs(table.tableId, snapshot).single()
-        assertThat(spec.fields.single()).isEqualTo(DucklakePartitionField(0, column.columnId, DucklakePartitionTransform.BUCKET, 8))
+        assertThat(spec.fields.single())
+            .isEqualTo(DucklakePartitionField(0, column.columnId, DucklakePartitionTransform.BUCKET, 8))
         val files = catalog.getDataFiles(table.tableId, snapshot)
         assertThat(files).hasSize(2)
         assertThat(files.map { it.partitionId }).containsOnly(spec.partitionId)
         val stored = catalog.getFilePartitionValues(table.tableId, snapshot)
         assertThat(stored.keys).containsExactlyInAnyOrderElementsOf(files.map { it.dataFileId })
         assertThat(stored.values.map { it.single().partitionValue }).doesNotContainNull()
-        st.executeQuery("SELECT p.data_file_id,p.partition_value FROM meta.ducklake_file_partition_value p " +
-            "JOIN meta.ducklake_data_file f USING (data_file_id) WHERE f.table_id=${table.tableId} ORDER BY 1 LIMIT 3").use { rs ->
-            val raw = generateSequence { if (rs.next()) rs.getLong(1) to rs.getString(2) else null }.toList().toMap()
-            assertThat(stored.mapValues { it.value.single().partitionValue }).isEqualTo(raw)
-        }
+        st.executeQuery(
+                "SELECT p.data_file_id,p.partition_value FROM meta.ducklake_file_partition_value p " +
+                    ("JOIN meta.ducklake_data_file f USING (data_file_id) WHERE f.table_id=" +
+                        "${table.tableId} ORDER BY 1 LIMIT 3")
+            )
+            .use { rs ->
+                val raw = generateSequence {
+                    if (rs.next()) rs.getLong(1) to rs.getString(2) else null
+                }.toList().toMap()
+                assertThat(stored.mapValues { it.value.single().partitionValue }).isEqualTo(raw)
+            }
         // No predicate/hashing enters the catalog API. In particular it must not
         // discard one of the differently hashed but equal NaN / nested-zero files.
         st.executeQuery("SELECT k FROM lake.test_schema.$name ORDER BY k").use { rs ->

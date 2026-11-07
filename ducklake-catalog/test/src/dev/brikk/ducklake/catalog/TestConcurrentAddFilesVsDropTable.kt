@@ -110,11 +110,11 @@ class TestConcurrentAddFilesVsDropTable {
                     DucklakeNameMapEntry("id", columnId)))
             return DucklakeWriteFragment(
                     path,
-                    /* pathIsRelative = */ false,
+                     false,
                     "parquet",
-                    /* fileSizeBytes = */ 1024L,
-                    /* footerSize = */ 64L,
-                    /* recordCount = */ 5L,
+                     1024L,
+                     64L,
+                     5L,
                     listOf(colStats),
                     emptyMap(),
                     null,

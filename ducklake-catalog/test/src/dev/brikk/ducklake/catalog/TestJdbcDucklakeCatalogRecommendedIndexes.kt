@@ -68,8 +68,30 @@ class TestJdbcDucklakeCatalogRecommendedIndexes {
 
     private fun postgresIndexNames(): Set<String> = withPostgres { c ->
         c.createStatement().use { st ->
-            st.executeQuery("SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE 'idx_ducklake_%'").use { rs ->
-                generateSequence { if (rs.next()) rs.getString(1) else null }.toSet()
+            st.executeQuery(
+                    ("SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND " +
+                        "indexname LIKE 'idx_ducklake_%'")
+                )
+                .use { rs ->
+                    generateSequence { if (rs.next()) rs.getString(1) else null }.toSet()
+                }
+        }
+    }
+
+    private fun assertIndexColumns() {
+        withPostgres { c ->
+            for (index in DucklakeRecommendedIndexes.ALL) {
+                c.metaData.getIndexInfo(null, "public", index.table, false, false).use { rs ->
+                    val columns = generateSequence {
+                        if (rs.next()) rs else null
+                    }
+                        .filter { it.getString("INDEX_NAME") == index.name }
+                        .map { it.getShort("ORDINAL_POSITION") to it.getString("COLUMN_NAME") }
+                        .sortedBy { it.first }
+                        .map { it.second }
+                        .toList()
+                    assertThat(columns).`as`(index.name).containsExactlyElementsOf(index.columns)
+                }
             }
         }
     }
@@ -90,32 +112,29 @@ class TestJdbcDucklakeCatalogRecommendedIndexes {
         assertThat(second.existing).containsExactlyElementsOf(expected)
         assertThat(postgresIndexNames()).containsExactlyInAnyOrderElementsOf(expected)
 
-        // Every index actually keys the columns it advertises.
-        withPostgres { c ->
-            for (index in DucklakeRecommendedIndexes.ALL) {
-                c.metaData.getIndexInfo(null, "public", index.table, false, false).use { rs ->
-                    val columns = generateSequence { if (rs.next()) rs else null }
-                        .filter { it.getString("INDEX_NAME") == index.name }
-                        .map { it.getShort("ORDINAL_POSITION") to it.getString("COLUMN_NAME") }
-                        .sortedBy { it.first }.map { it.second }.toList()
-                    assertThat(columns).`as`(index.name).containsExactlyElementsOf(index.columns)
-                }
-            }
-        }
-
-        // The indexed catalog is still a working DuckLake for this library ...
+        assertIndexColumns()
         catalog.createTable("test_schema", "indexed_t", listOf(TableColumnSpec.leaf("id", "int32", true)), null, null)
         val tableId = catalog.getTable("test_schema", "indexed_t", catalog.currentSnapshotId)!!.tableId
         val idColumn = catalog.getTableColumns(tableId, catalog.currentSnapshotId).single().columnId
-        catalog.commitInsert(tableId, listOf(DucklakeWriteFragment("indexed.parquet", 100L, 0L, 2L,
-            listOf(DucklakeFileColumnStats(idColumn, 8L, 2L, 0L, "1", "2", false)))))
+        catalog.commitInsert(
+            tableId,
+            listOf(
+                DucklakeWriteFragment(
+                    "indexed.parquet",
+                    100L,
+                    0L,
+                    2L,
+                    listOf(DucklakeFileColumnStats(idColumn, 8L, 2L, 0L, "1", "2", false)),
+                )
+            ),
+        )
         val snapshot = catalog.currentSnapshotId
         assertThat(catalog.getDataFiles(tableId, snapshot)).hasSize(1)
         assertThat(catalog.getColumnStats(tableId, snapshot).single().maxValue).isEqualTo("2")
         assertThat(catalog.getTableStats(tableId)!!.recordCount).isEqualTo(2L)
         catalog.dropTable("test_schema", "indexed_t")
         assertThat(catalog.getTable("test_schema", "indexed_t", catalog.currentSnapshotId)).isNull()
-        // ... and for stock DuckDB, writes included.
+
         withDuckDb { c ->
             c.createStatement().use { st ->
                 st.execute("CREATE TABLE lake.test_schema.native_indexed(id INTEGER)")
@@ -127,7 +146,9 @@ class TestJdbcDucklakeCatalogRecommendedIndexes {
                 st.execute("DROP TABLE lake.test_schema.native_indexed")
             }
         }
-        assertThat(postgresIndexNames()).`as`("nothing above disturbed the indexes").containsExactlyInAnyOrderElementsOf(expected)
+        assertThat(postgresIndexNames())
+            .`as`("nothing above disturbed the indexes")
+            .containsExactlyInAnyOrderElementsOf(expected)
     }
 
     @Test
@@ -141,24 +162,34 @@ class TestJdbcDucklakeCatalogRecommendedIndexes {
             val columns = table.fields().map { it.name }
             assertThat(columns).`as`("${index.name} columns").containsAll(index.columns)
             assertThat(index.createStatement(ifNotExists = true))
-                .isEqualTo("CREATE INDEX IF NOT EXISTS ${index.name} ON ${index.table} (${index.columns.joinToString(", ")})")
+                .isEqualTo(
+                    ("CREATE INDEX IF NOT EXISTS ${index.name} ON ${index.table} (" +
+                        "${index.columns.joinToString(", ")})")
+                )
         }
         assertThat(DucklakeRecommendedIndexes.supports(SQLDialect.POSTGRES)).isTrue()
         assertThat(DucklakeRecommendedIndexes.supports(SQLDialect.MYSQL)).isTrue()
         assertThat(DucklakeRecommendedIndexes.supports(SQLDialect.DUCKDB)).isFalse()
         assertThat(DucklakeRecommendedIndexes.createStatements(SQLDialect.DUCKDB)).isEmpty()
-        assertThat(DucklakeRecommendedIndexes.createStatements(SQLDialect.MYSQL))
-            .allSatisfy { assertThat(it).startsWith("CREATE INDEX idx_ducklake_").doesNotContain("IF NOT EXISTS") }
-        assertThat(DucklakeRecommendedIndexes.createStatements(SQLDialect.POSTGRES))
-            .allSatisfy { assertThat(it).startsWith("CREATE INDEX IF NOT EXISTS idx_ducklake_") }
+        assertThat(DucklakeRecommendedIndexes.createStatements(SQLDialect.MYSQL)).allSatisfy {
+            assertThat(it).startsWith("CREATE INDEX idx_ducklake_").doesNotContain("IF NOT EXISTS")
+        }
+        assertThat(DucklakeRecommendedIndexes.createStatements(SQLDialect.POSTGRES)).allSatisfy {
+            assertThat(it).startsWith("CREATE INDEX IF NOT EXISTS idx_ducklake_")
+        }
     }
 
     @Test
     fun userDocumentationListsExactlyTheRecommendedSet() {
         val doc = locate(Paths.get("docs", "RECOMMENDED-INDEXES.md"))
         val text = Files.readString(doc)
-        val documented = Regex("""^CREATE INDEX IF NOT EXISTS .*;$""", RegexOption.MULTILINE).findAll(text).map { it.value.removeSuffix(";") }.toList()
-        assertThat(documented).containsExactlyElementsOf(DucklakeRecommendedIndexes.createStatements(SQLDialect.POSTGRES))
+        val documented =
+            Regex("""^CREATE INDEX IF NOT EXISTS .*;$""", RegexOption.MULTILINE)
+                .findAll(text)
+                .map { it.value.removeSuffix(";") }
+                .toList()
+        assertThat(documented)
+            .containsExactlyElementsOf(DucklakeRecommendedIndexes.createStatements(SQLDialect.POSTGRES))
     }
 
     private fun locate(relative: Path): Path {

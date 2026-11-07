@@ -65,22 +65,29 @@ class TestGeometryComparison {
     fun `geometry normalization works with legacy arrow lambdas disabled`() {
         DriverManager.getConnection("jdbc:duckdb:").use { connection ->
             connection.createStatement().use { it.execute("SET lambda_syntax = 'DISABLE_SINGLE_ARROW'") }
-            val expressions = listOf(
-                "['POINT(1 2)'::GEOMETRY, NULL]",
-                "[NULL, 'POINT EMPTY'::GEOMETRY]::GEOMETRY[2]",
-                "MAP(['POINT(1 2)'::GEOMETRY], ['POINT EMPTY'::GEOMETRY])",
-                "{'shapes': [MAP([1], ['POINT(1 2)'::GEOMETRY])], 'blob': '\\x01'::BLOB}",
-            )
+            val expressions =
+                listOf(
+                    "['POINT(1 2)'::GEOMETRY, NULL]",
+                    "[NULL, 'POINT EMPTY'::GEOMETRY]::GEOMETRY[2]",
+                    "MAP(['POINT(1 2)'::GEOMETRY], ['POINT EMPTY'::GEOMETRY])",
+                    "{'shapes': [MAP([1], ['POINT(1 2)'::GEOMETRY])], 'blob': '\\x01'::BLOB}",
+                )
             for (expression in expressions) {
-                val (type, binary, wkt) = connection.createStatement().use { statement ->
-                    statement.executeQuery("SELECT $expression").use { rows ->
-                        rows.next()
-                        Triple(rows.metaData.getColumnTypeName(1), GoldenComparator.renderCell(rows.getObject(1)), rows.getString(1))
+                val (type, binary, wkt) =
+                    connection.createStatement().use { statement ->
+                        statement.executeQuery("SELECT $expression").use { rows ->
+                            rows.next()
+                            Triple(
+                                rows.metaData.getColumnTypeName(1),
+                                GoldenComparator.renderCell(rows.getObject(1)),
+                                rows.getString(1),
+                            )
+                        }
                     }
-                }
                 for (cell in listOf(binary, wkt)) {
                     assertThat(GeometryNormalizer.normalizeRows(connection, listOf(type), listOf(listOf(cell))))
-                        .`as`("$type, arrow syntax disabled").isEqualTo(listOf(listOf(wkt)))
+                        .`as`("$type, arrow syntax disabled")
+                        .isEqualTo(listOf(listOf(wkt)))
                 }
             }
         }
@@ -104,20 +111,25 @@ class TestGeometryComparison {
 
     @Test
     fun `mirror handles nested null containers quoted fields arrays and geometry map keys`() {
-        val expressions = listOf(
-            "'POINT Z (1 2 3)'::GEOMETRY",
-            "[NULL, 'POINT EMPTY'::GEOMETRY]::GEOMETRY[2]",
-            "{'a,b\"x': [NULL::STRUCT(g GEOMETRY), {'g': 'POINT(1 2)'::GEOMETRY}], " +
-                "'GEOMETRY': 'payload'::BLOB, 'other': MAP([1], ['POINT EMPTY'::GEOMETRY])}",
-            "MAP(['POINT(1 2)'::GEOMETRY], ['\\x01'::BLOB])",
-            "[NULL::GEOMETRY[], []::GEOMETRY[]]",
-            "NULL::STRUCT(g GEOMETRY)",
-        )
+        val expressions =
+            listOf(
+                "'POINT Z (1 2 3)'::GEOMETRY",
+                "[NULL, 'POINT EMPTY'::GEOMETRY]::GEOMETRY[2]",
+                "{'a,b\"x': [NULL::STRUCT(g GEOMETRY), {'g': 'POINT(1 2)'::GEOMETRY}], " +
+                    "'GEOMETRY': 'payload'::BLOB, 'other': MAP([1], ['POINT EMPTY'::GEOMETRY])}",
+                "MAP(['POINT(1 2)'::GEOMETRY], ['\\x01'::BLOB])",
+                "[NULL::GEOMETRY[], []::GEOMETRY[]]",
+                "NULL::STRUCT(g GEOMETRY)",
+            )
         DriverManager.getConnection("jdbc:duckdb:").use { reference ->
             for (expression in expressions) {
-                val expected = reference.createStatement().use { st ->
-                    st.executeQuery("SELECT $expression").use { rs -> rs.next(); GoldenComparator.toGoldenCell(rs.getString(1)) }
-                }
+                val expected =
+                    reference.createStatement().use { st ->
+                        st.executeQuery("SELECT $expression").use { rs ->
+                            rs.next()
+                            GoldenComparator.toGoldenCell(rs.getString(1))
+                        }
+                    }
                 BinaryMirror().use { engine ->
                     val result = replayExpression(engine, expression, expected)
                     assertThat(result.failed).`as`(expression).isEmpty()
@@ -130,15 +142,17 @@ class TestGeometryComparison {
 
     @Test
     fun `WKB byte order is normalized but malformed geometry never becomes null`() {
-        val bigEndian = "00000000013ff00000000000004000000000000000".chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val bigEndian =
+            "00000000013ff00000000000004000000000000000".chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         DriverManager.getConnection("jdbc:duckdb:").use { connection ->
             val cells = listOf(listOf(GoldenComparator.renderCell(bigEndian)))
             assertThat(GeometryNormalizer.normalizeRows(connection, listOf("GEOMETRY"), cells))
                 .isEqualTo(listOf(listOf("POINT (1 2)")))
             assertThat(GeometryNormalizer.normalizeRows(connection, listOf("BLOB"), cells)).isEqualTo(cells)
             assertThatThrownBy {
-                GeometryNormalizer.normalizeRows(connection, listOf("GEOMETRY"), listOf(listOf("\\x01")))
-            }.isInstanceOf(SQLException::class.java)
+                    GeometryNormalizer.normalizeRows(connection, listOf("GEOMETRY"), listOf(listOf("\\x01")))
+                }
+                .isInstanceOf(SQLException::class.java)
         }
     }
 
@@ -166,7 +180,8 @@ class TestGeometryComparison {
     }
 
     private fun replayExpression(engine: ReplayReadEngine, expression: String, expected: String): FileResult {
-        val slt = """
+        val slt =
+            """
             require ducklake
 
             statement ok
@@ -176,8 +191,10 @@ class TestGeometryComparison {
             SELECT * FROM (SELECT $expression AS g)
             ----
             $expected
-        """.trimIndent() + "\n"
-        return ReplayDriver(engine, metadataRewriter = ::newMetadata).replay(SltParser.parse("geometry-mirror.test", slt))
+        """
+                .trimIndent() + "\n"
+        return ReplayDriver(engine, metadataRewriter = ::newMetadata)
+            .replay(SltParser.parse("geometry-mirror.test", slt))
     }
 
     /** Reads the same lake but renders geometry as ordinary WKB/BLOB, like the Trino adapter. */

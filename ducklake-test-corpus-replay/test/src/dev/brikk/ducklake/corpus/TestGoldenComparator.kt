@@ -87,11 +87,22 @@ class TestGoldenComparator {
         DriverManager.getConnection("jdbc:duckdb:").use { connection ->
             connection.createStatement().use { statement ->
                 statement.execute("SET TimeZone='America/New_York'")
-                statement.executeQuery("SELECT TIME_NS '12:34:56.123456789', TIMESTAMP_NS '1969-12-31 23:59:59.999999999', " +
-                    "TIMETZ '10:00:00+00', TIMESTAMPTZ '2020-06-15 12:00:00-04'").use { rows ->
-                    assertThat(GoldenComparator.readRows(rows)).containsExactly(listOf(
-                        "12:34:56.123456789", "1969-12-31 23:59:59.999999999", "10:00:00+00", "2020-06-15 12:00:00-04"))
-                }
+                statement
+                    .executeQuery(
+                        ("SELECT TIME_NS '12:34:56.123456789', TIMESTAMP_NS '1969-12-31 " + "23:59:59.999999999', ") +
+                            "TIMETZ '10:00:00+00', TIMESTAMPTZ '2020-06-15 12:00:00-04'"
+                    )
+                    .use { rows ->
+                        assertThat(GoldenComparator.readRows(rows))
+                            .containsExactly(
+                                listOf(
+                                    "12:34:56.123456789",
+                                    "1969-12-31 23:59:59.999999999",
+                                    "10:00:00+00",
+                                    "2020-06-15 12:00:00-04",
+                                )
+                            )
+                    }
             }
         }
         assertThat(GoldenComparator.renderCell(LocalTime.of(12, 34, 56, 123456789))).isEqualTo("12:34:56.123456789")
@@ -108,9 +119,9 @@ class TestGoldenComparator {
             .isEqualTo("[1.5e+20, 0.1, 12345678.0, nan]")
         assertThat(GoldenComparator.renderCell(listOf(true, null))).isEqualTo("[true, NULL]")
         assertThat(GoldenComparator.renderCell(listOf(java.math.BigDecimal("1.50")))).isEqualTo("[1.50]")
-        // nested children are written as-is (their own cast already applied the rules)
+
         assertThat(GoldenComparator.renderCell(listOf(listOf(1, 2), listOf("a b")))).isEqualTo("[[1, 2], [a b]]")
-        // MAP: key=value, both escaped
+
         assertThat(GoldenComparator.renderCell(linkedMapOf(1 to "x y", 2 to "z,"))).isEqualTo("{1=x y, 2='z,'}")
         assertThat(GoldenComparator.renderCell(linkedMapOf("a b" to "c d"))).isEqualTo("{a b=c d}")
     }
@@ -133,11 +144,15 @@ class TestGoldenComparator {
         assertThat(GoldenComparator.renderCell(DuckDbText.TIMESTAMP_NEGATIVE_INFINITY)).isEqualTo("-infinity")
         // TIMESTAMPTZ infinity carries no "+00" suffix
         assertThat(GoldenComparator.renderCell(OffsetDateTime.of(inf, ZoneOffset.UTC))).isEqualTo("infinity")
-        assertThat(GoldenComparator.renderCell(OffsetDateTime.of(LocalDateTime.of(2020, 1, 1, 0, 0, 0, 500_000_000), ZoneOffset.UTC)))
+        assertThat(
+                GoldenComparator.renderCell(
+                    OffsetDateTime.of(LocalDateTime.of(2020, 1, 1, 0, 0, 0, 500_000_000), ZoneOffset.UTC)
+                )
+            )
             .isEqualTo("2020-01-01 00:00:00.5+00")
         assertThat(GoldenComparator.renderCell(DuckDbText.DATE_INFINITY)).isEqualTo("infinity")
         assertThat(GoldenComparator.renderCell(DuckDbText.DATE_NEGATIVE_INFINITY)).isEqualTo("-infinity")
-        // and nested: a bare word, so no quotes
+
         assertThat(GoldenComparator.renderCell(listOf(inf))).isEqualTo("[infinity]")
     }
 
@@ -146,37 +161,47 @@ class TestGoldenComparator {
         val actual = listOf(listOf<String?>("true", "false"))
         for (types in listOf("II", "TT", "RR", "IT")) {
             val sqlTypes = listOf("BOOLEAN", "BOOLEAN")
-            assertThat(GoldenComparator.compare(query(types, listOf("1\t0")), actual, sqlTypes)).isEqualTo(GoldenComparator.Comparison.Match)
-            assertThat(GoldenComparator.compare(query(types, listOf("true\tfalse")), actual, sqlTypes)).isEqualTo(GoldenComparator.Comparison.Match)
-            assertThat(GoldenComparator.compare(query(types, listOf("True\tFALSE")), actual, sqlTypes)).isEqualTo(GoldenComparator.Comparison.Match)
-            assertThat(GoldenComparator.compare(query(types, listOf("0\t1")), actual, sqlTypes)).isInstanceOf(GoldenComparator.Comparison.Mismatch::class.java)
+            assertThat(GoldenComparator.compare(query(types, listOf("1\t0")), actual, sqlTypes))
+                .isEqualTo(GoldenComparator.Comparison.Match)
+            assertThat(GoldenComparator.compare(query(types, listOf("true\tfalse")), actual, sqlTypes))
+                .isEqualTo(GoldenComparator.Comparison.Match)
+            assertThat(GoldenComparator.compare(query(types, listOf("True\tFALSE")), actual, sqlTypes))
+                .isEqualTo(GoldenComparator.Comparison.Match)
+            assertThat(GoldenComparator.compare(query(types, listOf("0\t1")), actual, sqlTypes))
+                .isInstanceOf(GoldenComparator.Comparison.Mismatch::class.java)
             assertThat(GoldenComparator.compare(query(types, listOf("1.0\t0")), actual, sqlTypes))
                 .isInstanceOf(GoldenComparator.Comparison.Mismatch::class.java)
         }
-        // plain integers are still numeric: "1" vs "1.0" under I is a match, as before
-        assertThat(GoldenComparator.compare(query("I", listOf("1.0")), listOf(listOf("1")))).isEqualTo(GoldenComparator.Comparison.Match)
+
+        assertThat(GoldenComparator.compare(query("I", listOf("1.0")), listOf(listOf("1"))))
+            .isEqualTo(GoldenComparator.Comparison.Match)
     }
 
     @Test
     fun `expected cells are verbatim - leading whitespace is significant`() {
-        assertThat(GoldenComparator.compare(query("T", listOf(" x")), listOf(listOf(" x")))).isEqualTo(GoldenComparator.Comparison.Match)
-        assertThat(GoldenComparator.compare(query("T", listOf(" x")), listOf(listOf("x")))).isInstanceOf(GoldenComparator.Comparison.Mismatch::class.java)
-        assertThat(GoldenComparator.compare(query("T", listOf("x")), listOf(listOf(" x")))).isInstanceOf(GoldenComparator.Comparison.Mismatch::class.java)
+        assertThat(GoldenComparator.compare(query("T", listOf(" x")), listOf(listOf(" x"))))
+            .isEqualTo(GoldenComparator.Comparison.Match)
+        assertThat(GoldenComparator.compare(query("T", listOf(" x")), listOf(listOf("x"))))
+            .isInstanceOf(GoldenComparator.Comparison.Mismatch::class.java)
+        assertThat(GoldenComparator.compare(query("T", listOf("x")), listOf(listOf(" x"))))
+            .isInstanceOf(GoldenComparator.Comparison.Mismatch::class.java)
     }
 
     @Test
     fun `null and empty golden forms`() {
         val actual = listOf(listOf<String?>(null, ""))
-        assertThat(GoldenComparator.compare(query("TT", listOf("NULL\t(empty)")), actual)).isEqualTo(GoldenComparator.Comparison.Match)
+        assertThat(GoldenComparator.compare(query("TT", listOf("NULL\t(empty)")), actual))
+            .isEqualTo(GoldenComparator.Comparison.Match)
     }
 
     @Test
     fun `hash goldens are compared by md5 of the sorted cells`() {
-        // md5("1\n2\n")
+        // md5("1\\n")
         val hash = "2 values hashing to 6ddb4095eb719e2a9f0a3f95677d24e0"
         val q = query("I", listOf(hash), SortMode.ROWSORT)
         assertThat(GoldenComparator.isHashGolden(q)).isTrue()
-        assertThat(GoldenComparator.compare(q, listOf(listOf("2"), listOf("1")))).isEqualTo(GoldenComparator.Comparison.Match)
+        assertThat(GoldenComparator.compare(q, listOf(listOf("2"), listOf("1"))))
+            .isEqualTo(GoldenComparator.Comparison.Match)
         assertThat(GoldenComparator.compare(query("I", listOf(hash)), listOf(listOf("2"), listOf("1"))))
             .isInstanceOf(GoldenComparator.Comparison.Mismatch::class.java)
         // NULL / (empty) canonical forms feed the hash: md5("x\nNULL\n(empty)\n")
@@ -192,14 +217,25 @@ class TestGoldenComparator {
         val valuesort = GoldenComparator.resultHash(query("TI", emptyList(), SortMode.VALUESORT), rows)
         assertThat(nosort).isNotEqualTo(rowsort)
         assertThat(rowsort).isNotEqualTo(valuesort)
-        assertThat(GoldenComparator.resultHash(query("TI", emptyList(), SortMode.ROWSORT), rows.reversed())).isEqualTo(rowsort)
+        assertThat(GoldenComparator.resultHash(query("TI", emptyList(), SortMode.ROWSORT), rows.reversed()))
+            .isEqualTo(rowsort)
     }
 
     @Test
     fun `regex cells`() {
-        assertThat(GoldenComparator.compare(query("T", listOf("<REGEX>:.*Files Read: 1.*")), listOf(listOf("x\nTotal Files Read: 1\ny"))))
+        assertThat(
+                GoldenComparator.compare(
+                    query("T", listOf("<REGEX>:.*Files Read: 1.*")),
+                    listOf(listOf("x\nTotal Files Read: 1\ny")),
+                )
+            )
             .isEqualTo(GoldenComparator.Comparison.Match)
-        assertThat(GoldenComparator.compare(query("T", listOf("<!REGEX>:.*Files Read: 1.*")), listOf(listOf("Total Files Read: 2"))))
+        assertThat(
+                GoldenComparator.compare(
+                    query("T", listOf("<!REGEX>:.*Files Read: 1.*")),
+                    listOf(listOf("Total Files Read: 2")),
+                )
+            )
             .isEqualTo(GoldenComparator.Comparison.Match)
     }
 }

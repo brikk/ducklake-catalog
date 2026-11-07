@@ -48,8 +48,10 @@ internal class TestAdapterSetupFailures {
         }
     }
 
-    @Test fun uncheckedOrQueryOnlySkipExceptionsDuringSetupAreFailuresNotCrashesOrSkips() {
-        for (fault in listOf(IllegalStateException("controlled setup failure"), ReplayEngineSkip("controlled setup failure"))) {
+    @Test
+    fun uncheckedOrQueryOnlySkipExceptionsDuringSetupAreFailuresNotCrashesOrSkips() {
+        for (fault in
+            listOf(IllegalStateException("controlled setup failure"), ReplayEngineSkip("controlled setup failure"))) {
             val result = replay("ok", Engine(fault))
             assertThat(result.failed).singleElement().extracting { it.reason }.asString().contains("connect failed")
             assertThat(result.skipped).isEmpty()

@@ -26,9 +26,9 @@ import java.sql.DriverManager
  * so a delete file another writer committed after that read — but before this commit — would be
  * superseded by a file that lacks its positions, resurrecting rows. The commit must therefore
  * abort, non-retryably, when a touched data file has a delete file newer than the read snapshot
- * (dev-docs/archive/TODO-rectify-from-eval.md C-B3). Upstream's consolidated delete files keep the OLD
+ *. Upstream's consolidated delete files keep the OLD
  * `begin_snapshot` and carry the newest deletion in `partial_max`, so that column is checked too
- * (part of R-B4).
+ * (part of ).
  *
  * Sequential — no concurrency harness needed: "another writer" is simply an earlier commit whose
  * snapshot is newer than the read snapshot the second caller claims.
@@ -71,7 +71,7 @@ class TestJdbcDucklakeCatalogDeleteReadSnapshotGuard {
     }
 
     private fun fragment(dataFileId: Long, tag: String, count: Long) =
-        DucklakeDeleteFragment(dataFileId, "test_data/guard_$tag.parquet", count, 256L, 64L, /* newDeleteCount */ 1L)
+        DucklakeDeleteFragment(dataFileId, "test_data/guard_$tag.parquet", count, 256L, 64L,  1L)
 
     private fun activeDeletePath(dataFileId: Long): String? =
         catalog.getDataFiles(tableId, catalog.currentSnapshotId).single { it.dataFileId == dataFileId }.deleteFilePath
@@ -134,24 +134,31 @@ class TestJdbcDucklakeCatalogDeleteReadSnapshotGuard {
         DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { c ->
             c.createStatement().use { st ->
                 st.executeUpdate(
-                    "INSERT INTO ducklake_delete_file (delete_file_id, table_id, begin_snapshot, end_snapshot, data_file_id, " +
-                        "path, path_is_relative, format, delete_count, file_size_bytes, footer_size, encryption_key, partial_max) " +
-                        "VALUES (777001, $simpleTableId, 1, NULL, $target, 'consolidated.parquet', true, 'parquet', 2, 10, 4, NULL, $snapshot)",
+                    ("INSERT INTO ducklake_delete_file (delete_file_id, table_id, " +
+                        "begin_snapshot, end_snapshot, data_file_id, ") +
+                        ("path, path_is_relative, format, delete_count, file_size_bytes, " +
+                            "footer_size, encryption_key, partial_max) ") +
+                        ("VALUES (777001, $simpleTableId, 1, NULL, $target, " +
+                            "'consolidated.parquet', true, 'parquet', 2, 10, 4, NULL, $snapshot)")
                 )
             }
         }
         try {
-            assertThatThrownBy { catalog.commitDelete(simpleTableId, listOf(fragment(target, "vs_consolidated", 3)), read) }
+            assertThatThrownBy {
+                    catalog.commitDelete(simpleTableId, listOf(fragment(target, "vs_consolidated", 3)), read)
+                }
                 .isInstanceOf(LogicalConflictException::class.java)
                 .hasMessageContaining(target.toString())
             // Read at/after the newest folded deletion: allowed (and supersedes the consolidated row).
             catalog.commitDelete(simpleTableId, listOf(fragment(target, "vs_consolidated_ok", 3)), snapshot)
-            val active = catalog.getDataFiles(simpleTableId, catalog.currentSnapshotId).single { it.dataFileId == target }
+            val active =
+                catalog.getDataFiles(simpleTableId, catalog.currentSnapshotId).single { it.dataFileId == target }
             assertThat(active.deleteFilePath).isEqualTo("test_data/guard_vs_consolidated_ok.parquet")
-        }
-        finally {
+        } finally {
             DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { c ->
-                c.createStatement().use { st -> st.executeUpdate("DELETE FROM ducklake_delete_file WHERE delete_file_id = 777001") }
+                c.createStatement().use { st ->
+                    st.executeUpdate("DELETE FROM ducklake_delete_file WHERE delete_file_id = 777001")
+                }
             }
         }
     }
@@ -162,7 +169,6 @@ class TestJdbcDucklakeCatalogDeleteReadSnapshotGuard {
         val read = catalog.currentSnapshotId
         catalog.commitDelete(tableId, listOf(fragment(fileB, "legacy_first", 1)), read)
         val before = catalog.currentSnapshotId
-        // 0.13 retains the descriptor but explicitly retires the unsafe legacy behavior.
         assertThatThrownBy { catalog.commitDelete(tableId, listOf(fragment(fileB, "legacy_second", 2))) }
             .isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining("readSnapshotId")
         assertThat(catalog.currentSnapshotId).isEqualTo(before)

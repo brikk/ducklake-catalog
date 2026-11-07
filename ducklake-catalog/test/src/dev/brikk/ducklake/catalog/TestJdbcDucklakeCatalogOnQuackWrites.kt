@@ -22,7 +22,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 /**
- * C-D5: the WRITE paths against a Quack-backed remote catalog. Upstream's `QuackMetadataManager`
+ * the WRITE paths against a Quack-backed remote catalog. Upstream's `QuackMetadataManager`
  * routes every statement through `quack_query_by_name` inside the client's local transaction and
  * relies on the server-side transaction following the local `COMMIT` / `ROLLBACK`. The library
  * must (a) be able to run every DDL/DML path on this backend at all and (b) roll wrapped
@@ -39,14 +39,17 @@ class TestJdbcDucklakeCatalogOnQuackWrites {
         fun setUpClass() {
             server = TestingDucklakeDuckDbQuackCatalogServer()
             dataDir = Files.createTempDirectory("ducklake-quack-writes-")
-            catalog = JdbcDucklakeCatalog(
-                DucklakeCatalogConfig().apply {
-                    catalogDatabaseUrl = "jdbc:duckdb:quack://${server!!.getHost()}:${server!!.getMappedPort()}?metadata_catalog=writes_meta"
-                    catalogDatabasePassword = server!!.getToken()
-                    dataPath = dataDir!!.toAbsolutePath().toString()
-                    maxCatalogConnections = 3
-                },
-            )
+            catalog =
+                JdbcDucklakeCatalog(
+                    DucklakeCatalogConfig().apply {
+                        catalogDatabaseUrl =
+                            "jdbc:duckdb:quack://${server!!.getHost()}:${server!!.getMappedPort()}" +
+                                "?metadata_catalog=writes_meta"
+                        catalogDatabasePassword = server!!.getToken()
+                        dataPath = dataDir!!.toAbsolutePath().toString()
+                        maxCatalogConnections = 3
+                    }
+                )
         }
 
         @AfterAll
@@ -54,13 +57,16 @@ class TestJdbcDucklakeCatalogOnQuackWrites {
         fun tearDownClass() {
             catalog?.close()
             server?.close()
-            dataDir?.let { dir -> Files.walk(dir).use { w -> w.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } } }
+            dataDir?.let { dir ->
+                Files.walk(dir).use { w -> w.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } }
+            }
         }
     }
 
     private val c: JdbcDucklakeCatalog get() = catalog!!
 
-    private fun stats(colId: Long, min: String, max: String) = DucklakeFileColumnStats(colId, 16L, 2L, 0L, min, max, null)
+    private fun stats(colId: Long, min: String, max: String) =
+        DucklakeFileColumnStats(colId, 16L, 2L, 0L, min, max, null)
 
     private fun createTable(schema: String, name: String): Pair<Long, Map<String, Long>> {
         c.createTable(
@@ -104,18 +110,24 @@ class TestJdbcDucklakeCatalogOnQuackWrites {
             ),
         )
         var snap = c.currentSnapshotId
-        assertThat(c.getDataFiles(tableId, snap)).extracting<String> { it.path }.containsExactly("w/a.parquet", "w/b.parquet")
+        assertThat(c.getDataFiles(tableId, snap))
+            .extracting<String> { it.path }
+            .containsExactly("w/a.parquet", "w/b.parquet")
         assertThat(c.getLiveRowCount(tableId, snap)).isEqualTo(4L)
-        assertThat(c.getColumnStats(tableId, snap).single { it.columnId == cols.getValue("id") }.maxValue).isEqualTo("4")
+        assertThat(c.getColumnStats(tableId, snap).single { it.columnId == cols.getValue("id") }.maxValue)
+            .isEqualTo("4")
 
-        // Delete against file a: UPDATE ducklake_table_stats + INSERT delete file.
         val fileA = c.getDataFiles(tableId, snap).single { it.path == "w/a.parquet" }
-        c.commitDelete(tableId, listOf(DucklakeDeleteFragment(fileA.dataFileId, "w/a-del.parquet", 1L, 50L, 0L, 1L)), snap)
+        c.commitDelete(
+            tableId,
+            listOf(DucklakeDeleteFragment(fileA.dataFileId, "w/a-del.parquet", 1L, 50L, 0L, 1L)),
+            snap,
+        )
         snap = c.currentSnapshotId
         assertThat(c.getLiveRowCount(tableId, snap)).isEqualTo(3L)
-        assertThat(c.getDataFiles(tableId, snap).single { it.path == "w/a.parquet" }.deleteFilePath).isEqualTo("w/a-del.parquet")
+        assertThat(c.getDataFiles(tableId, snap).single { it.path == "w/a.parquet" }.deleteFilePath)
+            .isEqualTo("w/a-del.parquet")
 
-        // Column DDL: UPDATE end_snapshot paths (drop / rename / retype) + INSERT (add).
         c.addColumn(tableId, TableColumnSpec.leaf("x", "int64", true))
         c.renameColumn(tableId, cols.getValue("v"), "w")
         c.setColumnType(tableId, cols.getValue("id"), "int64")
@@ -128,10 +140,10 @@ class TestJdbcDucklakeCatalogOnQuackWrites {
         c.dropColumn(tableId, after.single { it.columnName == "x" }.columnId)
         assertThat(c.getTableColumns(tableId, c.currentSnapshotId).map { it.columnName }).containsExactly("id", "w")
 
-        // Rewrite (compaction): sources end-snapshotted, stats netted.
         val live = c.getDataFiles(tableId, c.currentSnapshotId).map { it.dataFileId }
         c.rewriteDataFiles(
-            tableId, live.toSet(),
+            tableId,
+            live.toSet(),
             listOf(DucklakeWriteFragment("w/c.parquet", 100L, 0L, 3L, listOf(stats(cols.getValue("id"), "2", "4")))),
             c.currentSnapshotId,
         )
@@ -139,7 +151,6 @@ class TestJdbcDucklakeCatalogOnQuackWrites {
         assertThat(c.getDataFiles(tableId, snap)).extracting<String> { it.path }.containsExactly("w/c.parquet")
         assertThat(c.getLiveRowCount(tableId, snap)).isEqualTo(3L)
 
-        // Drop table, drop schema. The drop also DELETEs the unversioned stats rows on Quack.
         assertThat(c.getTableStats(tableId)).isNotNull()
         c.dropTable("w", "t")
         assertThat(c.getTable("w", "t", c.currentSnapshotId)).isNull()
@@ -171,21 +182,31 @@ class TestJdbcDucklakeCatalogOnQuackWrites {
     fun viewsAnalyzeExpireAndReadSessionWorkOnQuack() {
         c.createSchema("m")
         val (tableId, cols) = createTable("m", "t")
-        c.commitInsert(tableId, listOf(DucklakeWriteFragment("m/a.parquet", 100L, 0L, 2L, listOf(stats(cols.getValue("id"), "1", "2")))))
+        c.commitInsert(
+            tableId,
+            listOf(DucklakeWriteFragment("m/a.parquet", 100L, 0L, 2L, listOf(stats(cols.getValue("id"), "1", "2")))),
+        )
         val s1 = c.currentSnapshotId
         c.createView("m", "v", "SELECT id FROM t", "duckdb", emptyList(), emptyMap())
         val schemaId = c.getSchema("m", c.currentSnapshotId)!!.schemaId
         assertThat(c.listViews(schemaId, c.currentSnapshotId).map { it.viewName }).containsExactly("v")
         c.analyzeTable(tableId)
-        assertThat(c.getColumnStats(tableId, c.currentSnapshotId).single { it.columnId == cols.getValue("id") }.minValue).isEqualTo("1")
+        assertThat(
+                c.getColumnStats(tableId, c.currentSnapshotId).single { it.columnId == cols.getValue("id") }.minValue
+            )
+            .isEqualTo("1")
 
-        c.commitInsert(tableId, listOf(DucklakeWriteFragment("m/b.parquet", 100L, 0L, 2L, listOf(stats(cols.getValue("id"), "3", "4")))))
-        val (n, snapshotSeen) = c.readSession(
-            java.util.function.Supplier {
-                val snap = c.currentSnapshotId
-                c.getDataFiles(tableId, snap).size to snap
-            },
+        c.commitInsert(
+            tableId,
+            listOf(DucklakeWriteFragment("m/b.parquet", 100L, 0L, 2L, listOf(stats(cols.getValue("id"), "3", "4")))),
         )
+        val (n, snapshotSeen) =
+            c.readSession(
+                java.util.function.Supplier {
+                    val snap = c.currentSnapshotId
+                    c.getDataFiles(tableId, snap).size to snap
+                }
+            )
         assertThat(n).isEqualTo(2)
         assertThat(snapshotSeen).isEqualTo(c.currentSnapshotId)
 
@@ -194,22 +215,29 @@ class TestJdbcDucklakeCatalogOnQuackWrites {
         assertThat(result.expiredSnapshotCount).isEqualTo(1)
         assertThat(c.getSnapshot(s1)).isNull()
         assertThat(c.listSnapshotChanges().map { it.snapshotId })
-            .`as`("expired snapshots retain their conflict history").contains(s1)
+            .`as`("expired snapshots retain their conflict history")
+            .contains(s1)
     }
 
     @Test
     fun anAbortedCommitRollsBackWrappedStatementsTogetherWithDirectOnes() {
         c.createSchema("rb")
         val (tableId, cols) = createTable("rb", "t")
-        c.commitInsert(tableId, listOf(DucklakeWriteFragment("rb/a.parquet", 100L, 0L, 2L, listOf(stats(cols.getValue("id"), "1", "2")))))
+        c.commitInsert(
+            tableId,
+            listOf(DucklakeWriteFragment("rb/a.parquet", 100L, 0L, 2L, listOf(stats(cols.getValue("id"), "1", "2")))),
+        )
         val before = c.currentSnapshotId
 
-        // dropColumn = UPDATE ducklake_column SET end_snapshot (wrapped on Quack); abort right before the snapshot INSERT.
-        c.beforeSnapshotInsertAction = Runnable { throw IllegalStateException("simulated crash before snapshot insert") }
-        try {
-            assertThatThrownBy { c.dropColumn(tableId, cols.getValue("v")) }.hasRootCauseMessage("simulated crash before snapshot insert")
+        // dropColumn = UPDATE ducklake_column SET end_snapshot (wrapped on Quack); abort right before the snapshot
+        // INSERT.
+        c.beforeSnapshotInsertAction = Runnable {
+            throw IllegalStateException("simulated crash before snapshot insert")
         }
-        finally {
+        try {
+            assertThatThrownBy { c.dropColumn(tableId, cols.getValue("v")) }
+                .hasRootCauseMessage("simulated crash before snapshot insert")
+        } finally {
             c.beforeSnapshotInsertAction = Runnable {}
         }
         assertThat(c.currentSnapshotId).isEqualTo(before)
@@ -220,15 +248,20 @@ class TestJdbcDucklakeCatalogOnQuackWrites {
             .`as`("no column row may point at a snapshot that never landed")
             .containsExactly("id", "v")
 
-        // Same for a delete (UPDATE ducklake_table_stats + INSERT ducklake_delete_file).
         val fileA = c.getDataFiles(tableId, before).single()
-        c.beforeSnapshotInsertAction = Runnable { throw IllegalStateException("simulated crash before snapshot insert") }
+        c.beforeSnapshotInsertAction = Runnable {
+            throw IllegalStateException("simulated crash before snapshot insert")
+        }
         try {
             assertThatThrownBy {
-                c.commitDelete(tableId, listOf(DucklakeDeleteFragment(fileA.dataFileId, "rb/a-del.parquet", 1L, 50L, 0L, 1L)), before)
-            }.hasRootCauseMessage("simulated crash before snapshot insert")
-        }
-        finally {
+                    c.commitDelete(
+                        tableId,
+                        listOf(DucklakeDeleteFragment(fileA.dataFileId, "rb/a-del.parquet", 1L, 50L, 0L, 1L)),
+                        before,
+                    )
+                }
+                .hasRootCauseMessage("simulated crash before snapshot insert")
+        } finally {
             c.beforeSnapshotInsertAction = Runnable {}
         }
         assertThat(c.currentSnapshotId).isEqualTo(before)
@@ -241,14 +274,26 @@ class TestJdbcDucklakeCatalogOnQuackWrites {
         c.createSchema("cc")
         val (tableId, cols) = createTable("cc", "t")
         val base = c.currentSnapshotId
-        val result = ConcurrentWriterHarness.runWinnerWhileLoserParked(
-            c,
-            Runnable { c.createSchema("cc_winner") },
-            Runnable {
-                c.commitInsert(tableId, listOf(DucklakeWriteFragment("cc/l.parquet", 100L, 0L, 2L, listOf(stats(cols.getValue("id"), "1", "2")))))
-            },
-            parkPoint = ConcurrentWriterHarness.ParkPoint.BEFORE_SNAPSHOT_INSERT,
-        )
+        val result =
+            ConcurrentWriterHarness.runWinnerWhileLoserParked(
+                c,
+                Runnable { c.createSchema("cc_winner") },
+                Runnable {
+                    c.commitInsert(
+                        tableId,
+                        listOf(
+                            DucklakeWriteFragment(
+                                "cc/l.parquet",
+                                100L,
+                                0L,
+                                2L,
+                                listOf(stats(cols.getValue("id"), "1", "2")),
+                            )
+                        ),
+                    )
+                },
+                parkPoint = ConcurrentWriterHarness.ParkPoint.BEFORE_SNAPSHOT_INSERT,
+            )
         assertThat(result.loserException).isNull()
         assertThat(result.loserAttemptCount).isEqualTo(2)
         assertThat(c.currentSnapshotId).isEqualTo(base + 2)

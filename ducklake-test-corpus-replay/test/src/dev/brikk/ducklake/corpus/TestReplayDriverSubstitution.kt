@@ -16,7 +16,8 @@ import kotlin.io.path.writeText
  */
 class TestReplayDriverSubstitution {
 
-    private fun replay(slt: String): FileResult = ReplayDriver().replay(SltParser.parse("t.test", slt.trimIndent() + "\n"))
+    private fun replay(slt: String): FileResult =
+        ReplayDriver().replay(SltParser.parse("t.test", slt.trimIndent() + "\n"))
 
     private fun FileResult.failReasons(): List<String> = failed.map { it.reason }
 
@@ -147,9 +148,11 @@ class TestReplayDriverSubstitution {
                 SELECT 1
                 ----
                 anything
-                """,
+                """
             )
-        assertThat(result.failReasons()).hasSize(2).allSatisfy { assertThat(it).contains("but the statement succeeded") }
+        assertThat(result.failReasons()).hasSize(2).allSatisfy {
+            assertThat(it).contains("but the statement succeeded")
+        }
     }
 
     @Test
@@ -172,10 +175,13 @@ class TestReplayDriverSubstitution {
                 missing_tbl${'$'}{i}
 
                 endloop
-                """,
+                """
             )
         assertThat(result.passed).isEqualTo(1)
-        assertThat(result.failReasons()).singleElement().asString().contains("error mismatch: expected 'missing_tbl\${i}'")
+        assertThat(result.failReasons())
+            .singleElement()
+            .asString()
+            .contains("error mismatch: expected 'missing_tbl\${i}'")
     }
 
     @Test
@@ -211,7 +217,8 @@ class TestReplayDriverSubstitution {
     @Test
     fun `internal errors are never an acceptable statement error`() {
         // Upstream `always_fail_error_messages` (sqllogic_test_runner.hpp:78).
-        assertThat(ReplayDriver.ALWAYS_FAIL_ERROR_MESSAGES).containsExactlyInAnyOrder("INTERNAL", "differs from original result!")
+        assertThat(ReplayDriver.ALWAYS_FAIL_ERROR_MESSAGES)
+            .containsExactlyInAnyOrder("INTERNAL", "differs from original result!")
     }
 
     @Test
@@ -242,7 +249,7 @@ class TestReplayDriverSubstitution {
         assertThat(result.passed).isEqualTo(2)
         assertThat(result.failReasons()).hasSize(2)
         assertThat(result.failReasons()[0]).contains("labeled result 'lbl' diverged")
-        // an explicit hash golden IS still checked on a labelled query
+
         assertThat(result.failReasons()[1]).contains("result hash: expected")
     }
 
@@ -279,7 +286,7 @@ class TestReplayDriverSubstitution {
 
                 statement ok
                 SELECT * FROM never_executed
-                """,
+                """
             )
         assertThat(result.fileSkipReason).contains("require some_unknown_extension")
         assertThat(result.haltedMidFile).isTrue()
@@ -287,7 +294,14 @@ class TestReplayDriverSubstitution {
         assertThat(result.failuresBeforeSkip).hasSize(1)
         assertThat(result.outcomes).hasSize(2)
 
-        val report = CorpusReport(listOf(result, FileResult("clean.test", null, emptyList()), FileResult("skipped.test", "skip-list: x", emptyList())))
+        val report =
+            CorpusReport(
+                listOf(
+                    result,
+                    FileResult("clean.test", null, emptyList()),
+                    FileResult("skipped.test", "skip-list: x", emptyList()),
+                )
+            )
         assertThat(report.failures).hasSize(1)
         assertThat(report.haltedFiles).containsExactly(result)
         assertThat(report.ranFiles).hasSize(1)
@@ -355,7 +369,8 @@ class TestReplayDriverSubstitution {
         root.resolve("c.txt").writeText("")
         Files.createDirectories(root.resolve("sub")).resolve("d.test_slow").writeText("")
         val runner = CorpusRunner(root)
-        assertThat(runner.discover().map { it.fileName.toString() }).containsExactly("a.test", "b.test_slow", "d.test_slow")
+        assertThat(runner.discover().map { it.fileName.toString() })
+            .containsExactly("a.test", "b.test_slow", "d.test_slow")
         assertThat(runner.discover("sub").map { it.fileName.toString() }).containsExactly("d.test_slow")
     }
 }

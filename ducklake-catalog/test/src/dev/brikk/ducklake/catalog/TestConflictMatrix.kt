@@ -19,11 +19,12 @@ import org.junit.jupiter.api.Test
 
 /**
  * The change-vs-change matrix, entry by entry, against upstream ducklake v1.5
- * `DuckLakeTransactionState::CheckForConflicts` (dev-docs/archive/TODO-rectify-from-eval.md W-D2, C-D2, R-B4).
+ * `DuckLakeTransactionState::CheckForConflicts`.
  * "Other" transactions are described by their `changes_made` text exactly as upstream writes it.
  */
 class TestConflictMatrix {
-    private fun other(vararg changesMade: String): InterveningChanges = InterveningChanges.parseAll(changesMade.toList())
+    private fun other(vararg changesMade: String): InterveningChanges =
+        InterveningChanges.parseAll(changesMade.toList())
 
     private fun conflicts(mine: WriteChange, vararg theirs: String) {
         assertThatThrownBy { ConflictMatrix.check(listOf(mine), other(*theirs)) }
@@ -50,7 +51,14 @@ class TestConflictMatrix {
         conflicts(insert, "altered_table:7")
         conflicts(insert, "deleted_from_table:7") // v1.5 addition
         conflicts(insert, "inlined_delete:7") // v1.5 addition
-        noConflict(insert, "inserted_into_table:7", "inlined_insert:7", "inline_flush:7", "rewrite_delete:7", "merge_adjacent:7")
+        noConflict(
+            insert,
+            "inserted_into_table:7",
+            "inlined_insert:7",
+            "inline_flush:7",
+            "rewrite_delete:7",
+            "merge_adjacent:7",
+        )
         noConflict(insert, "deleted_from_table:8", "dropped_table:8")
     }
 
@@ -99,25 +107,31 @@ class TestConflictMatrix {
 
     @Test
     fun renamedTableCollidesWithConcurrentCreateOfTheNewName() {
-        // renameTable records created_table:"s"."new" — so does upstream for a RENAMED entry.
+
         val rename = WriteChange.CreatedTable(1, "s", "new")
         conflicts(rename, "created_table:\"s\".\"new\"")
         conflicts(rename, "created_view:\"s\".\"new\"")
         conflicts(rename, "dropped_schema:1")
         noConflict(rename, "created_table:\"s\".\"other\"", "created_table:\"t\".\"new\"")
-        // And the other direction: our CREATE vs their rename (which they also record as created_table).
+
         conflicts(WriteChange.CreatedView(1, "s", "new"), "created_table:\"s\".\"new\"")
     }
 
     @Test
     fun unknownChangeKindsConflictWithDataChangesOnly() {
-        // pg_ducklake bare kind / a newer DuckLake kind: we cannot tell which table, so data changes abort ...
+        // pg_ducklake bare kind / a newer DuckLake kind: we cannot tell which table, so data changes abort...
         for (mine in listOf(insert, delete, rewrite, merge, flush)) {
             conflicts(mine, "inlined_data_insert")
             conflicts(mine, "brand_new_kind:7")
         }
         // ... while catalog DDL proceeds.
-        for (mine in listOf(alter, WriteChange.CreatedSchema("s"), WriteChange.DroppedTable(7), WriteChange.CreatedTable(1, "s", "t"))) {
+        for (mine in
+            listOf(
+                alter,
+                WriteChange.CreatedSchema("s"),
+                WriteChange.DroppedTable(7),
+                WriteChange.CreatedTable(1, "s", "t"),
+            )) {
             noConflict(mine, "inlined_data_insert", "brand_new_kind:7")
         }
     }

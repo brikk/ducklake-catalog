@@ -16,9 +16,24 @@ import java.util.function.Supplier
 /**
  * Explicit replay setup format: DuckDB 2.0 creates DuckLake 1.1 by default, which a 1.0-only reader
  * (a connector without final-1.1 planning) must refuse. [ReplaySetupFormat] configures only the oracle
- * session; corpus SQL, goldens and mirror gating are unchanged.
+ * session; corpus SQL, goldens and mirror eligibility are unchanged.
  */
 class TestReplaySetupFormat {
+    private companion object {
+        const val MIGRATING_ATTACH =
+            "ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS lake (DATA_PATH '{TEST_DIR}/mixed', " +
+                "DUCKLAKE_VERSION '1.1', AUTOMATIC_MIGRATION TRUE)"
+        const val BROKEN_METADATA_ATTACH =
+            "ATTACH 'ducklake:{TEST_DIR}/f.db' AS lake (DATA_PATH '{TEST_DIR}/f'); " +
+                "ALTER TABLE __ducklake_metadata_lake.ducklake_metadata RENAME TO renamed_metadata"
+        const val DUPLICATE_GLOBAL_VERSION_SQL =
+            "INSERT INTO __ducklake_metadata_lake.ducklake_metadata (key, value, scope, scope_id) " +
+                "VALUES ('version', '1.0', NULL, NULL)"
+        const val SCOPED_VERSION_SQL =
+            "INSERT INTO __ducklake_metadata_lake.ducklake_metadata (key, value, scope, scope_id) " +
+                "VALUES ('version', '1.1', 'table', 1)"
+    }
+
     private val corpusRoot = Path.of(System.getProperty("ducklake.corpus.root"))
     private val repoRoot = corpusRoot.parent.parent
 
@@ -27,7 +42,8 @@ class TestReplaySetupFormat {
         override val name = "one-zero-count"
         val storedVersions = mutableListOf<String?>()
         private var catalog: JdbcDucklakeCatalog? = null
-        private val count = Regex("^\\s*SELECT\\s+COUNT\\(\\*\\)\\s+FROM\\s+\\w+\\.(\\w+)\\s*;?\\s*$", RegexOption.IGNORE_CASE)
+        private val count =
+            Regex("^\\s*SELECT\\s+COUNT\\(\\*\\)\\s+FROM\\s+\\w+\\.(\\w+)\\s*;?\\s*$", RegexOption.IGNORE_CASE)
 
         override fun connect(attachment: OracleAttachment) {
             catalog?.close()
@@ -68,7 +84,7 @@ class TestReplaySetupFormat {
     ): Pair<FileResult, OneZeroCountMirror> =
         TestingDucklakePostgreSqlCatalogServer().use { server ->
             OneZeroCountMirror(server).use { engine ->
-                // Harness setup only (extension for the PostgreSQL metadata backend), as the other PG mirrors do.
+
                 val setup = SltStatement(0, "INSTALL postgres; LOAD postgres", false, null, null)
                 val result = ReplayDriver(engine, repoRoot = repoRoot,
                     metadataRewriter = { server.getDuckDbAttachUri().removePrefix("ducklake:") }, setupFormat = format,
@@ -158,10 +174,17 @@ class TestReplaySetupFormat {
 
     @Test
     fun `CorpusRunner propagates the setup format and the default keeps native 1_1`() {
-        val root = Files.createTempDirectory(Path.of(System.getProperty("ducklake.testing.tmpdir", "/tmp/opencode")), "setup-format-")
+        val root =
+            Files.createTempDirectory(
+                Path.of(System.getProperty("ducklake.testing.tmpdir", "/tmp/opencode")),
+                "setup-format-",
+            )
         try {
             val sql = Files.createDirectories(root.resolve("repo/test/sql"))
-            fun write(version: String) = Files.writeString(sql.resolve("version.test"), """
+            fun write(version: String) =
+                Files.writeString(
+                    sql.resolve("version.test"),
+                    """
                 require ducklake
 
                 statement ok
@@ -171,17 +194,19 @@ class TestReplaySetupFormat {
                 SELECT value FROM __ducklake_metadata_lake.ducklake_metadata WHERE key = 'version'
                 ----
                 $version
-            """.trimIndent())
+            """
+                        .trimIndent(),
+                )
             write("1.0")
-            val oneZero = CorpusRunner(sql, setupFormat = ReplaySetupFormat.DUCKLAKE_1_0).run(listOf(sql.resolve("version.test")))
+            val oneZero =
+                CorpusRunner(sql, setupFormat = ReplaySetupFormat.DUCKLAKE_1_0).run(listOf(sql.resolve("version.test")))
             assertThat(oneZero.failures).isEmpty()
             assertThat(oneZero.totalPassed).isEqualTo(2)
             write("1.1")
             val native = CorpusRunner(sql).run(listOf(sql.resolve("version.test")))
             assertThat(native.failures).isEmpty()
             assertThat(native.totalPassed).isEqualTo(2)
-        }
-        finally {
+        } finally {
             root.toFile().deleteRecursively()
         }
     }
@@ -216,7 +241,10 @@ class TestReplaySetupFormat {
         assertThat(coverage.mirrorSkipReasons.keys.joinToString()).contains("snapshot-pinned")
     }
 
-    private val migratedMidFile = SltParser.parse("mixed.test", """
+    private val migratedMidFile =
+        SltParser.parse(
+            "mixed.test",
+            """
         require ducklake
 
         test-env DUCKLAKE_CONNECTION {TEST_DIR}/{UUID}.db
@@ -236,17 +264,20 @@ class TestReplaySetupFormat {
         DETACH lake
 
         statement ok
-        ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS lake (DATA_PATH '{TEST_DIR}/mixed', DUCKLAKE_VERSION '1.1', AUTOMATIC_MIGRATION TRUE)
+        $MIGRATING_ATTACH
 
         query I
         SELECT COUNT(*) FROM lake.t
         ----
         4
-    """.trimIndent())
+    """
+                .trimIndent(),
+        )
 
     @Test
     fun `a 1_0 format scope measures an out-of-scope 1_1 lake and keeps earlier mirror outcomes`() {
-        val (scoped, _) = mirrorRun(migratedMidFile, ReplaySetupFormat.DUCKLAKE_1_0, setOf(ReplaySetupFormat.DUCKLAKE_1_0))
+        val (scoped, _) =
+            mirrorRun(migratedMidFile, ReplaySetupFormat.DUCKLAKE_1_0, setOf(ReplaySetupFormat.DUCKLAKE_1_0))
         assertThat(scoped.failed).isEmpty()
         val coverage = requireNotNull(scoped.queryCoverage)
         assertThat(coverage.oraclePasses).isEqualTo(2)
@@ -265,7 +296,8 @@ class TestReplaySetupFormat {
         val (source, digest) = corpusFile(path)
         val (forced, _) = mirrorRun(source, ReplaySetupFormat.DUCKLAKE_1_0)
         assertThat(forced.failed).hasSize(2)
-        val (scoped, engine) = mirrorRun(source, ReplaySetupFormat.DUCKLAKE_1_0, rewrite = MetadataRewriteScope.CONNECTION_ENV_ONLY)
+        val (scoped, engine) =
+            mirrorRun(source, ReplaySetupFormat.DUCKLAKE_1_0, rewrite = MetadataRewriteScope.CONNECTION_ENV_ONLY)
         assertThat(scoped.fileSkipReason).isNull()
         assertThat(scoped.failed).isEmpty()
         assertThat(engine.storedVersions).isEmpty()
@@ -273,9 +305,13 @@ class TestReplaySetupFormat {
         assertThat(coverage.mirrorPasses).isZero()
         assertThat(coverage.mirrorSkipReasons.keys).containsOnly("backend-local-fixture")
         assertThat(sha256(Files.readAllBytes(corpusRoot.resolve(path)))).isEqualTo(digest)
-        // Connection-env lakes are still moved to the backend and mirrored.
-        val (env, envEngine) = mirrorRun(corpusFile("general/metadata_cache.test").first, ReplaySetupFormat.DUCKLAKE_1_0,
-            rewrite = MetadataRewriteScope.CONNECTION_ENV_ONLY)
+
+        val (env, envEngine) =
+            mirrorRun(
+                corpusFile("general/metadata_cache.test").first,
+                ReplaySetupFormat.DUCKLAKE_1_0,
+                rewrite = MetadataRewriteScope.CONNECTION_ENV_ONLY,
+            )
         assertThat(envEngine.storedVersions).containsExactly("1.0")
         assertThat(env.queryCoverage!!.mirrorPasses).isEqualTo(2)
     }
@@ -293,20 +329,30 @@ class TestReplaySetupFormat {
         val (source, digest) = corpusFile(path)
         TestingDucklakePostgreSqlCatalogServer().use { server ->
             val setup = SltStatement(0, "INSTALL postgres; LOAD postgres", false, null, null)
-            val result = ReplayDriver(repoRoot = repoRoot, metadataRewriter = { server.getDuckDbAttachUri().removePrefix("ducklake:") },
-                setupFormat = ReplaySetupFormat.DUCKLAKE_1_0, oracleSqlBinder = postgresMetadataSchema)
-                .replay(source.copy(records = listOf(setup) + source.records))
+            val result =
+                ReplayDriver(
+                        repoRoot = repoRoot,
+                        metadataRewriter = { server.getDuckDbAttachUri().removePrefix("ducklake:") },
+                        setupFormat = ReplaySetupFormat.DUCKLAKE_1_0,
+                        oracleSqlBinder = postgresMetadataSchema,
+                    )
+                    .replay(source.copy(records = listOf(setup) + source.records))
             assertThat(result.fileSkipReason).isNull()
             assertThat(result.failed).isEmpty()
             assertThat(result.skipped).isEmpty()
-            assertThat(result.passed).isEqualTo(source.records.count { it is SltStatement || it is dev.brikk.ducklake.slt.SltQuery } + 1)
-            // The fixture's metadata mutation really happened in PostgreSQL's ducklake_view.
+            assertThat(result.passed)
+                .isEqualTo(source.records.count { it is SltStatement || it is dev.brikk.ducklake.slt.SltQuery } + 1)
+
             java.sql.DriverManager.getConnection(server.getJdbcUrl(), server.getUser(), server.getPassword()).use { c ->
                 c.createStatement().use { s ->
-                    s.executeQuery("SELECT view_name, column_aliases IS NULL FROM public.ducklake_view ORDER BY view_name").use { r ->
-                        val rows = buildList { while (r.next()) add(r.getString(1) to r.getBoolean(2)) }
-                        assertThat(rows).contains("v_plain_null" to true, "v_alias" to false)
-                    }
+                    s.executeQuery(
+                            ("SELECT view_name, column_aliases IS NULL FROM public.ducklake_view " +
+                                "ORDER BY view_name")
+                        )
+                        .use { r ->
+                            val rows = buildList { while (r.next()) add(r.getString(1) to r.getBoolean(2)) }
+                            assertThat(rows).contains("v_plain_null" to true, "v_alias" to false)
+                        }
                 }
                 c.createStatement().use { s ->
                     s.executeQuery("SELECT value FROM public.ducklake_metadata WHERE key = 'version'").use { r ->
@@ -323,11 +369,17 @@ class TestReplaySetupFormat {
     fun `oracle SQL binder sees statements and queries on every connection with live lake context`() {
         val seen = mutableListOf<Triple<String?, String, List<String>>>()
         val binder = ReplayOracleSqlBinder { sql, context ->
-            val lakes = context.lakes.map { "${it.alias}|${it.metadataCatalog}|${it.explicitMetadataSchema}|${it.rewritten}" }
+            val lakes =
+                context.lakes.map {
+                    ("${it.alias}|${it.metadataCatalog}|${it.explicitMetadataSchema}|" + "${it.rewritten}")
+                }
             seen += Triple(context.connection, sql.trim(), lakes)
             sql
         }
-        val file = SltParser.parse("binder.test", """
+        val file =
+            SltParser.parse(
+                "binder.test",
+                """
             require ducklake
 
             statement ok
@@ -348,22 +400,36 @@ class TestReplaySetupFormat {
             SELECT 2
             ----
             2
-        """.trimIndent())
+        """
+                    .trimIndent(),
+            )
         val result = ReplayDriver(repoRoot = repoRoot, oracleSqlBinder = binder).replay(file)
         assertThat(result.failed).isEmpty()
         val lake = listOf("lake|__ducklake_metadata_lake|null|false")
-        assertThat(seen.map { it.first to it.third }).containsExactly(
-            null to emptyList(), "con1" to lake, "con1" to lake, null to lake, null to emptyList())
+        assertThat(seen.map { it.first to it.third })
+            .containsExactly(
+                null to emptyList(),
+                "con1" to lake,
+                "con1" to lake,
+                null to lake,
+                null to emptyList(),
+            )
         assertThat(seen.map { it.second }).contains("CREATE TABLE lake.t AS SELECT 1 i", "SELECT i FROM lake.t")
     }
 
     private fun scoped(sql: String, scope: ReplaySetupFormat = ReplaySetupFormat.DUCKLAKE_1_0) =
-        ReplayDriver(repoRoot = repoRoot, setupFormat = ReplaySetupFormat.DUCKLAKE_1_0, mirrorFormatScope = setOf(scope))
+        ReplayDriver(
+                repoRoot = repoRoot,
+                setupFormat = ReplaySetupFormat.DUCKLAKE_1_0,
+                mirrorFormatScope = setOf(scope),
+            )
             .replay(SltParser.parse("inspect.test", sql.trimIndent()))
 
     @Test
     fun `a failing format inspection fails the attach loudly and keeps earlier outcomes`() {
-        val result = scoped("""
+        val result =
+            scoped(
+                """
             require ducklake
 
             query I
@@ -372,17 +438,23 @@ class TestReplaySetupFormat {
             1
 
             statement ok
-            ATTACH 'ducklake:{TEST_DIR}/f.db' AS lake (DATA_PATH '{TEST_DIR}/f'); ALTER TABLE __ducklake_metadata_lake.ducklake_metadata RENAME TO renamed_metadata
-        """)
+            $BROKEN_METADATA_ATTACH
+        """
+            )
         assertThat(result.passed).isEqualTo(1)
-        assertThat(result.failed).singleElement().satisfies({
-            assertThat(it.reason).contains("mirror format inspection failed").contains("cannot read the stored format of 'lake'")
-        })
+        assertThat(result.failed)
+            .singleElement()
+            .satisfies({
+                assertThat(it.reason)
+                    .contains("mirror format inspection failed")
+                    .contains("cannot read the stored format of 'lake'")
+            })
     }
 
     @Test
     fun `an ambiguous global version fails loudly while a table-scoped version row cannot mask it`() {
-        val prefix = """
+        val prefix =
+            """
             require ducklake
 
             statement ok
@@ -390,44 +462,74 @@ class TestReplaySetupFormat {
 
             statement ok
             CREATE TABLE lake.t(i INTEGER)
-        """.trimIndent()
-        val reattach = """
+        """
+                .trimIndent()
+        val reattach =
+            """
             statement ok
             DETACH lake
 
             statement ok
             ATTACH 'ducklake:{TEST_DIR}/d.db' AS lake (DATA_PATH '{TEST_DIR}/d')
-        """.trimIndent()
-        val duplicate = scoped(prefix + "\n\n" + """
+        """
+                .trimIndent()
+        val duplicate =
+            scoped(
+                prefix +
+                    "\n\n" +
+                    """
             statement ok
-            INSERT INTO __ducklake_metadata_lake.ducklake_metadata (key, value, scope, scope_id) VALUES ('version', '1.0', NULL, NULL)
-        """.trimIndent() + "\n\n" + reattach)
-        assertThat(duplicate.failed).singleElement().satisfies({
-            assertThat(it.reason).contains("mirror format inspection failed").contains("ambiguous")
-        })
+            $DUPLICATE_GLOBAL_VERSION_SQL
+        """
+                        .trimIndent() +
+                    "\n\n" +
+                    reattach
+            )
+        assertThat(duplicate.failed)
+            .singleElement()
+            .satisfies({
+                assertThat(it.reason).contains("mirror format inspection failed").contains("ambiguous")
+            })
         // Scope {1.1}: reading the scoped '1.1' row too would be ambiguous; the global 1.0 is positively out of scope.
-        val masked = scoped(prefix + "\n\n" + """
+        val masked =
+            scoped(
+                prefix +
+                    "\n\n" +
+                    """
             statement ok
-            INSERT INTO __ducklake_metadata_lake.ducklake_metadata (key, value, scope, scope_id) VALUES ('version', '1.1', 'table', 1)
-        """.trimIndent() + "\n\n" + reattach, ReplaySetupFormat.DUCKLAKE_1_1)
+            $SCOPED_VERSION_SQL
+        """
+                        .trimIndent() +
+                    "\n\n" +
+                    reattach,
+                ReplaySetupFormat.DUCKLAKE_1_1,
+            )
         assertThat(masked.failed).isEmpty()
         assertThat(masked.passed).isEqualTo(5)
     }
 
     @Test
     fun `a 1_0 execution scope halts a mixed file at its 1_1 attach and keeps earlier outcomes`() {
-        val scoped = ReplayDriver(repoRoot = repoRoot, setupFormat = ReplaySetupFormat.DUCKLAKE_1_0,
-            executionFormatScope = setOf(ReplaySetupFormat.DUCKLAKE_1_0)).replay(migratedMidFile)
+        val scoped =
+            ReplayDriver(
+                    repoRoot = repoRoot,
+                    setupFormat = ReplaySetupFormat.DUCKLAKE_1_0,
+                    executionFormatScope = setOf(ReplaySetupFormat.DUCKLAKE_1_0),
+                )
+                .replay(migratedMidFile)
         assertThat(scoped.failed).isEmpty()
-        assertThat(scoped.passed).isEqualTo(5) // ATTACH, CREATE, query, DETACH, migrating ATTACH; the 1.1 query never runs
+        assertThat(scoped.passed)
+            .isEqualTo(5) // ATTACH, CREATE, query, DETACH, migrating ATTACH; the 1.1 query never runs
         assertThat(scoped.queryCoverage!!.oraclePasses).isEqualTo(1)
         assertThat(scoped.haltedMidFile).isTrue()
-        assertThat(scoped.fileSkipReason).startsWith("format-out-of-scope: stored DuckLake 1.1 outside execution scope 1.0 at line")
+        assertThat(scoped.fileSkipReason)
+            .startsWith(("format-out-of-scope: stored DuckLake 1.1 outside execution scope 1.0 at " + "line"))
         val report = CorpusReport(listOf(scoped))
         assertThat(report.ranFiles).isEmpty()
         assertThat(report.summary()).contains("halted mid-file by format scope 1")
-        // Default: no execution scope, the whole file runs.
-        val unscoped = ReplayDriver(repoRoot = repoRoot, setupFormat = ReplaySetupFormat.DUCKLAKE_1_0).replay(migratedMidFile)
+
+        val unscoped =
+            ReplayDriver(repoRoot = repoRoot, setupFormat = ReplaySetupFormat.DUCKLAKE_1_0).replay(migratedMidFile)
         assertThat(unscoped.fileSkipReason).isNull()
         assertThat(unscoped.passed).isEqualTo(6)
     }
@@ -450,5 +552,6 @@ class TestReplaySetupFormat {
         assertThat(result.fileSkipReason).startsWith("format-out-of-scope: stored DuckLake 1.1")
     }
 
-    private fun sha256(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+    private fun sha256(bytes: ByteArray) =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 }

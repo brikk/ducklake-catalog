@@ -25,7 +25,7 @@ import java.sql.Connection
 import java.sql.DriverManager
 
 /**
- * End-to-end oracle test (dev-docs/archive/TODO-rectify-from-eval.md Q-5): THIS LIBRARY performs every catalog write
+ * End-to-end oracle test: THIS LIBRARY performs every catalog write
  * into a PostgreSQL-backed DuckLake, and STOCK DuckDB (`ATTACH 'ducklake:postgres:…'`) is the oracle
  * that reads everything back — schema and table DDL with nested columns, a view, column evolution and
  * comments, real Parquet data (written with DuckDB `COPY … (FIELD_IDS …)`, registered via
@@ -45,7 +45,6 @@ class TestJdbcDucklakeCatalogDuckDbOracleInterop {
         private const val TS4 = "2025-03-04 05:06:07+00"
         private const val TS5 = "2025-12-31 23:59:59+00"
 
-        /** Rows 1..3 of the nested table, as DuckDB SQL (row 3 has a NULL struct). */
         private const val NESTED_ROWS_1 = "SELECT * FROM (VALUES " +
             "(1::INTEGER, {a: 10::INTEGER, l: [1::BIGINT, 2], m: MAP {'k1': 'v1'}}, 1.500::DECIMAL(18,3), " +
             "TIMESTAMPTZ '$TS1', '$UUID1'::UUID), " +
@@ -53,7 +52,6 @@ class TestJdbcDucklakeCatalogDuckDbOracleInterop {
             "TIMESTAMPTZ '2024-06-07 08:09:10+00', '2aaaaaaa-0000-0000-0000-000000000002'::UUID), " +
             "(3, NULL, 333.125, TIMESTAMPTZ '$TS3', '$UUID3'::UUID)) t(id, s, d, ts, u)"
 
-        /** Rows 4..5 (empty list / empty map, and a longer list). */
         private const val NESTED_ROWS_2 = "SELECT * FROM (VALUES " +
             "(4::INTEGER, {a: 40::INTEGER, l: []::BIGINT[], m: MAP {}::MAP(VARCHAR, VARCHAR)}, " +
             "4.000::DECIMAL(18,3), TIMESTAMPTZ '$TS4', '$UUID4'::UUID), " +
@@ -91,29 +89,21 @@ class TestJdbcDucklakeCatalogDuckDbOracleInterop {
         }
     }
 
-    // ---------------------------------------------------------------- oracle plumbing
-
-    /** A fresh stock-DuckDB session with the lake attached as `lake` (UTC so TIMESTAMPTZ text is stable). */
     private fun <T> withDuckDb(block: (Connection) -> T): T =
         NativeDucklake(isolated.duckDbAttachUri, isolated.dataDir.toAbsolutePath())
             .withConnection(beforeAttach = { it.execute("SET TimeZone = 'UTC'") }, block = block)
 
-    /** Runs [sql]; every row of its result set (none for a statement such as `COPY`), each cell as text. */
     private fun Connection.rows(sql: String): List<List<String?>> = CatalogTestSupport.rows(this, sql)
 
-    /** All rows of [sql] in DuckDB, every cell as its DuckDB text rendering. */
     private fun duck(sql: String): List<List<String?>> = withDuckDb { it.rows(sql) }
 
-    /** First column of every row of [sql] in DuckDB. */
     private fun duckColumn(sql: String): List<String?> = duck(sql).map { it[0] }
 
     private fun duckLong(sql: String): Long = duck(sql).single().single()!!.toLong()
 
-    /** All rows of [sql] against the PostgreSQL catalog database, as text. */
     private fun pg(sql: String): List<List<String?>> =
         DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { it.rows(sql) }
 
-    /** Runs [sql] in a scratch, catalog-less DuckDB (used to write Parquet files and to render expectations). */
     private fun scratch(sql: String): List<List<String?>> =
         DriverManager.getConnection("jdbc:duckdb:").use { c ->
             c.createStatement().use { st -> st.execute("SET TimeZone = 'UTC'") }
@@ -134,7 +124,6 @@ class TestJdbcDucklakeCatalogDuckDbOracleInterop {
 
     private fun schemaId(): Long = catalog.getSchema(SCHEMA, catalog.currentSnapshotId)!!.schemaId
 
-    /** Every active column of the table keyed by dotted path (`s`, `s.l`, `s.l.element`, `s.m.key`, …). */
     private fun columnIds(tableId: Long): Map<String, Long> {
         val all = catalog.getAllColumnsWithParentage(tableId, catalog.currentSnapshotId)
         val byId = all.associateBy { it.columnId }
@@ -162,14 +151,11 @@ class TestJdbcDucklakeCatalogDuckDbOracleInterop {
     private fun stats(columnId: Long, size: Long, values: Long?, nulls: Long?, min: String?, max: String?) =
         DucklakeFileColumnStats(columnId, size, values, nulls, min, max, null)
 
-    /** Global `ducklake_table_column_stats` `(min_value, max_value)` text for one column, read from PostgreSQL. */
     private fun globalBounds(tableId: Long, columnId: Long): List<String?> =
         pg(
             "SELECT min_value, max_value FROM ducklake_table_column_stats " +
                 "WHERE table_id = $tableId AND column_id = $columnId",
         ).single()
-
-    // ------------------------------------------------ nested table: DDL, data, time travel, delete, stats
 
     private fun nestedColumns(): List<TableColumnSpec> = listOf(
         TableColumnSpec.leaf("id", "int32", false),
@@ -264,7 +250,6 @@ class TestJdbcDucklakeCatalogDuckDbOracleInterop {
         assertThat(duckLong("SELECT count(*) FROM lake.$SCHEMA.nested")).isZero()
     }
 
-    /** Library-merged global bounds (PG `ducklake_table_column_stats`) must equal what DuckDB computes. */
     private fun assertGlobalStatsAgreeWithDuckDb(tableId: Long, ids: Map<String, Long>) {
         for (column in listOf("id", "s.a", "d", "ts", "u")) {
             val duckRow = duck("SELECT min($column)::VARCHAR, max($column)::VARCHAR FROM lake.$SCHEMA.nested").single()
@@ -274,7 +259,6 @@ class TestJdbcDucklakeCatalogDuckDbOracleInterop {
         }
     }
 
-    /** DuckDB's nested-value access on the rows this library's catalog rows describe. */
     private fun assertNestedValuesInDuckDb() {
         val table = "lake.$SCHEMA.nested"
         assertThat(duck("SELECT s.l[2], s.m['k1'] FROM $table WHERE id = 1")).containsExactly(listOf("2", "v1"))
@@ -296,7 +280,6 @@ class TestJdbcDucklakeCatalogDuckDbOracleInterop {
         val ids = columnIds(tableId)
         val dir = tableDir("nested")
 
-        // Two library INSERTs, each a real Parquet file with nested values.
         val size1 = writeNestedFile(dir, "nested-1.parquet", NESTED_ROWS_1, ids)
         catalog.commitInsert(tableId, listOf(nestedFragment("nested-1.parquet", size1, ids, first = true)))
         val afterFirst = catalog.currentSnapshotId
@@ -343,8 +326,6 @@ class TestJdbcDucklakeCatalogDuckDbOracleInterop {
         assertThat(catalog.getLiveRowCount(tableId, afterDelete)).isEqualTo(4L)
     }
 
-    // ------------------------------------------------ flat-table helpers (view, evolution, partitioning)
-
     /**
      * Writes [rowsSql] to `<dir>/<name>` as Parquet, tagging each top-level column with the DuckLake column id
      * from [fieldIds] (parquet name → column id); returns the file's size in bytes.
@@ -359,8 +340,6 @@ class TestJdbcDucklakeCatalogDuckDbOracleInterop {
 
     private fun flatColumns(vararg columns: Pair<String, String>): List<TableColumnSpec> =
         columns.map { (name, type) -> TableColumnSpec.leaf(name, type, true) }
-
-    // ------------------------------------------------ view
 
     @Test
     fun viewOverALibraryTableIsQueryableInDuckDb() {
@@ -402,8 +381,6 @@ class TestJdbcDucklakeCatalogDuckDbOracleInterop {
             ),
         ).containsExactly(listOf("VIEW"))
     }
-
-    // ------------------------------------------------ column evolution + comments
 
     private fun assertEvolvedShapeInDuckDb(altered: List<Long>) {
         for (snapshot in altered) {
@@ -474,13 +451,10 @@ class TestJdbcDucklakeCatalogDuckDbOracleInterop {
         )
         assertThat(duckColumn("SELECT id FROM lake.$SCHEMA.evolve WHERE added IS NOT NULL")).containsExactly("3")
 
-        // Comments land in the tag tables DuckDB's COMMENT ON uses.
         catalog.setTableComment(tableId, "evolved by the library")
         catalog.setColumnComment(tableId, evolved.getValue("label"), "was v")
         assertCommentsInDuckDb()
     }
-
-    // ------------------------------------------------ partitioned table
 
     private fun partitionedFragment(
         dir: Path,
@@ -538,8 +512,6 @@ class TestJdbcDucklakeCatalogDuckDbOracleInterop {
             .hasSize(2)
             .allMatch { it!!.endsWith("part-eu.parquet") || it.endsWith("part-us.parquet") }
     }
-
-    // ------------------------------------------------ add_files with a name map
 
     @Test
     fun addFilesWithANameMapIsReadThroughTheMapping() {

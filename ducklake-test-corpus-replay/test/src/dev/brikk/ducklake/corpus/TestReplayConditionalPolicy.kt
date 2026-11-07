@@ -7,7 +7,7 @@ import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
 import java.nio.file.Path
 
-/** H11: audit real native effects and measured oracle/mirror calls, not just expanded text. */
+/** Audit real native effects and measured oracle/mirror calls, not just expanded text. */
 internal class TestReplayConditionalPolicy {
     private fun statement(sql: String) = "statement ok\n$sql\n\n"
     private fun query(sql: String, expected: String, types: String = "I") = "query $types\n$sql\n----\n$expected\n\n"

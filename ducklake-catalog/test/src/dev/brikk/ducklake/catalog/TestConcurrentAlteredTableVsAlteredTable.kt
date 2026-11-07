@@ -18,20 +18,7 @@ import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 
-/**
- * Pins upstream's `altered_table × altered_table` matrix entry
- * (ducklake_transaction.cpp:1307–1310). Two concurrent `addColumn`
- * calls on the same table — even when `column_order` would technically
- * not collide because the loser's retry re-reads `maxOrder` — are
- * rejected as a logical conflict per upstream policy. The loser fails
- * non-retryably with a [LogicalConflictException] naming the contended
- * `table_id`.
- *
- * (Earlier, before the matrix landed, the loser's retry would commit and
- * both columns would land. The Step 3 test pinning that behavior was
- * marked "pin whichever is correct after Step 3 lands" — this is the
- * post-Step-4 behavior matching upstream.)
- */
+/** Concurrent column additions conflict even when their column orders would not collide after a retry. */
 class TestConcurrentAlteredTableVsAlteredTable {
     @Test
     @Throws(Exception::class)

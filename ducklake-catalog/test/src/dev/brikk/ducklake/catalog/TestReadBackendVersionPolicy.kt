@@ -28,7 +28,8 @@ class TestReadBackendVersionPolicy {
         listOf("0.4", "1.0").forEach { DucklakeReadBackendPolicy.requireMySqlFormat(it) }
         for (version in listOf(null, "", "0.3", "1.0 ", "1.1-dev1", "1.1", "2.0")) {
             assertThatThrownBy { DucklakeReadBackendPolicy.requireMySqlFormat(version) }
-                .isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining("cannot be read: this reader reads MySQL catalogs")
+                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("cannot be read: this reader reads MySQL catalogs")
         }
         DucklakeReadBackendPolicy.requireMySqlFormat("1.1", true)
         assertThat(DucklakeSpecVersions.WRITABLE).containsExactlyInAnyOrder("0.4", "1.0")
@@ -48,19 +49,32 @@ class TestReadBackendVersionPolicy {
     @Test
     fun actualNative10MysqlStillReadsInlineNullLiteralsAndBlobBytes() {
         Spec11MySqlFixture().use { f ->
-            f.native("CREATE TABLE lake.t(i INTEGER,s VARCHAR,b BLOB); " +
-                "INSERT INTO lake.t VALUES(1,'NULL',from_hex('00FF')),(2,NULL,NULL)", version = "1.0")
+            f.native(
+                "CREATE TABLE lake.t(i INTEGER,s VARCHAR,b BLOB); " +
+                    "INSERT INTO lake.t VALUES(1,'NULL',from_hex('00FF')),(2,NULL,NULL)",
+                version = "1.0",
+            )
             for (optIn in listOf(false, true)) {
-                JdbcDucklakeCatalog(f.readerConfig().apply { enableFinal11Reads = optIn }).use { c -> c.readSession(Supplier {
-                assertThat(c.getSpecVersion()).isEqualTo("1.0")
-                val snapshot = c.currentSnapshotId
-                val id = c.getTable("main", "t", snapshot)!!.tableId
-                val info = c.getInlinedDataInfos(id, snapshot).single()
-                val rows = c.readInlinedDataDecoded(id, info.schemaVersion, snapshot, c.getTableColumns(id, snapshot))
-                assertThat(rows[0].take(2)).containsExactly(1, "NULL")
-                assertThat(rows[0][2] as ByteArray).containsExactly(0, 0xff.toByte())
-                assertThat(rows[1]).containsExactly(2, null, null)
-                }) }
+                JdbcDucklakeCatalog(f.readerConfig().apply { enableFinal11Reads = optIn }).use { c ->
+                    c.readSession(
+                        Supplier {
+                            assertThat(c.getSpecVersion()).isEqualTo("1.0")
+                            val snapshot = c.currentSnapshotId
+                            val id = c.getTable("main", "t", snapshot)!!.tableId
+                            val info = c.getInlinedDataInfos(id, snapshot).single()
+                            val rows =
+                                c.readInlinedDataDecoded(
+                                    id,
+                                    info.schemaVersion,
+                                    snapshot,
+                                    c.getTableColumns(id, snapshot),
+                                )
+                            assertThat(rows[0].take(2)).containsExactly(1, "NULL")
+                            assertThat(rows[0][2] as ByteArray).containsExactly(0, 0xff.toByte())
+                            assertThat(rows[1]).containsExactly(2, null, null)
+                        }
+                    )
+                }
             }
         }
     }
@@ -71,20 +85,26 @@ class TestReadBackendVersionPolicy {
             f.native("CREATE TABLE lake.t(i INTEGER); INSERT INTO lake.t VALUES(7)")
             val before = f.rows("SELECT count(*) FROM ducklake_schema").single()
             JdbcDucklakeCatalog(f.readerConfig().apply { enableFinal11Reads = false }).use { c ->
-                assertThatThrownBy { c.currentSnapshotId }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                assertThatThrownBy { c.currentSnapshotId }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
                     .hasMessageContaining("catalog format 1.1")
-                c.readSession(Supplier {
-                    // Diagnostics/lane selection stay available; reads are refused.
-                    assertThat(c.getSpecVersion()).isEqualTo("1.1")
-                    for (action in listOf<() -> Any?>({ c.listSchemas(0) }, { c.getCleanupDataPath() })) {
-                        assertThatThrownBy { action() }.isInstanceOf(DucklakeInvalidOperationException::class.java)
-                            .hasMessageContaining("enableFinal11Reads")
+                c.readSession(
+                    Supplier {
+                        // Diagnostics/lane selection stay available; reads are refused.
+                        assertThat(c.getSpecVersion()).isEqualTo("1.1")
+                        for (action in listOf<() -> Any?>({ c.listSchemas(0) }, { c.getCleanupDataPath() })) {
+                            assertThatThrownBy { action() }
+                                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                                .hasMessageContaining("enableFinal11Reads")
+                        }
                     }
-                })
-                assertThatThrownBy { c.createSchema("forbidden") }.isInstanceOf(DucklakeUnsupportedCatalogVersionException::class.java)
+                )
+                assertThatThrownBy { c.createSchema("forbidden") }
+                    .isInstanceOf(DucklakeUnsupportedCatalogVersionException::class.java)
             }
             assertThat(f.rows("SELECT count(*) FROM ducklake_schema").single()).isEqualTo(before)
-            assertThat(f.rows("SELECT value FROM ducklake_metadata WHERE `key`='version'").single()).containsExactly("1.1")
+            assertThat(f.rows("SELECT value FROM ducklake_metadata WHERE `key`='version'").single())
+                .containsExactly("1.1")
         }
     }
 
@@ -94,19 +114,33 @@ class TestReadBackendVersionPolicy {
             f.native("CREATE TABLE lake.t(i INTEGER)", version = "1.0")
             val config = f.readerConfig().apply { enableFinal11Reads = false }
             JdbcDucklakeCatalog(config).use { c ->
-                c.readSession(Supplier {
-                    assertThat(c.getSpecVersion()).isEqualTo("1.0")
-                    // Negative metadata corruption only; this is not a manufactured future-format qualification fixture.
-                    DriverManager.getConnection(config.catalogDatabaseUrl, config.catalogDatabaseUser, config.catalogDatabasePassword).use { writer ->
-                        writer.createStatement().use { it.execute("UPDATE ducklake_metadata SET value='2.0' WHERE `key`='version'") }
+                c.readSession(
+                    Supplier {
+                        assertThat(c.getSpecVersion()).isEqualTo("1.0")
+                        // Negative metadata corruption only; this is not a manufactured future-format verification
+                        // fixture.
+                        DriverManager.getConnection(
+                                config.catalogDatabaseUrl,
+                                config.catalogDatabaseUser,
+                                config.catalogDatabasePassword,
+                            )
+                            .use { writer ->
+                                writer.createStatement().use {
+                                    it.execute("UPDATE ducklake_metadata SET value='2.0' WHERE `key`='version'")
+                                }
+                            }
+                        assertThat(c.getSpecVersion()).isEqualTo("1.0")
                     }
-                    assertThat(c.getSpecVersion()).isEqualTo("1.0")
-                })
-                c.readSession(Supplier {
-                    assertThatThrownBy { c.currentSnapshotId }.isInstanceOf(DucklakeInvalidOperationException::class.java)
-                        .hasMessageContaining("catalog format 2.0")
-                })
-                assertThatThrownBy { c.currentSnapshotId }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                )
+                c.readSession(
+                    Supplier {
+                        assertThatThrownBy { c.currentSnapshotId }
+                            .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            .hasMessageContaining("catalog format 2.0")
+                    }
+                )
+                assertThatThrownBy { c.currentSnapshotId }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
                     .hasMessageContaining("catalog format 2.0")
             }
         }

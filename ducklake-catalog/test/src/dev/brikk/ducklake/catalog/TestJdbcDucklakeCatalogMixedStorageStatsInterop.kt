@@ -23,7 +23,7 @@ import java.nio.file.Path
 import java.sql.Connection
 import java.sql.DriverManager
 
-/** C04: complete Parquet stats still cannot describe values held only in native inlined storage. */
+/** Complete Parquet stats still cannot describe values held only in native inlined storage. */
 class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
     companion object {
         private const val ROW_ID_FIELD_ID = 2147483540L
@@ -48,6 +48,57 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
         }
     }
 
+    private fun deleteSourceExtremes(
+        table: DucklakeTable,
+        source: DucklakeDataFile,
+        preDeleteSnapshot: Long,
+        deleteSnapshot: Long,
+    ) {
+        // Tagged deletes must predict this isolated catalog's next commit, not a fixed snapshot id.
+        val deletePath = tableDir(table).resolve("source-deletes.parquet")
+        writeParquet(
+            deletePath,
+            "SELECT ${q(tableDir(table).resolve(source.path).toString())} AS file_path, " +
+                "pos::BIGINT AS pos, $deleteSnapshot::BIGINT AS _ducklake_internal_snapshot_id " +
+                "FROM (VALUES (0), (2)) AS positions(pos) ORDER BY pos",
+        )
+        catalog.commitDelete(
+            table.tableId,
+            listOf(
+                DucklakeDeleteFragment(
+                    source.dataFileId,
+                    deletePath.fileName.toString(),
+                    2L,
+                    Files.size(deletePath),
+                    0L,
+                    2L,
+                    "parquet",
+                    deleteSnapshot,
+                    deleteSnapshot,
+                )
+            ),
+            preDeleteSnapshot,
+        )
+    }
+
+    private fun assertInlineInsertAfterAnalyze(table: DucklakeTable, output: DucklakeWriteFragment, nextRowId: Long) {
+        catalog.analyzeTable(table.tableId)
+        assertSuppressed(table)
+        assertAccounting(table, 4L, 4L, nextRowId, output.fileSizeBytes)
+        native("INSERT INTO ${relation(table)} VALUES (0)")
+        assertSuppressed(table)
+        assertRowsAndAggregates(table, listOf(-100, 0, 1, 100, null))
+        assertThat(catalog.getDataFiles(table.tableId, catalog.currentSnapshotId)).hasSize(1)
+        assertThat(
+                catalog.getInlinedDataInfos(table.tableId, catalog.currentSnapshotId).sumOf {
+                    catalog.countInlinedRows(table.tableId, it.schemaVersion, catalog.currentSnapshotId)
+                }
+            )
+            .isEqualTo(4L)
+        assertThat(oracle("SELECT rowid FROM ${relation(table)} WHERE id = 0"))
+            .containsExactly(listOf(nextRowId.toString()))
+    }
+
     @Test
     fun rewriteApplyingDeletesSuppressesGlobalsAndLaterInsertsCannotResurrectThem() {
         val (table, source) = createSource("mixed_rewrite", listOf(-1000, 1, 1000))
@@ -59,17 +110,8 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
         assertThat(preDeleteRows).hasSize(6)
         val nextRowId = nextRowId(table)
 
-        // Tagged deletes must predict this isolated catalog's next commit, not a fixed snapshot id.
         val deleteSnapshot = preDeleteSnapshot + 1
-        val deletePath = tableDir(table).resolve("source-deletes.parquet")
-        writeParquet(deletePath,
-            "SELECT ${q(tableDir(table).resolve(source.path).toString())} AS file_path, " +
-                "pos::BIGINT AS pos, $deleteSnapshot::BIGINT AS _ducklake_internal_snapshot_id " +
-                "FROM (VALUES (0), (2)) AS positions(pos) ORDER BY pos")
-        catalog.commitDelete(table.tableId, listOf(DucklakeDeleteFragment(
-            source.dataFileId, deletePath.fileName.toString(), 2L, Files.size(deletePath), 0L, 2L,
-            "parquet", deleteSnapshot, deleteSnapshot,
-        )), preDeleteSnapshot)
+        deleteSourceExtremes(table, source, preDeleteSnapshot, deleteSnapshot)
         val readSnapshot = catalog.currentSnapshotId
         assertThat(readSnapshot).isEqualTo(deleteSnapshot)
         assertAccounting(table, 6L, 4L, nextRowId, source.fileSizeBytes)
@@ -80,7 +122,12 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
 
         val rewriteSnapshot = catalog.currentSnapshotId
         val rewritten = catalog.getDataFiles(table.tableId, rewriteSnapshot).single()
-        assertThat(pg("SELECT begin_snapshot, end_snapshot FROM ducklake_data_file WHERE data_file_id = ${source.dataFileId}"))
+        assertThat(
+                pg(
+                    ("SELECT begin_snapshot, end_snapshot FROM ducklake_data_file WHERE " +
+                        "data_file_id = ${source.dataFileId}")
+                )
+            )
             .containsExactly(listOf(source.beginSnapshot.toString(), rewriteSnapshot.toString()))
         assertFileStats(table, rewritten, output)
         assertAccounting(table, 4L, 4L, nextRowId, output.fileSizeBytes)
@@ -89,31 +136,23 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
         assertThat(oracle("SELECT rowid FROM ${relation(table)} WHERE id = 1"))
             .containsExactly(listOf((requireNotNull(source.rowIdStart) + 1).toString()))
 
-        catalog.analyzeTable(table.tableId)
-        assertSuppressed(table)
-        assertAccounting(table, 4L, 4L, nextRowId, output.fileSizeBytes)
-        native("INSERT INTO ${relation(table)} VALUES (0)")
-        assertSuppressed(table)
-        assertRowsAndAggregates(table, listOf(-100, 0, 1, 100, null))
-        assertThat(catalog.getDataFiles(table.tableId, catalog.currentSnapshotId)).hasSize(1)
-        assertThat(catalog.getInlinedDataInfos(table.tableId, catalog.currentSnapshotId).sumOf {
-            catalog.countInlinedRows(table.tableId, it.schemaVersion, catalog.currentSnapshotId)
-        }).isEqualTo(4L)
-        assertThat(oracle("SELECT rowid FROM ${relation(table)} WHERE id = 0"))
-            .containsExactly(listOf(nextRowId.toString()))
-
+        assertInlineInsertAfterAnalyze(table, output, nextRowId)
         val later = writeFile(table, "later.parquet", listOf(2))
         catalog.commitInsert(table.tableId, listOf(later))
         assertSuppressed(table)
         assertRowsAndAggregates(table, listOf(-100, 0, 1, 2, 100, null))
         assertAccounting(table, 6L, 6L, nextRowId + 2, output.fileSizeBytes + later.fileSizeBytes)
-        assertThat(catalog.getDataFiles(table.tableId, catalog.currentSnapshotId).single { it.path == later.path }.rowIdStart)
+        assertThat(
+                catalog
+                    .getDataFiles(table.tableId, catalog.currentSnapshotId)
+                    .single { it.path == later.path }
+                    .rowIdStart
+            )
             .isEqualTo(nextRowId + 1)
         assertThat(scanWithRowIds(table, source.beginSnapshot)).isEqualTo(sourceRows)
         assertThat(scanWithRowIds(table, preDeleteSnapshot)).isEqualTo(preDeleteRows)
-        assertThat(scanWithRowIds(table, deleteSnapshot)).isEqualTo(
-            preDeleteRows.filter { it[1] != "-1000" && it[1] != "1000" },
-        )
+        assertThat(scanWithRowIds(table, deleteSnapshot))
+            .isEqualTo(preDeleteRows.filter { it[1] != "-1000" && it[1] != "1000" })
     }
 
     @Test
@@ -137,7 +176,7 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
             .containsExactly(listOf("3"))
         assertThat(pg("SELECT count(*) FROM ${versions.last().tableName}"))
             .containsExactly(listOf("0"))
-        // C02: partial rewrites must preserve all source rows, with no file or inlined deletes.
+        // partial rewrites must preserve all source rows, with no file or inlined deletes.
         assertThat(source.partialMax).isNull()
         assertThat(pg("SELECT * FROM ducklake_delete_file WHERE data_file_id = ${source.dataFileId}")).isEmpty()
         assertThat(catalog.getInlinedDeletes(table.tableId, schemaSnapshot)).isEmpty()
@@ -188,9 +227,11 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
         withMetadata { connection ->
             connection.createStatement().use { statement ->
                 statement.executeUpdate("DELETE FROM ducklake_table_column_stats WHERE table_id = ${table.tableId}")
-                statement.executeUpdate("INSERT INTO ducklake_table_column_stats " +
-                    "(table_id, column_id, contains_null, contains_nan, min_value, max_value) " +
-                    "VALUES (${table.tableId}, $idColumn, FALSE, NULL, '1', '2')")
+                statement.executeUpdate(
+                    "INSERT INTO ducklake_table_column_stats " +
+                        "(table_id, column_id, contains_null, contains_nan, min_value, max_value) " +
+                        "VALUES (${table.tableId}, $idColumn, FALSE, NULL, '1', '2')"
+                )
             }
         }
         assertThat(globalStats(table)).containsExactly(listOf(idColumn.toString(), "false", null, "1", "2"))
@@ -204,19 +245,26 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
         native("DELETE FROM ${relation(table)} WHERE id < 0 OR id > 2 OR id IS NULL")
         val deletedSnapshot = catalog.currentSnapshotId
         assertThat(deletedSnapshot).isGreaterThan(liveSnapshot)
-        assertThat(pg("SELECT count(*), count(*) FILTER (WHERE end_snapshot = $deletedSnapshot) FROM ${inline.tableName}"))
+        assertThat(
+                pg(
+                    ("SELECT count(*), count(*) FILTER (WHERE end_snapshot = $deletedSnapshot) FROM " +
+                        "${inline.tableName}")
+                )
+            )
             .containsExactly(listOf("3", "3"))
         assertThat(pg("SELECT table_name FROM ducklake_inlined_data_tables WHERE table_id = ${table.tableId}"))
             .containsExactly(listOf(inline.tableName))
         assertThat(catalog.getInlinedDataInfos(table.tableId, deletedSnapshot).single().hasLiveRows).isFalse()
         assertThat(catalog.countInlinedRows(table.tableId, inline.schemaVersion, deletedSnapshot)).isZero()
-        assertThat(catalog.getDataFiles(table.tableId, deletedSnapshot).single().dataFileId).isEqualTo(source.dataFileId)
+        assertThat(catalog.getDataFiles(table.tableId, deletedSnapshot).single().dataFileId)
+            .isEqualTo(source.dataFileId)
         assertThat(catalog.getInlinedDeletes(table.tableId, deletedSnapshot)).isEmpty()
 
         catalog.analyzeTable(table.tableId)
 
         assertThat(catalog.currentSnapshotId).isEqualTo(deletedSnapshot + 1)
-        assertThat(globalStats(table)).`as`("registrations and deleted inline rows must not prevent safe recovery")
+        assertThat(globalStats(table))
+            .`as`("registrations and deleted inline rows must not prevent safe recovery")
             .containsExactly(listOf(idColumn.toString(), "false", null, "1", "2"))
         // Deleted, unflushed inline rows still contribute to gross accounting, but not global bounds.
         assertAccounting(table, 5L, 2L, nextRowId, source.fileSizeBytes)
@@ -231,17 +279,26 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
                 insertInlineRows(table)
                 val snapshot = catalog.currentSnapshotId
                 val output = materializeRewrite(table, source, snapshot, partial)
-                metadataSql("INSERT INTO ducklake_inlined_data_tables (table_id, table_name, schema_version) VALUES " +
-                    "(${table.tableId}, 'ducklake_inlined_data_${table.tableId}_0', 0)")
+                metadataSql(
+                    "INSERT INTO ducklake_inlined_data_tables (table_id, table_name, schema_version) VALUES " +
+                        "(${table.tableId}, 'ducklake_inlined_data_${table.tableId}_0', 0)"
+                )
                 try {
-                    if (partial) single.rewriteDataFilesPartial(table.tableId, setOf(source.dataFileId),
-                        listOf(PartialMergedFile(output, source.beginSnapshot, source.beginSnapshot)), snapshot)
+                    if (partial)
+                        single.rewriteDataFilesPartial(
+                            table.tableId,
+                            setOf(source.dataFileId),
+                            listOf(PartialMergedFile(output, source.beginSnapshot, source.beginSnapshot)),
+                            snapshot,
+                        )
                     else single.rewriteDataFiles(table.tableId, setOf(source.dataFileId), listOf(output), snapshot)
                     single.analyzeTable(table.tableId)
                     assertSuppressed(table)
-                }
-                finally {
-                    metadataSql("DELETE FROM ducklake_inlined_data_tables WHERE table_id = ${table.tableId} AND schema_version = 0")
+                } finally {
+                    metadataSql(
+                        ("DELETE FROM ducklake_inlined_data_tables WHERE table_id = " +
+                            "${table.tableId} AND schema_version = 0")
+                    )
                 }
                 assertRowsAndAggregates(table, listOf(-100, 1, 2, 100, null))
             }
@@ -251,8 +308,7 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
                 single.analyzeTable(table.tableId)
                 assertThat(single.getTableStats(table.tableId)!!.recordCount).isEqualTo(2L)
                 assertThat(globalStats(table)).hasSize(1)
-            }
-            finally {
+            } finally {
                 metadataSql("ALTER TABLE hidden_inline_registry RENAME TO ducklake_inlined_data_tables")
             }
             assertRowsAndAggregates(table, listOf(3, 4))
@@ -268,19 +324,22 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
         try {
             for (version in versions) {
                 val name = "ducklake_inlined_data_${table.tableId}_$version"
-                metadataSql("CREATE TABLE $name (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, id INTEGER)")
+                metadataSql(
+                    ("CREATE TABLE $name (row_id BIGINT, begin_snapshot BIGINT, end_snapshot " + "BIGINT, id INTEGER)")
+                )
                 // Stay in the future even after ANALYZE publishes its metadata-only next snapshot.
                 val begin = if (version == schemaVersion) snapshot + 2 else snapshot
                 metadataSql("INSERT INTO $name VALUES (99, $begin, NULL, 1000)")
-                metadataSql("INSERT INTO ducklake_inlined_data_tables (table_id, table_name, schema_version) " +
-                    "VALUES (${table.tableId}, '$name', $version)")
+                metadataSql(
+                    "INSERT INTO ducklake_inlined_data_tables (table_id, table_name, schema_version) " +
+                        "VALUES (${table.tableId}, '$name', $version)"
+                )
             }
             catalog.analyzeTable(table.tableId)
             assertThat(catalog.currentSnapshotId).isEqualTo(snapshot + 1)
             assertAccounting(table, 2L, 2L, requireNotNull(source.rowIdStart) + 2, source.fileSizeBytes)
             assertThat(globalStats(table).single().takeLast(2)).containsExactly("1", "2")
-        }
-        finally {
+        } finally {
             metadataSql("DELETE FROM ducklake_inlined_data_tables WHERE table_id = ${table.tableId}")
             versions.forEach { metadataSql("DROP TABLE IF EXISTS ducklake_inlined_data_${table.tableId}_$it") }
         }
@@ -302,18 +361,24 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
             metadataSql("ALTER TABLE ${inline.tableName} RENAME COLUMN end_snapshot TO broken_end")
             try {
                 assertThatThrownBy {
-                    if (partial) catalog.rewriteDataFilesPartial(table.tableId, setOf(source.dataFileId),
-                        listOf(PartialMergedFile(output, source.beginSnapshot, source.beginSnapshot)), snapshot)
-                    else catalog.rewriteDataFiles(table.tableId, setOf(source.dataFileId), listOf(output), snapshot)
-                }.isInstanceOf(DucklakeException::class.java)
+                        if (partial)
+                            catalog.rewriteDataFilesPartial(
+                                table.tableId,
+                                setOf(source.dataFileId),
+                                listOf(PartialMergedFile(output, source.beginSnapshot, source.beginSnapshot)),
+                                snapshot,
+                            )
+                        else catalog.rewriteDataFiles(table.tableId, setOf(source.dataFileId), listOf(output), snapshot)
+                    }
+                    .isInstanceOf(DucklakeException::class.java)
                     .hasStackTraceContaining("end_snapshot")
                 assertThat(catalog.currentSnapshotId).isEqualTo(snapshot)
                 assertThat(catalog.getDataFiles(table.tableId, snapshot)).isEqualTo(filesBefore)
                 assertThat(catalog.getTableStats(table.tableId)).isEqualTo(statsBefore)
                 assertThat(globalStats(table)).isEqualTo(globalsBefore)
-                assertThat(pg("SELECT * FROM ducklake_files_scheduled_for_deletion ORDER BY data_file_id, path")).isEqualTo(scheduledBefore)
-            }
-            finally {
+                assertThat(pg(("SELECT * FROM ducklake_files_scheduled_for_deletion ORDER BY " + "data_file_id, path")))
+                    .isEqualTo(scheduledBefore)
+            } finally {
                 metadataSql("ALTER TABLE ${inline.tableName} RENAME COLUMN broken_end TO end_snapshot")
             }
             assertRowsAndAggregates(table, listOf(-100, 1, 2, 100, null))
@@ -347,13 +412,21 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
         snapshot: Long,
         partial: Boolean = false,
     ): DucklakeWriteFragment {
-        val rows = oracle("SELECT rowid, id FROM ${relation(table)} AT (VERSION => $snapshot) " +
-            "WHERE rowid >= ${source.rowIdStart} AND rowid < ${requireNotNull(source.rowIdStart) + source.recordCount} ORDER BY rowid")
-        return writeFile(table, "rewritten.parquet", rows.map { it[1]!!.toInt() }, rows.map { it[0]!!.toLong() },
-            if (partial) source.beginSnapshot else null)
+        val rows =
+            oracle(
+                "SELECT rowid, id FROM ${relation(table)} AT (VERSION => $snapshot) " +
+                    ("WHERE rowid >= ${source.rowIdStart} AND rowid < " +
+                        "${requireNotNull(source.rowIdStart) + source.recordCount} ORDER BY rowid")
+            )
+        return writeFile(
+            table,
+            "rewritten.parquet",
+            rows.map { it[1]!!.toInt() },
+            rows.map { it[0]!!.toLong() },
+            if (partial) source.beginSnapshot else null,
+        )
     }
 
-    /** Every user column has complete int32 stats; added nullable columns are explicitly all-NULL. */
     private fun writeFile(
         table: DucklakeTable,
         name: String,
@@ -363,62 +436,113 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
     ): DucklakeWriteFragment {
         val columns = catalog.getTableColumns(table.tableId, catalog.currentSnapshotId)
         val rows = values.mapIndexed { index, value ->
-            val fields = columns.map { "${if (it.columnName == "id") value.toString() else "NULL"}::INTEGER AS ${it.columnName}" } +
-                listOfNotNull(rowIds?.let { "${it[index]}::BIGINT AS _ducklake_internal_row_id" },
-                    insertionSnapshot?.let { "$it::BIGINT AS _ducklake_internal_snapshot_id" })
+            val fields =
+                columns.map {
+                    ("${if (it.columnName == "id") value.toString() else "NULL"}::INTEGER AS " + "${it.columnName}")
+                } +
+                    listOfNotNull(
+                        rowIds?.let { "${it[index]}::BIGINT AS _ducklake_internal_row_id" },
+                        insertionSnapshot?.let { "$it::BIGINT AS _ducklake_internal_snapshot_id" },
+                    )
             "SELECT ${fields.joinToString(", ")}"
         }
-        val fieldIds = columns.map { "${it.columnName}: ${it.columnId}" } +
-            listOfNotNull(rowIds?.let { "_ducklake_internal_row_id: $ROW_ID_FIELD_ID" },
-                insertionSnapshot?.let { "_ducklake_internal_snapshot_id: $SNAPSHOT_ID_FIELD_ID" })
+        val fieldIds =
+            columns.map { "${it.columnName}: ${it.columnId}" } +
+                listOfNotNull(
+                    rowIds?.let { "_ducklake_internal_row_id: $ROW_ID_FIELD_ID" },
+                    insertionSnapshot?.let { "_ducklake_internal_snapshot_id: $SNAPSHOT_ID_FIELD_ID" },
+                )
         val path = tableDir(table).resolve(name)
         writeParquet(path, rows.joinToString(" UNION ALL ") + " ORDER BY id", "{${fieldIds.joinToString(", ")}}")
         val count = values.size.toLong()
-        return DucklakeWriteFragment(name, Files.size(path), 0L, count, columns.map {
-            if (it.columnName == "id") {
-                DucklakeFileColumnStats(it.columnId, count * 4, count, 0L, values.min().toString(), values.max().toString(), false)
-            }
-            else {
-                DucklakeFileColumnStats(it.columnId, count * 4, 0L, count, null, null, false)
-            }
-        })
+        return DucklakeWriteFragment(
+            name,
+            Files.size(path),
+            0L,
+            count,
+            columns.map {
+                if (it.columnName == "id") {
+                    DucklakeFileColumnStats(
+                        it.columnId,
+                        count * 4,
+                        count,
+                        0L,
+                        values.min().toString(),
+                        values.max().toString(),
+                        false,
+                    )
+                } else {
+                    DucklakeFileColumnStats(it.columnId, count * 4, 0L, count, null, null, false)
+                }
+            },
+        )
     }
 
     private fun writeParquet(path: Path, select: String, fieldIds: String? = null) {
         Files.createDirectories(path.parent)
         DriverManager.getConnection("jdbc:duckdb:").use { connection ->
             connection.createStatement().use {
-                it.execute("COPY ($select) TO ${q(path.toString())} (FORMAT PARQUET${fieldIds?.let { ids -> ", FIELD_IDS $ids" }.orEmpty()})")
+                it.execute(
+                    ("COPY ($select) TO ${q(path.toString())} (FORMAT PARQUET" +
+                        "${fieldIds?.let { ids -> ", FIELD_IDS $ids" }.orEmpty()})")
+                )
             }
         }
     }
 
     private fun assertFileStats(table: DucklakeTable, file: DucklakeDataFile, fragment: DucklakeWriteFragment) {
-        assertThat(pg("SELECT column_id, value_count, null_count, min_value, max_value, contains_nan::text " +
-            "FROM ducklake_file_column_stats WHERE table_id = ${table.tableId} AND data_file_id = ${file.dataFileId} ORDER BY column_id"))
-            .containsExactlyElementsOf(fragment.columnStats.sortedBy { it.columnId }.map {
-                // int32 has no NaN flag in the upstream metadata representation.
-                listOf(it.columnId.toString(), it.valueCount.toString(), it.nullCount.toString(), it.minValue, it.maxValue, null)
-            })
+        assertThat(
+                pg(
+                    "SELECT column_id, value_count, null_count, min_value, max_value, contains_nan::text " +
+                        ("FROM ducklake_file_column_stats WHERE table_id = ${table.tableId} AND " +
+                            "data_file_id = ${file.dataFileId} ORDER BY column_id")
+                )
+            )
+            .containsExactlyElementsOf(
+                fragment.columnStats
+                    .sortedBy { it.columnId }
+                    .map {
+                        // int32 has no NaN flag in the upstream metadata representation.
+                        listOf(
+                            it.columnId.toString(),
+                            it.valueCount.toString(),
+                            it.nullCount.toString(),
+                            it.minValue,
+                            it.maxValue,
+                            null,
+                        )
+                    }
+            )
     }
 
     private fun assertAccounting(table: DucklakeTable, gross: Long, live: Long, nextRowId: Long, fileBytes: Long) {
-        assertThat(pg("SELECT record_count, next_row_id, file_size_bytes FROM ducklake_table_stats WHERE table_id = ${table.tableId}"))
+        assertThat(
+                pg(
+                    ("SELECT record_count, next_row_id, file_size_bytes FROM " +
+                        "ducklake_table_stats WHERE table_id = ${table.tableId}")
+                )
+            )
             .containsExactly(listOf(gross.toString(), nextRowId.toString(), fileBytes.toString()))
         assertThat(catalog.getLiveRowCount(table.tableId, catalog.currentSnapshotId)).isEqualTo(live)
     }
 
     private fun assertSuppressed(table: DucklakeTable) {
-        assertThat(globalStats(table)).`as`("all global column-stat rows must be absent while live inline values are unaccounted for").isEmpty()
+        assertThat(globalStats(table))
+            .`as`(("all global column-stat rows must be absent while live inline values are " + "unaccounted for"))
+            .isEmpty()
     }
 
-    private fun globalStats(table: DucklakeTable) = pg(
-        "SELECT column_id, contains_null::text, contains_nan::text, min_value, max_value FROM ducklake_table_column_stats " +
-            "WHERE table_id = ${table.tableId} ORDER BY column_id",
-    )
+    private fun globalStats(table: DucklakeTable) =
+        pg(
+            ("SELECT column_id, contains_null::text, contains_nan::text, min_value, " +
+                "max_value FROM ducklake_table_column_stats ") + "WHERE table_id = ${table.tableId} ORDER BY column_id"
+        )
 
     private fun nextRowId(table: DucklakeTable) =
-        pg("SELECT next_row_id FROM ducklake_table_stats WHERE table_id = ${table.tableId}").single().single()!!.toLong()
+        pg(("SELECT next_row_id FROM ducklake_table_stats WHERE table_id = " + "${table.tableId}"))
+            .single()
+            .single()!!
+            .toLong()
 
     private fun assertRowsAndAggregates(table: DucklakeTable, values: List<Int?>) {
         val nonNull = values.filterNotNull()
@@ -427,8 +551,12 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
                 .containsExactly(listOf(nonNull.min().toString(), nonNull.max().toString()))
             assertThat(query(connection, "SELECT count(*) FILTER (WHERE id IS NULL), count(*) FROM ${relation(table)}"))
                 .containsExactly(listOf((values.size - nonNull.size).toString(), values.size.toString()))
-            assertThat(query(connection, "SELECT id FROM ${relation(table)} ORDER BY id NULLS LAST").map { it.single() })
-                .containsExactlyElementsOf(nonNull.sorted().map { it.toString() } + List(values.size - nonNull.size) { null })
+            assertThat(
+                    query(connection, "SELECT id FROM ${relation(table)} ORDER BY id NULLS LAST").map { it.single() }
+                )
+                .containsExactlyElementsOf(
+                    nonNull.sorted().map { it.toString() } + List(values.size - nonNull.size) { null }
+                )
         }
     }
 
@@ -456,7 +584,9 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
         DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use(block)
 
     private fun pg(sql: String) = withMetadata { query(it, sql) }
-    private fun metadataSql(sql: String) = withMetadata { connection -> connection.createStatement().use { it.execute(sql) } }
+    private fun metadataSql(sql: String) = withMetadata { connection ->
+        connection.createStatement().use { it.execute(sql) }
+    }
     private fun oracle(sql: String) = withOracle { query(it, sql) }
     private fun native(sql: String) = withOracle { connection -> connection.createStatement().use { it.execute(sql) } }
 

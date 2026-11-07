@@ -20,24 +20,7 @@ import dev.brikk.ducklake.catalog.schema.tables.DucklakeSchemaVersionsTable
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 
-/**
- * Pins the documented spec-vs-reality differences between the published
- * DuckLake markdown spec and the columns DuckDB's ducklake extension
- * actually creates on first attach. Regeneration and review are documented in
- * `dev-docs/SCHEMA-CODEGEN.md`.
- *
- * If a future DuckLake version changes the catalog DDL — drops one of
- * these columns, renames it, moves it to a different table, or adds new
- * required columns we don't currently mirror — the codegen
- * (in `build-logic/.../DucklakePostgresService.kt`) will produce
- * jOOQ classes whose static fields shift. These tests will then fail with
- * a clear "missing field" compile error or `NullPointerException`,
- * making the breakage immediately obvious before any runtime corruption.
- *
- * The reality of the connector working depends on these columns being
- * present; if upstream ever removes them, our writers / readers need
- * updating in lock-step.
- */
+/** Generated catalog columns must match the native schema, including fields absent from the markdown specification. */
 class TestCatalogShapeRegression {
     /**
      * Reality #1: `ducklake_schema_versions` has `table_id` in
@@ -62,12 +45,6 @@ class TestCatalogShapeRegression {
         assertThat(schver.SCHEMA_VERSION).isNotNull()
     }
 
-    /**
-     * Reality #2: `ducklake_column` has `default_value_type` in
-     * practice. The markdown spec pre-1.0 didn't mention it. DuckDB writes
-     * `'literal'` for column defaults and we mirror that contract in
-     * `JdbcDucklakeCatalog.insertColumnTree` / `renameColumn`.
-     */
     @Test
     fun columnHasDefaultValueTypeColumn() {
         val col: DucklakeColumnTable = DUCKLAKE_COLUMN
@@ -80,32 +57,19 @@ class TestCatalogShapeRegression {
         assertThat(col.DEFAULT_VALUE_TYPE.name).isEqualTo("default_value_type")
     }
 
-    /**
-     * Reality #3: `ducklake_column` has `default_value_dialect`
-     * in practice. We currently leave it SQL NULL on writes (the "no real
-     * default" sentinel — see `TestDucklakeCrossEngineCatalogMetadata.testDuckdbReadsTrinoTableWithNullDefaultValueDialect`
-     * for the cross-engine pin). When we eventually surface user-defined
-     * DEFAULTs, we'll write `'trino'` here. Either way the column
-     * must exist.
-     */
     @Test
     fun columnHasDefaultValueDialectColumn() {
         val col: DucklakeColumnTable = DUCKLAKE_COLUMN
         assertThat(col.DEFAULT_VALUE_DIALECT)
             .`as`(
                 "ducklake_column.default_value_dialect must exist — pinned by cross-engine NULL-dialect " +
-                    "test, and the home for future 'trino' values when we ship user-defined DEFAULTs",
+                    "test, and the home for future 'trino' values when we ship user-defined DEFAULTs"
             )
             .isNotNull()
         assertThat(col.DEFAULT_VALUE_DIALECT.name).isEqualTo("default_value_dialect")
     }
 
-    /**
-     * Bonus: confirm the spec'd `default_value` sentinel column also
-     * exists. Our writers always write the four-character string `'NULL'`
-     * (DuckDB's "no default" sentinel) here. If this column is ever renamed
-     * to e.g. `default_expr`, our INSERTs collapse.
-     */
+    /** DuckDB's no-default sentinel is the four-character string 'NULL', not SQL NULL. */
     @Test
     fun columnHasDefaultValueColumn() {
         val col: DucklakeColumnTable = DUCKLAKE_COLUMN

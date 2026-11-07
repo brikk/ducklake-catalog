@@ -21,7 +21,11 @@ import java.sql.DriverManager
 /** Native-only diagnostic fixture. No retagged format, reader migration or manufactured inline schema. */
 internal class Spec11MySqlFixture : AutoCloseable {
     private val server = TestingDucklakeMySqlCatalogServer()
-    val data: Path = Files.createTempDirectory(Path.of(System.getProperty("ducklake.testing.tmpdir", "/tmp/opencode")), "catalog-r06-mysql-")
+    val data: Path =
+        Files.createTempDirectory(
+            Path.of(System.getProperty("ducklake.testing.tmpdir", "/tmp/opencode")),
+            "catalog-r06-mysql-",
+        )
     private var initialized = false
 
     fun native(sql: String, version: String = "1.1", migrate: Boolean = false) {
@@ -30,47 +34,79 @@ internal class Spec11MySqlFixture : AutoCloseable {
 
     fun nativeRows(sql: String, version: String = "1.1", migrate: Boolean = false): List<List<String?>> {
         Spec11DuckDbBackendFixture.requirePinnedJdbc()
-        val attachment = NativeDucklake(
-            server.getDuckDbAttachUri(), data, version = version,
-            options = listOf("METADATA_SCHEMA 'ducklake'", "AUTOMATIC_MIGRATION $migrate"),
-        )
-        return attachment.withStatement(beforeAttach = { s ->
-            s.executeQuery("PRAGMA version").use { r ->
-                check(r.next()); assertThat(r.getString(1)).isEqualTo("v2.0.0"); assertThat(r.getString(2)).isEqualTo("d54cbbe3df")
+        val attachment =
+            NativeDucklake(
+                server.getDuckDbAttachUri(),
+                data,
+                version = version,
+                options = listOf("METADATA_SCHEMA 'ducklake'", "AUTOMATIC_MIGRATION $migrate"),
+            )
+        return attachment.withStatement(
+            beforeAttach = { s ->
+                s.executeQuery("PRAGMA version").use { r ->
+                    check(r.next())
+                    assertThat(r.getString(1)).isEqualTo("v2.0.0")
+                    assertThat(r.getString(2)).isEqualTo("d54cbbe3df")
+                }
+                s.executeQuery(
+                        "SELECT extension_name,extension_version,installed_from FROM duckdb_extensions() " +
+                            "WHERE loaded AND extension_name IN('ducklake','mysql_scanner') ORDER BY 1"
+                    )
+                    .use { r ->
+                        check(r.next())
+                        assertThat(r.getString(2)).isEqualTo("417a9117f5")
+                        assertThat(r.getString(3)).isEqualTo("core")
+                        check(r.next())
+                        assertThat(r.getString(2)).isEqualTo("f7fc0d4271")
+                        assertThat(r.getString(3)).isEqualTo("core")
+                    }
+                s.executeQuery("SELECT current_setting('allow_unsigned_extensions')").use { r ->
+                    check(r.next())
+                    assertThat(r.getBoolean(1)).isFalse()
+                }
+                if (!initialized) {
+                    // The generic initializer creates tables in the selected database but subsequent reads
+                    // default to `main`. Close it and reopen with the actual MySQL database/schema explicitly.
+                    attachment.copy(alias = "seed", options = listOf("AUTOMATIC_MIGRATION FALSE")).attach(s.connection)
+                    s.execute("DETACH seed")
+                    initialized = true
+                }
             }
-            s.executeQuery("SELECT extension_name,extension_version,installed_from FROM duckdb_extensions() " +
-                "WHERE loaded AND extension_name IN('ducklake','mysql_scanner') ORDER BY 1").use { r ->
-                check(r.next()); assertThat(r.getString(2)).isEqualTo("417a9117f5"); assertThat(r.getString(3)).isEqualTo("core")
-                check(r.next()); assertThat(r.getString(2)).isEqualTo("f7fc0d4271"); assertThat(r.getString(3)).isEqualTo("core")
-            }
-            s.executeQuery("SELECT current_setting('allow_unsigned_extensions')").use { r -> check(r.next()); assertThat(r.getBoolean(1)).isFalse() }
-            if (!initialized) {
-                // The generic initializer creates tables in the selected database but subsequent reads
-                // default to `main`. Close it and reopen with the actual MySQL database/schema explicitly.
-                attachment.copy(alias = "seed", options = listOf("AUTOMATIC_MIGRATION FALSE")).attach(s.connection)
-                s.execute("DETACH seed")
-                initialized = true
-            }
-        }) { s ->
-            val rows = if (s.execute(sql)) s.resultSet.use { r -> buildList {
-                while (r.next()) add((1..r.metaData.columnCount).map { r.getString(it) })
-            } } else emptyList()
+        ) { s ->
+            val rows =
+                if (s.execute(sql))
+                    s.resultSet.use { r ->
+                        buildList {
+                            while (r.next()) add((1..r.metaData.columnCount).map { r.getString(it) })
+                        }
+                    }
+                else emptyList()
             rows
         }
     }
 
     fun metadata(sql: String) {
         val url = server.getJdbcUrl()
-        DriverManager.getConnection(url + (if ('?' in url) "&" else "?") + "allowMultiQueries=true", server.getUser(), server.getPassword()).use { c ->
-            c.createStatement().use { it.execute(sql) }
-        }
+        DriverManager.getConnection(
+                url + (if ('?' in url) "&" else "?") + "allowMultiQueries=true",
+                server.getUser(),
+                server.getPassword(),
+            )
+            .use { c ->
+                c.createStatement().use { it.execute(sql) }
+            }
     }
 
-    fun rows(sql: String): List<List<String?>> = DriverManager.getConnection(server.getJdbcUrl(), server.getUser(), server.getPassword()).use { c ->
-        c.createStatement().use { s -> s.executeQuery(sql).use { r -> buildList {
-            while (r.next()) add((1..r.metaData.columnCount).map { r.getString(it) })
-        } } }
-    }
+    fun rows(sql: String): List<List<String?>> =
+        DriverManager.getConnection(server.getJdbcUrl(), server.getUser(), server.getPassword()).use { c ->
+            c.createStatement().use { s ->
+                s.executeQuery(sql).use { r ->
+                    buildList {
+                        while (r.next()) add((1..r.metaData.columnCount).map { r.getString(it) })
+                    }
+                }
+            }
+        }
 
     fun readerConfig() = DucklakeCatalogConfig().apply {
         catalogDatabaseUrl = server.getJdbcUrl()
@@ -81,7 +117,12 @@ internal class Spec11MySqlFixture : AutoCloseable {
     }
 
     override fun close() {
-        try { server.close() }
-        finally { Files.walk(data).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } } }
+        try {
+            server.close()
+        } finally {
+            Files.walk(data).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
+        }
     }
 }

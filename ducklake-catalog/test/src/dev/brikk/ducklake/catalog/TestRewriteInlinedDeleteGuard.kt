@@ -29,21 +29,29 @@ internal class TestRewriteInlinedDeleteGuard {
         RewriteInlinedDeleteGuard.check(ctx, DirectMetadataQuery(), "inline_deletes", setOf(4), 1)
     }
 
-    @Test fun unknownSelectedSnapshotRejectsInsteadOfAssumingOldData() = database { ctx ->
+    @Test
+    fun unknownSelectedSnapshotRejectsInsteadOfAssumingOldData() = database { ctx ->
         for (value in listOf("NULL", "-1")) {
             ctx.execute("DELETE FROM inline_deletes")
             ctx.execute("INSERT INTO inline_deletes VALUES(4,$value)")
-            assertThatThrownBy { RewriteInlinedDeleteGuard.check(ctx, DirectMetadataQuery(), "inline_deletes", setOf(4), 1) }
-                .isInstanceOf(DucklakeCatalogCorruptionException::class.java).hasMessageContaining("inlined")
+            assertThatThrownBy {
+                    RewriteInlinedDeleteGuard.check(ctx, DirectMetadataQuery(), "inline_deletes", setOf(4), 1)
+                }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                .hasMessageContaining("inlined")
         }
     }
 
-    @Test fun unknownOwnerCannotProveTheSelectedSourcesAreUnaffected() = database { ctx ->
+    @Test
+    fun unknownOwnerCannotProveTheSelectedSourcesAreUnaffected() = database { ctx ->
         for (value in listOf("NULL", "-1")) {
             ctx.execute("DELETE FROM inline_deletes")
             ctx.execute("INSERT INTO inline_deletes VALUES($value,1)")
-            assertThatThrownBy { RewriteInlinedDeleteGuard.check(ctx, DirectMetadataQuery(), "inline_deletes", setOf(4), 1) }
-                .isInstanceOf(DucklakeCatalogCorruptionException::class.java).hasMessageContaining("owner")
+            assertThatThrownBy {
+                    RewriteInlinedDeleteGuard.check(ctx, DirectMetadataQuery(), "inline_deletes", setOf(4), 1)
+                }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                .hasMessageContaining("owner")
         }
     }
 
@@ -53,12 +61,15 @@ internal class TestRewriteInlinedDeleteGuard {
         assertThat(metadata.sql).isEmpty()
     }
 
-    @Test fun queryFailuresPropagateWithoutPretendingThereWereNoDeletes() = database { ctx ->
+    @Test
+    fun queryFailuresPropagateWithoutPretendingThereWereNoDeletes() = database { ctx ->
         val failure = DataAccessException("injected inline-delete read failure")
-        val metadata = object : MetadataQuery by DirectMetadataQuery() {
-            override fun <R : Record> fetchOne(dsl: DSLContext, query: ResultQuery<R>): R? = throw failure
-        }
-        assertThatThrownBy { RewriteInlinedDeleteGuard.check(ctx, metadata, "inline_deletes", setOf(4), 1) }.isSameAs(failure)
+        val metadata =
+            object : MetadataQuery by DirectMetadataQuery() {
+                override fun <R : Record> fetchOne(dsl: DSLContext, query: ResultQuery<R>): R? = throw failure
+            }
+        assertThatThrownBy { RewriteInlinedDeleteGuard.check(ctx, metadata, "inline_deletes", setOf(4), 1) }
+            .isSameAs(failure)
     }
 
     private class Recording : MetadataQuery by DirectMetadataQuery() {

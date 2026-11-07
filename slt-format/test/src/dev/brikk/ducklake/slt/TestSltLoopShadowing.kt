@@ -3,7 +3,7 @@ package dev.brikk.ducklake.slt
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 
-/** H13: ordered replacement frames and innermost condition lookup are different contracts. */
+/** Ordered replacement frames and innermost condition lookup are different contracts. */
 internal class TestSltLoopShadowing {
     private fun statement(sql: String) = "statement ok\n$sql\n\n"
     private fun loop(name: String, values: String, body: String) = "foreach $name $values\n\n${body}endloop\n\n"

@@ -4,7 +4,7 @@ import dev.brikk.ducklake.slt.SltParser
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 
-/** H03: use real oracle results and independently supplied, deliberately wrong mirror rows. */
+/** Use real oracle results and independently supplied, deliberately wrong mirror rows. */
 internal class TestMirrorComparisonIntegrity {
     private fun compare(sql: String, types: String, golden: String, rows: List<List<String?>>): FileResult {
         val engine = object : ReplayReadEngine {

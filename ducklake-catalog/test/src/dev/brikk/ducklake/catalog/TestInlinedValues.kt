@@ -41,15 +41,20 @@ class TestInlinedValues {
             .isEqualTo(OffsetDateTime.of(2024, 2, 29, 12, 34, 56, 0, ZoneOffset.UTC))
         assertThat(InlinedValues.decode("2024-02-29", leaf("timestamp"))).isEqualTo(LocalDateTime.of(2024, 2, 29, 0, 0))
         assertThat(InlinedValues.decode("2024-02-29".toByteArray(), leaf("varchar"))).isEqualTo("2024-02-29")
-        assertThat(InlinedValues.decode(java.sql.Date.valueOf("2024-02-29"), leaf("date"))).isEqualTo(LocalDate.of(2024, 2, 29))
+        assertThat(InlinedValues.decode(java.sql.Date.valueOf("2024-02-29"), leaf("date")))
+            .isEqualTo(LocalDate.of(2024, 2, 29))
         assertThat(InlinedValues.decode(7, leaf("int64"))).isEqualTo(7L)
         assertThat(InlinedValues.decode("7", leaf("int8"))).isEqualTo(7)
-        assertThat(InlinedValues.decode("18446744073709551615", leaf("uint64"))).isEqualTo(BigInteger("18446744073709551615"))
+        assertThat(InlinedValues.decode("18446744073709551615", leaf("uint64")))
+            .isEqualTo(BigInteger("18446744073709551615"))
         assertThat(InlinedValues.decode("t", leaf("boolean"))).isEqualTo(true)
         assertThat(InlinedValues.decode("inf", leaf("float64"))).isEqualTo(Double.POSITIVE_INFINITY)
-        assertThat(InlinedValues.decode("\\x00A\\\\", leaf("blob")) as ByteArray).containsExactly(0, 'A'.code.toByte(), '\\'.code.toByte())
+        assertThat(InlinedValues.decode("\\x00A\\\\", leaf("blob")) as ByteArray)
+            .containsExactly(0, 'A'.code.toByte(), '\\'.code.toByte())
         assertThat(InlinedValues.decode(null, leaf("int32"))).isNull()
-        assertThat(InlinedValues.decode("whatever", leaf("geometry"))).`as`("unknown types pass through").isEqualTo("whatever")
+        assertThat(InlinedValues.decode("whatever", leaf("geometry")))
+            .`as`("unknown types pass through")
+            .isEqualTo("whatever")
     }
 
     @Test
@@ -68,10 +73,16 @@ class TestInlinedValues {
             .isEqualTo(listOf("plain", "it's", "", null, "a,b", "sp ace", "NULL", "[x]"))
         assertThat(InlinedValues.decode("[]", list)).isEqualTo(emptyList<Any?>())
 
-        val struct = InlinedTypeNode(
-            "struct", "s",
-            listOf(leaf("int32", "a"), leaf("varchar", "b"), InlinedTypeNode("struct", "mid", listOf(leaf("date", "x")))),
-        )
+        val struct =
+            InlinedTypeNode(
+                "struct",
+                "s",
+                listOf(
+                    leaf("int32", "a"),
+                    leaf("varchar", "b"),
+                    InlinedTypeNode("struct", "mid", listOf(leaf("date", "x"))),
+                ),
+            )
         assertThat(InlinedValues.decode("{'a': 1, 'b': 'x, y', 'mid': {'x': 2000-01-02}}", struct))
             .isEqualTo(linkedMapOf("a" to 1, "b" to "x, y", "mid" to linkedMapOf("x" to LocalDate.of(2000, 1, 2))))
         // DuckDB's postgres writer wraps non-native nested leaves in CAST('…' AS VARCHAR) — recoverable.
@@ -81,8 +92,10 @@ class TestInlinedValues {
         val map = InlinedTypeNode("map", "m", listOf(leaf("varchar", "key"), leaf("int32", "value")))
         assertThat(InlinedValues.decode("{k1=1, k2=NULL, 'has space'=3}", map))
             .isEqualTo(linkedMapOf("k1" to 1, "k2" to null, "has space" to 3))
-        val nestedList = InlinedTypeNode("list", "ll", listOf(InlinedTypeNode("list", "element", listOf(leaf("int32", "element")))))
-        assertThat(InlinedValues.decode("[[1, 2], [], NULL]", nestedList)).isEqualTo(listOf(listOf(1, 2), emptyList<Any?>(), null))
+        val nestedList =
+            InlinedTypeNode("list", "ll", listOf(InlinedTypeNode("list", "element", listOf(leaf("int32", "element")))))
+        assertThat(InlinedValues.decode("[[1, 2], [], NULL]", nestedList))
+            .isEqualTo(listOf(listOf(1, 2), emptyList<Any?>(), null))
     }
 
     @Test
@@ -114,7 +127,9 @@ class TestInlinedValues {
         assertThatThrownBy { InlinedValues.decode("not-a-date", leaf("date")) }
             .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
             .hasMessageContaining("date")
-        assertThatThrownBy { InlinedValues.decode("[1, 2", InlinedTypeNode("list", "l", listOf(leaf("int32", "element")))) }
+        assertThatThrownBy {
+                InlinedValues.decode("[1, 2", InlinedTypeNode("list", "l", listOf(leaf("int32", "element"))))
+            }
             .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
         assertThatThrownBy { InlinedValues.decode("300", leaf("int8")) }
             .`as`("out of range for the declared width")
@@ -125,7 +140,13 @@ class TestInlinedValues {
     fun typeTreeFollowsParentColumnLinks() {
         fun col(id: Long, name: String, type: String, parent: Long?, order: Long) =
             DucklakeColumn(id, 1, null, 1, order, name, type, true, parent)
-        val cols = listOf(col(1, "s", "struct", null, 1), col(3, "b", "varchar", 1, 1), col(2, "a", "int32", 1, 0), col(4, "l", "list", 3, 0))
+        val cols =
+            listOf(
+                col(1, "s", "struct", null, 1),
+                col(3, "b", "varchar", 1, 1),
+                col(2, "a", "int32", 1, 0),
+                col(4, "l", "list", 3, 0),
+            )
         val tree = InlinedValues.typeTree(cols[0], cols)
         assertThat(tree.children.map { it.name }).`as`("ordered by column_order").containsExactly("a", "b")
         assertThat(tree.children[1].children.single().name).isEqualTo("l")

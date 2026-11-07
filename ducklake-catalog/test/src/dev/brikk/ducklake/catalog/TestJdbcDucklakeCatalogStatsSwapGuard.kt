@@ -25,20 +25,7 @@ import java.sql.Connection
 import java.sql.DriverManager
 import java.util.concurrent.atomic.AtomicInteger
 
-/**
- * End-to-end coverage for the two swapped-min/max-stats fixes, both exercised over a
- * `DECIMAL(38,0)` column (128-bit, the type that surfaces the bugs):
- *
- *  - **#2 write merge.** `applyInsertFragments` aggregates per-file stats into the
- *    `ducklake_table_column_stats` cache. Stats are stored as text, so the previous lexical
- *    comparison mis-ordered numbers ("80" < "9", "100" < "80") and could persist min > max.
- *    These tests use values whose lexical order inverts their numeric order and assert the
- *    cached bounds are numerically correct.
- *  - **#1 read guard.** `findDataFileIdsInRange` must never prune on provably-corrupt bounds.
- *    We seed a `ducklake_file_column_stats` row with min > max (as DuckDB <= 1.5.4's 128-bit
- *    DECIMAL RETURN_STATS bug produced) and assert a file whose true range matches the predicate
- *    is retained — while a healthy, genuinely out-of-range file is still pruned.
- */
+/** Wide decimal bounds must merge numerically, and corrupt swapped bounds must never prune a matching file. */
 class TestJdbcDucklakeCatalogStatsSwapGuard {
     companion object {
         private lateinit var server: TestingDucklakePostgreSqlCatalogServer
@@ -70,8 +57,6 @@ class TestJdbcDucklakeCatalogStatsSwapGuard {
             DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password)
     }
 
-    // -- #2: write-path merge is numeric, not lexical -----------------------------------------
-
     @Test
     fun firstInsertAggregatesFragmentsNumerically() {
         // Two single-value files. Lexically "80" < "9" (so a lexical merge would store min="80",
@@ -89,9 +74,7 @@ class TestJdbcDucklakeCatalogStatsSwapGuard {
 
     @Test
     fun incrementalInsertMergesIntoExistingRowNumerically() {
-        // Seed the cache at [9, 80], then merge a file holding 100. Lexically "100" < "80" and
-        // "100" < "9", so the old SQL merge kept max="80" and could push min to "100"; the numeric
-        // merge must widen to [9, 100].
+
         val (tableId, colId) = newDecimalTable()
         catalog!!.commitInsert(
             tableId,
@@ -105,8 +88,6 @@ class TestJdbcDucklakeCatalogStatsSwapGuard {
         catalog!!.commitInsert(tableId, listOf(decimalFragment("swap/inc_top.parquet", "100", colId)))
         assertCachedBounds(tableId, colId, expectedMin = "9", expectedMax = "100")
     }
-
-    // -- #1: read-path guard retains files with corrupt (swapped) bounds ----------------------
 
     @Test
     fun swappedFileStatsAreNotPruned() {
@@ -142,7 +123,7 @@ class TestJdbcDucklakeCatalogStatsSwapGuard {
 
     @Test
     fun healthyBoundsStillPruneAfterGuard() {
-        // Guard must not over-fire: a normal [9,100] file is pruned when the predicate misses it.
+
         val (tableId, colId) = newDecimalTable()
         catalog!!.commitInsert(tableId, listOf(decimalFragment("healthy/range.parquet", "9", "100", colId)))
         val snapshotId = catalog!!.currentSnapshotId
@@ -155,8 +136,6 @@ class TestJdbcDucklakeCatalogStatsSwapGuard {
             .`as`("out-of-range predicate still prunes healthy stats")
             .doesNotContain(fileId)
     }
-
-    // -- helpers ------------------------------------------------------------------------------
 
     private fun newDecimalTable(): Pair<Long, Long> {
         val name = "amounts_${tableSeq.incrementAndGet()}"
@@ -181,18 +160,18 @@ class TestJdbcDucklakeCatalogStatsSwapGuard {
     private fun decimalFragment(path: String, min: String, max: String, colId: Long): DucklakeWriteFragment {
         val stats = DucklakeFileColumnStats(
             colId,
-            /* columnSizeBytes */ 32L,
-            /* valueCount */ 1L,
-            /* nullCount */ 0L,
+             32L,
+             1L,
+             0L,
             min,
             max,
-            /* containsNan */ false,
+             false,
         )
         return DucklakeWriteFragment(
             path,
-            /* fileSizeBytes */ 1024L,
-            /* footerSize */ 64L,
-            /* recordCount */ 1L,
+             1024L,
+             64L,
+             1L,
             listOf(stats),
         )
     }

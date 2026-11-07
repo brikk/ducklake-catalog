@@ -18,32 +18,52 @@ internal class TestLegacyMutationSnapshotBoundary {
         @Test fun snapshotlessDeleteCannotReplaceANewerCumulativeDelete() { verify(false) }
         @Test fun snapshotlessMergeCannotReplaceDeletesOrPublishItsInserts() { verify(true) }
 
-        private fun verify(merge: Boolean) = fixture().use { f -> f.seed(); f.reader().use { c ->
-            c.createTable("main", "t", listOf(TableColumnSpec.leaf("id", "int32", true)), null, null)
-            val table = c.getTable("main", "t", c.currentSnapshotId)!!.tableId
-            val column = c.getTableColumns(table, c.currentSnapshotId).single().columnId
-            val data = DucklakeWriteFragment("source.parquet", 100L, 0L, 3L,
-                listOf(DucklakeFileColumnStats(column, 12L, 3L, 0L, "1", "3", false)))
-            c.commitInsert(table, listOf(data))
-            val planned = c.currentSnapshotId
-            val source = c.getDataFiles(table, planned).single()
-            val stale = DucklakeDeleteFragment(source.dataFileId, "stale-delete.parquet", 1L, 100L, 0L, 1L)
-            c.commitDelete(table, listOf(stale.copy(path = "winner-delete.parquet")), planned)
-            val before = c.currentSnapshotId
-            val files = c.getDataFiles(table, before)
-            val stats = c.getTableStats(table)
-            val attempts = AtomicInteger()
-            c.beforeWriteTransactionAction = Runnable { attempts.incrementAndGet() }
-            val failure = try { catchThrowable {
-                if (merge) c.commitMerge(table, listOf(stale), listOf(data.copy(path = "new-insert.parquet")))
-                else c.commitDelete(table, listOf(stale))
-            } } finally { c.beforeWriteTransactionAction = Runnable {} }
-            assertThat(c.currentSnapshotId).describedAs("snapshotless mutation must not publish").isEqualTo(before)
-            assertThat(c.getDataFiles(table, before)).isEqualTo(files)
-            assertThat(c.getTableStats(table)).isEqualTo(stats)
-            assertThat(attempts.get()).isZero()
-            assertThat(failure).isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining("readSnapshotId")
-        } }
+        private fun verify(merge: Boolean) =
+            fixture().use { f ->
+                f.seed()
+                f.reader().use { c ->
+                    c.createTable("main", "t", listOf(TableColumnSpec.leaf("id", "int32", true)), null, null)
+                    val table = c.getTable("main", "t", c.currentSnapshotId)!!.tableId
+                    val column = c.getTableColumns(table, c.currentSnapshotId).single().columnId
+                    val data =
+                        DucklakeWriteFragment(
+                            "source.parquet",
+                            100L,
+                            0L,
+                            3L,
+                            listOf(DucklakeFileColumnStats(column, 12L, 3L, 0L, "1", "3", false)),
+                        )
+                    c.commitInsert(table, listOf(data))
+                    val planned = c.currentSnapshotId
+                    val source = c.getDataFiles(table, planned).single()
+                    val stale = DucklakeDeleteFragment(source.dataFileId, "stale-delete.parquet", 1L, 100L, 0L, 1L)
+                    c.commitDelete(table, listOf(stale.copy(path = "winner-delete.parquet")), planned)
+                    val before = c.currentSnapshotId
+                    val files = c.getDataFiles(table, before)
+                    val stats = c.getTableStats(table)
+                    val attempts = AtomicInteger()
+                    c.beforeWriteTransactionAction = Runnable { attempts.incrementAndGet() }
+                    val failure =
+                        try {
+                            catchThrowable {
+                                if (merge)
+                                    c.commitMerge(table, listOf(stale), listOf(data.copy(path = "new-insert.parquet")))
+                                else c.commitDelete(table, listOf(stale))
+                            }
+                        } finally {
+                            c.beforeWriteTransactionAction = Runnable {}
+                        }
+                    assertThat(c.currentSnapshotId)
+                        .describedAs("snapshotless mutation must not publish")
+                        .isEqualTo(before)
+                    assertThat(c.getDataFiles(table, before)).isEqualTo(files)
+                    assertThat(c.getTableStats(table)).isEqualTo(stats)
+                    assertThat(attempts.get()).isZero()
+                    assertThat(failure)
+                        .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                        .hasMessageContaining("readSnapshotId")
+                }
+            }
     }
 
     @Test fun retainedLegacyJvmMethodDescriptorsStillReturnVoid() {

@@ -31,7 +31,8 @@ class TestReadSessionCancellation {
     @Test
     fun controlsRequirePositiveBoundedTimeoutsAndAreSingleUse() {
         for (seconds in listOf(-1, 0, 3601)) {
-            assertThatThrownBy { DucklakeReadSessionControl(seconds) }.isInstanceOf(IllegalArgumentException::class.java)
+            assertThatThrownBy { DucklakeReadSessionControl(seconds) }
+                .isInstanceOf(IllegalArgumentException::class.java)
         }
         Spec11PostgresFixture().use { f ->
             f.native("CREATE TABLE lake.t(i INTEGER); INSERT INTO lake.t VALUES(1)")
@@ -39,24 +40,42 @@ class TestReadSessionCancellation {
                 val control = DucklakeReadSessionControl(30)
                 assertThat(control.cancel()).isFalse()
                 assertThat(control.isCancelled).isTrue()
-                assertThatThrownBy { c.readSession(control, Supplier { c.currentSnapshotId }) }.isInstanceOf(CancellationException::class.java)
-                assertThatThrownBy { c.readSession(control, Supplier { c.currentSnapshotId }) }.isInstanceOf(IllegalStateException::class.java)
+                assertThatThrownBy { c.readSession(control, Supplier { c.currentSnapshotId }) }
+                    .isInstanceOf(CancellationException::class.java)
+                assertThatThrownBy { c.readSession(control, Supplier { c.currentSnapshotId }) }
+                    .isInstanceOf(IllegalStateException::class.java)
                 val second = DucklakeReadSessionControl(30)
-                assertThatThrownBy { c.readSession(second, Supplier {
-                    val snapshot = c.currentSnapshotId
-                    assertThat(c.readSession(second, Supplier { c.currentSnapshotId })).isEqualTo(snapshot)
-                    assertThat(c.readSession(Supplier { c.currentSnapshotId })).isEqualTo(snapshot)
-                    assertThatThrownBy { c.readSession(DucklakeReadSessionControl(30), Supplier { c.currentSnapshotId }) }
-                        .isInstanceOf(IllegalArgumentException::class.java)
-                    assertThat(second.cancel()).isFalse() // A completed statement must already be unpublished.
-                    Unit
-                }) }.isInstanceOf(CancellationException::class.java)
-                assertThat(second.cancel()).isFalse() // Must not cancel a statement subsequently using the pooled connection.
+                assertThatThrownBy {
+                        c.readSession(
+                            second,
+                            Supplier {
+                                val snapshot = c.currentSnapshotId
+                                assertThat(c.readSession(second, Supplier { c.currentSnapshotId })).isEqualTo(snapshot)
+                                assertThat(c.readSession(Supplier { c.currentSnapshotId })).isEqualTo(snapshot)
+                                assertThatThrownBy {
+                                        c.readSession(DucklakeReadSessionControl(30), Supplier { c.currentSnapshotId })
+                                    }
+                                    .isInstanceOf(IllegalArgumentException::class.java)
+                                assertThat(second.cancel())
+                                    .isFalse() // A completed statement must already be unpublished.
+                                Unit
+                            },
+                        )
+                    }
+                    .isInstanceOf(CancellationException::class.java)
+                assertThat(second.cancel())
+                    .isFalse() // Must not cancel a statement subsequently using the pooled connection.
                 val failure = IllegalStateException("original caller failure")
-                assertThatThrownBy { c.readSession(DucklakeReadSessionControl(30), Supplier {
-                    c.currentSnapshotId
-                    throw failure
-                }) }.isSameAs(failure)
+                assertThatThrownBy {
+                        c.readSession(
+                            DucklakeReadSessionControl(30),
+                            Supplier {
+                                c.currentSnapshotId
+                                throw failure
+                            },
+                        )
+                    }
+                    .isSameAs(failure)
                 c.readSession(Supplier { assertThat(c.getTable("main", "t", c.currentSnapshotId)).isNotNull() })
             }
         }
@@ -66,14 +85,17 @@ class TestReadSessionCancellation {
     fun unsupportedJdbcTimeoutCannotSilentlyBecomeAnUnboundedQuery() {
         val control = DucklakeReadSessionControl(30)
         control.claim()
-        val statement = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(PreparedStatement::class.java)) { _, method, _ ->
-            if (method.name == "setQueryTimeout") throw SQLFeatureNotSupportedException("test unsupported timeout")
-            null
-        } as PreparedStatement
-        val context = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(ExecuteContext::class.java)) { _, method, _ ->
-            if (method.name == "statement") statement else null
-        } as ExecuteContext
-        assertThatThrownBy { control.listener().executeStart(context) }.isInstanceOf(SQLFeatureNotSupportedException::class.java)
+        val statement =
+            Proxy.newProxyInstance(javaClass.classLoader, arrayOf(PreparedStatement::class.java)) { _, method, _ ->
+                if (method.name == "setQueryTimeout") throw SQLFeatureNotSupportedException("test unsupported timeout")
+                null
+            } as PreparedStatement
+        val context =
+            Proxy.newProxyInstance(javaClass.classLoader, arrayOf(ExecuteContext::class.java)) { _, method, _ ->
+                if (method.name == "statement") statement else null
+            } as ExecuteContext
+        assertThatThrownBy { control.listener().executeStart(context) }
+            .isInstanceOf(SQLFeatureNotSupportedException::class.java)
             .hasMessageContaining("unsupported timeout")
         control.finish()
         assertThat(control.cancel()).isFalse()

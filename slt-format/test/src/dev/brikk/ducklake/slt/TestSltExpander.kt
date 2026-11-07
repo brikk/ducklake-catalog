@@ -157,7 +157,7 @@ class TestSltExpander {
             endloop
             """.trimIndent(),
         )
-        // slow iteration is skipped; only fast survives.
+
         assertThat(records.map { it.sql }).containsExactly("SELECT 'fast';")
     }
 
@@ -172,7 +172,7 @@ class TestSltExpander {
             """.trimIndent(),
             env = mapOf("__TEST_DIR__" to "/tmp/x"),
         )
-        // test-env is not itself emitted; its value flows into the later statement.
+
         assertThat(records.single().sql).isEqualTo("ATTACH 'ducklake:/tmp/x/lake.db' AS lk;")
     }
 

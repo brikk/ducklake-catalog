@@ -19,23 +19,7 @@ import java.net.ServerSocket
 import java.sql.Connection
 import java.sql.DriverManager
 
-/**
- * In-process JDBC-layer probes for Quack-as-DuckLake-catalog transport.
- * Current supported routes are documented in `docs/COMPATIBILITY.md`.
- *
- * Two questions this test answers:
- *  1. Can the embedded DuckDB JDBC driver install + load the Quack extension
- *     in-process? Quack ships as a core extension as of DuckDB 1.5.3, so plain
- *     `INSTALL quack` against the default repo is sufficient.
- *  2. Does a round-trip through two JDBC connections work — one running
- *     `quack_serve(...)`, the other doing `ATTACH 'quack:...'` and
- *     reading a server-side table?
- *
- * Coverage of the full DuckLake-on-Quack-against-an-out-of-process-sidecar
- * surface lives in [TestDuckDbQuackCatalogServerSmoke], which uses the
- * containerized [TestingDucklakeDuckDbQuackCatalogServer] fixture (CLI
- * version pinned by the in-tree Dockerfile, no host-CLI dependency).
- */
+/** A Quack listener belongs to its embedded database instance, so the server connection must outlive the client. */
 internal class QuackJdbcProbeTest {
     @Test
     fun installLoadQuackFromCore() {

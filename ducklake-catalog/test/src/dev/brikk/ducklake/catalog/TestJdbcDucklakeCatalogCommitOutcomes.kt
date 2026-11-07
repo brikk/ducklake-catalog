@@ -57,10 +57,11 @@ class TestJdbcDucklakeCatalogCommitOutcomes {
         @BeforeAll
         fun open(@TempDir root: Path) {
             directory = root
-            val config = DucklakeCatalogConfig().apply {
-                dataPath = root.resolve("data").toString()
-                maxCatalogConnections = 1
-            }
+            val config =
+                DucklakeCatalogConfig().apply {
+                    dataPath = root.resolve("data").toString()
+                    maxCatalogConnections = 1
+                }
             when (backend) {
                 Backend.POSTGRES -> {
                     val pg = TestingDucklakePostgreSqlCatalogServer().also { server = it }
@@ -81,15 +82,24 @@ class TestJdbcDucklakeCatalogCommitOutcomes {
                     config.catalogDatabaseUrl = "jdbc:duckdb:$file"
                     bootstrap("ducklake:$file", config.dataPath!!)
                 }
-                Backend.QUACK, Backend.JAVA_QUACK -> {
+                Backend.QUACK,
+                Backend.JAVA_QUACK -> {
                     val quack = TestingDucklakeDuckDbQuackCatalogServer().also { server = it }
                     config.catalogDatabasePassword = quack.getToken()
-                    config.catalogDatabaseUrl = "jdbc:duckdb:quack://${quack.getHost()}:${quack.getMappedPort()}?metadata_catalog=commit_meta"
+                    config.catalogDatabaseUrl =
+                        "jdbc:duckdb:quack://${quack.getHost()}:${quack.getMappedPort()}?metadata_catalog=commit_meta"
                     if (backend == Backend.JAVA_QUACK) {
-                        DriverManager.getConnection("jdbc:duckdb:").use { conn -> conn.createStatement().use { st ->
-                            val url = QuackBackedDuckDbCatalogUrl.parse(config.catalogDatabaseUrl!!, config.catalogDatabasePassword, config.dataPath)
-                            st.execute(url.connectionInitSql())
-                        } }
+                        DriverManager.getConnection("jdbc:duckdb:").use { conn ->
+                            conn.createStatement().use { st ->
+                                val url =
+                                    QuackBackedDuckDbCatalogUrl.parse(
+                                        config.catalogDatabaseUrl!!,
+                                        config.catalogDatabasePassword,
+                                        config.dataPath,
+                                    )
+                                st.execute(url.connectionInitSql())
+                            }
+                        }
                         config.catalogDatabaseUrl = "jdbc:quack://${quack.getHost()}:${quack.getMappedPort()}"
                     }
                 }
@@ -113,10 +123,17 @@ class TestJdbcDucklakeCatalogCommitOutcomes {
             table = catalog.getTable("main", name, snapshot)!!
             val schema = catalog.getSchema("main", snapshot)!!
             val column = catalog.getTableColumns(table.tableId, snapshot).single()
-            output = Files.createDirectories(directory.resolve("data").resolve(schema.path).resolve(table.path)).resolve("one.parquet")
-            DriverManager.getConnection("jdbc:duckdb:").use { conn -> conn.createStatement().use { st ->
-                st.execute("COPY (SELECT 7::INTEGER AS id) TO '$output' (FORMAT PARQUET, FIELD_IDS {id: ${column.columnId}})")
-            } }
+            output =
+                Files.createDirectories(directory.resolve("data").resolve(schema.path).resolve(table.path))
+                    .resolve("one.parquet")
+            DriverManager.getConnection("jdbc:duckdb:").use { conn ->
+                conn.createStatement().use { st ->
+                    st.execute(
+                        ("COPY (SELECT 7::INTEGER AS id) TO '$output' (FORMAT PARQUET, FIELD_IDS " +
+                            "{id: ${column.columnId}})")
+                    )
+                }
+            }
             fragment = DucklakeWriteFragment("one.parquet", Files.size(output), 0, 1, emptyList())
         }
 
@@ -133,39 +150,46 @@ class TestJdbcDucklakeCatalogCommitOutcomes {
             val before = catalog.currentSnapshotId
             var winner = -1L
             var winnerTime = Instant.EPOCH
-            catalog.readSession(Supplier {
-                assertThat(catalog.currentSnapshotId).isEqualTo(before) // Establish the remote MVCC snapshot.
-                val snapshots = catalog.listSnapshots()
-                val changes = catalog.listSnapshotChanges()
-                JdbcDucklakeCatalog(configuration).use { other ->
-                    other.commitInsert(table.tableId, listOf(fragment.copy(path = "after-pin.parquet")))
-                    winner = other.currentSnapshotId
-                    winnerTime = other.getSnapshot(winner)!!.snapshotTime
+            catalog.readSession(
+                Supplier {
+                    assertThat(catalog.currentSnapshotId).isEqualTo(before) // Establish the remote MVCC snapshot.
+                    val snapshots = catalog.listSnapshots()
+                    val changes = catalog.listSnapshotChanges()
+                    JdbcDucklakeCatalog(configuration).use { other ->
+                        other.commitInsert(table.tableId, listOf(fragment.copy(path = "after-pin.parquet")))
+                        winner = other.currentSnapshotId
+                        winnerTime = other.getSnapshot(winner)!!.snapshotTime
+                    }
+                    assertThat(winner).isEqualTo(before + 1)
+                    assertThat(catalog.currentSnapshotId).isEqualTo(before)
+                    assertThat(catalog.listSnapshots()).isEqualTo(snapshots)
+                    assertThat(catalog.listSnapshotChanges()).isEqualTo(changes)
+                    assertThat(catalog.getSnapshot(winner)).isNull()
+                    // MySQL's native bootstrap can retain fractional seconds while SQL CURRENT_TIMESTAMP
+                    // commits use whole seconds. A lower ID can therefore be the latest-TIMED snapshot.
+                    // Check against the pinned visible rows, not an assumed ID/time monotonicity.
+                    // At the winner's own stored time, a leaking query would necessarily select the
+                    // winner (newest ID at the cutoff); older future-dated bootstrap rows cannot mask it.
+                    val cutoff = winnerTime
+                    val expectedAtCutoff =
+                        snapshots
+                            .filter { !it.snapshotTime.isAfter(cutoff) }
+                            .maxWithOrNull(compareBy<DucklakeSnapshot> { it.snapshotTime }.thenBy { it.snapshotId })
+                    assertThat(catalog.getSnapshotAtOrBefore(cutoff)?.snapshotId)
+                        .isEqualTo(expectedAtCutoff?.snapshotId)
+                    assertThat(catalog.getDataFilesAddedBetween(table.tableId, winner, winner)).isEmpty()
+                    assertThat(catalog.getDeletionsBetween(table.tableId, winner, winner)).isEmpty()
+                    assertThat(catalog.getDataFiles(table.tableId, winner)).hasSize(1)
+                    assertThat(catalog.readSession(Supplier { catalog.currentSnapshotId })).isEqualTo(before)
                 }
-                assertThat(winner).isEqualTo(before + 1)
-                assertThat(catalog.currentSnapshotId).isEqualTo(before)
-                assertThat(catalog.listSnapshots()).isEqualTo(snapshots)
-                assertThat(catalog.listSnapshotChanges()).isEqualTo(changes)
-                assertThat(catalog.getSnapshot(winner)).isNull()
-                // MySQL's native bootstrap can retain fractional seconds while SQL CURRENT_TIMESTAMP
-                // commits use whole seconds. A lower ID can therefore be the latest-TIMED snapshot.
-                // Check against the pinned visible rows, not an assumed ID/time monotonicity.
-                // At the winner's own stored time, a leaking query would necessarily select the
-                // winner (newest ID at the cutoff); older future-dated bootstrap rows cannot mask it.
-                val cutoff = winnerTime
-                val expectedAtCutoff = snapshots.filter { !it.snapshotTime.isAfter(cutoff) }
-                    .maxWithOrNull(compareBy<DucklakeSnapshot> { it.snapshotTime }.thenBy { it.snapshotId })
-                assertThat(catalog.getSnapshotAtOrBefore(cutoff)?.snapshotId).isEqualTo(expectedAtCutoff?.snapshotId)
-                assertThat(catalog.getDataFilesAddedBetween(table.tableId, winner, winner)).isEmpty()
-                assertThat(catalog.getDeletionsBetween(table.tableId, winner, winner)).isEmpty()
-                assertThat(catalog.getDataFiles(table.tableId, winner)).hasSize(1)
-                assertThat(catalog.readSession(Supplier { catalog.currentSnapshotId })).isEqualTo(before)
-            })
+            )
             assertThat(catalog.currentSnapshotId).isEqualTo(winner)
             assertThat(catalog.getSnapshot(winner)).isNotNull()
-            assertThat(catalog.getSnapshotAtOrBefore(catalog.getSnapshot(winner)!!.snapshotTime)!!.snapshotId).isEqualTo(winner)
+            assertThat(catalog.getSnapshotAtOrBefore(catalog.getSnapshot(winner)!!.snapshotTime)!!.snapshotId)
+                .isEqualTo(winner)
             assertThat(catalog.getSnapshotAtOrBefore(Instant.parse("1900-01-01T00:00:00Z"))).isNull()
-            assertThat(catalog.getDataFilesAddedBetween(table.tableId, winner, winner).single().path).isEqualTo("after-pin.parquet")
+            assertThat(catalog.getDataFilesAddedBetween(table.tableId, winner, winner).single().path)
+                .isEqualTo("after-pin.parquet")
             assertThat(catalog.getDataFiles(table.tableId, winner)).hasSize(2)
             assertThat(Files.exists(output.resolveSibling("after-pin.parquet"))).isTrue()
         }
@@ -210,10 +234,14 @@ class TestJdbcDucklakeCatalogCommitOutcomes {
         fun failureBeforeCommitLeavesNoPublishedFileOrSnapshot() {
             val before = catalog.currentSnapshotId
             var commits = 0
-            catalog.backendCommitAction = { metadata, ctx, connection -> commits++; metadata.commit(ctx, connection) }
+            catalog.backendCommitAction = { metadata, ctx, connection ->
+                commits++
+                metadata.commit(ctx, connection)
+            }
             catalog.beforeSnapshotInsertAction = Runnable { throw IllegalStateException("before COMMIT") }
             assertThatThrownBy { catalog.commitInsert(table.tableId, listOf(fragment)) }
-                .isInstanceOf(DucklakeException::class.java).isNotInstanceOf(DucklakeCommitOutcomeUnknownException::class.java)
+                .isInstanceOf(DucklakeException::class.java)
+                .isNotInstanceOf(DucklakeCommitOutcomeUnknownException::class.java)
             assertThat(commits).isZero()
             assertThat(catalog.currentSnapshotId).isEqualTo(before)
             assertThat(catalog.getDataFiles(table.tableId, before)).isEmpty()

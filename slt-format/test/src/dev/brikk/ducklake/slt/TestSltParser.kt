@@ -55,7 +55,7 @@ class TestSltParser {
     fun `query modifiers are positional as upstream`() {
         fun query(header: String) =
             SltParser.parse("t", "$header\nSELECT 1\n----\n1\n").records.single() as SltQuery
-        // second token: sort style if it parses as one, else the connection name
+
         query("query I con1").let {
             assertThat(it.sortMode).isEqualTo(SortMode.NOSORT)
             assertThat(it.connection).isEqualTo("con1")
@@ -66,7 +66,7 @@ class TestSltParser {
             assertThat(it.connection).isNull()
             assertThat(it.label).isEqualTo("alltypes")
         }
-        // upstream aliases: none/sort
+
         assertThat(query("query I sort").sortMode).isEqualTo(SortMode.ROWSORT)
         assertThat(query("query I none").sortMode).isEqualTo(SortMode.NOSORT)
         assertThat(query("query I valuesort").sortMode).isEqualTo(SortMode.VALUESORT)
@@ -77,7 +77,7 @@ class TestSltParser {
             assertThat(it.sortMode).isEqualTo(SortMode.NOSORT)
             assertThat(it.label).isEqualTo("rowsort")
         }
-        // a made-up name in second position is a connection (not a label)
+
         query("query I mylabel").let {
             assertThat(it.connection).isEqualTo("mylabel")
             assertThat(it.label).isNull()
@@ -570,7 +570,7 @@ class TestSltParserLineHandling {
         val q = (file.records[0] as SltLoop).body.single() as SltQuery
         assertThat(q.goldenFile).isEqualTo(SltGoldenFile("duckdb/extension/tpch/dbgen/answers/sf1/q0\${i}.csv"))
         assertThat(q.expected).containsExactly("<FILE>:duckdb/extension/tpch/dbgen/answers/sf1/q0\${i}.csv")
-        // only a SINGLE <FILE>: row is a golden reference (upstream `values.size() == 1`)
+        // only a SINGLE <FILE>: row is a golden reference (upstream `values.size == 1`)
         assertThat((file.records[1] as SltQuery).goldenFile).isNull()
     }
 }
@@ -582,24 +582,38 @@ class TestSltParserForeach {
 
     @Test
     fun `special tokens expand to the upstream lists in upstream order`() {
-        assertThat(values("foreach t <signed>"))
-            .containsExactly("tinyint", "smallint", "integer", "bigint", "hugeint")
+        assertThat(values("foreach t <signed>")).containsExactly("tinyint", "smallint", "integer", "bigint", "hugeint")
         assertThat(values("foreach t <unsigned>"))
             .containsExactly("utinyint", "usmallint", "uinteger", "ubigint", "uhugeint")
         assertThat(values("foreach t <integral>")).isEqualTo(SltForeachTokens.SIGNED + SltForeachTokens.UNSIGNED)
         assertThat(values("foreach t <numeric>"))
             .isEqualTo(SltForeachTokens.SIGNED + SltForeachTokens.UNSIGNED + listOf("float", "double"))
-        assertThat(values("foreach t <alltypes>")).isEqualTo(
-            SltForeachTokens.SIGNED + SltForeachTokens.UNSIGNED + listOf("float", "double", "bool", "interval", "varchar"),
-        )
-        assertThat(values("foreach c <compression>")).containsExactly(
-            "none", "uncompressed", "rle", "bitpacking", "dictionary", "fsst", "dict_fsst", "alp", "alprd",
-        )
-        assertThat(values("foreach c <all_types_columns>")).hasSize(53).startsWith("bool", "tinyint").endsWith(
-            "fixed_array_of_int_list",
-            "list_of_fixed_int_array",
-        )
-        // matched case-insensitively, as upstream lower-cases the token
+        assertThat(values("foreach t <alltypes>"))
+            .isEqualTo(
+                SltForeachTokens.SIGNED +
+                    SltForeachTokens.UNSIGNED +
+                    listOf("float", "double", "bool", "interval", "varchar")
+            )
+        assertThat(values("foreach c <compression>"))
+            .containsExactly(
+                "none",
+                "uncompressed",
+                "rle",
+                "bitpacking",
+                "dictionary",
+                "fsst",
+                "dict_fsst",
+                "alp",
+                "alprd",
+            )
+        assertThat(values("foreach c <all_types_columns>"))
+            .hasSize(53)
+            .startsWith("bool", "tinyint")
+            .endsWith(
+                "fixed_array_of_int_list",
+                "list_of_fixed_int_array",
+            )
+
         assertThat(values("foreach t <SIGNED>")).isEqualTo(SltForeachTokens.SIGNED)
     }
 
@@ -622,10 +636,12 @@ class TestSltParserForeach {
 
     @Test
     fun `malformed loops are unsupported`() {
-        assertThat((SltParser.parse("t", "foreach t\n").records.single() as SltUnsupported).directive).isEqualTo("foreach")
+        assertThat((SltParser.parse("t", "foreach t\n").records.single() as SltUnsupported).directive)
+            .isEqualTo("foreach")
         assertThat((SltParser.parse("t", "loop i 0\n").records.single() as SltUnsupported).directive).isEqualTo("loop")
-        assertThat((SltParser.parse("t", "loop i 0 x\n").records.single() as SltUnsupported).directive).isEqualTo("loop")
-        // an empty range is a valid zero-iteration loop
+        assertThat((SltParser.parse("t", "loop i 0 x\n").records.single() as SltUnsupported).directive)
+            .isEqualTo("loop")
+
         assertThat(values("loop i 3 3")).isEmpty()
     }
 }

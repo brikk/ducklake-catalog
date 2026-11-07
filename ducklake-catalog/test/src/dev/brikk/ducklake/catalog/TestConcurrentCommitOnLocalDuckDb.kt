@@ -22,9 +22,9 @@ import java.nio.file.Path
 import java.sql.DriverManager
 
 /**
- * Concurrent commits on a LOCAL DUCKDB catalog file (dev-docs/archive/TODO-rectify-from-eval.md C-B1). DuckDB's
+ * Concurrent commits on a LOCAL DUCKDB catalog file. DuckDB's
  * JDBC driver reports constraint / transaction conflicts with `SQLState = null`, `errorCode = 0`
- * and messages unlike PostgreSQL's — and it auto-aborts the transaction, so a naive `rollback()`
+ * and messages unlike PostgreSQL's — and it auto-aborts the transaction, so a naive `rollback`
  * afterwards throws and would mask the real error. Both must be handled for the optimistic
  * retry loop to work on this backend at all.
  *
@@ -87,7 +87,7 @@ class TestConcurrentCommitOnLocalDuckDb {
         assertThat(after).isEqualTo(before + 2)
         val schemas = catalog.listSchemas(after).map { it.schemaName }
         assertThat(schemas).contains("duck_winner", "duck_loser")
-        // Distinct ids: the loser re-read next_catalog_id on retry.
+
         assertThat(catalog.getSchema("duck_winner", after)!!.schemaId)
             .isNotEqualTo(catalog.getSchema("duck_loser", after)!!.schemaId)
     }

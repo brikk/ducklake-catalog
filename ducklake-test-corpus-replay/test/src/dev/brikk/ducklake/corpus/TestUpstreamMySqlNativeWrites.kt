@@ -25,12 +25,17 @@ class TestUpstreamMySqlNativeWrites {
     private fun replayAndAssert(path: String, digest: String) {
         val root = Path.of(System.getProperty("ducklake.corpus.root")).parent.parent
         val bytes = Files.readAllBytes(root.resolve("test/sql/$path"))
-        assertThat(MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }).isEqualTo(digest)
+        assertThat(MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) })
+            .isEqualTo(digest)
         val source = SltParser.parse(path, String(bytes, Charsets.UTF_8))
         TestingDucklakeMySqlCatalogServer("main").use { server ->
             val setup = SltStatement(0, "INSTALL mysql; LOAD mysql", false, null, null)
-            val result = ReplayDriver(repoRoot = root, metadataRewriter = { server.getDuckDbAttachUri().removePrefix("ducklake:") })
-                .replay(source.copy(records = listOf(setup) + source.records))
+            val result =
+                ReplayDriver(
+                        repoRoot = root,
+                        metadataRewriter = { server.getDuckDbAttachUri().removePrefix("ducklake:") },
+                    )
+                    .replay(source.copy(records = listOf(setup) + source.records))
             assertThat(result.fileSkipReason).isNull()
             assertThat(result.failed).`as`("strict unchanged native MySQL acceptance: $path").isEmpty()
             assertThat(result.skipped).isEmpty()

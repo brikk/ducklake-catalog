@@ -17,18 +17,7 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 
-/**
- * Test-fixture wrapper for the local-DuckDB DuckLake catalog backend. Manages a
- * single root temp directory that hosts one `<testName>/lake.db` file per
- * isolated catalog plus its parquet data subdir. Clients connect with plain
- * `jdbc:duckdb:/path/to/lake.db` — no Quack, no synthetic URL, no
- * Testcontainer.
- *
- * Exists so [JdbcDucklakeCatalog]'s SQL + type handling can be
- * validated end-to-end against DuckDB-as-catalog while upstream Quack RPC
- * matures. The same fixture lets the Trino plugin tests run under
- * `DUCKDB_LOCAL` as a sibling to the existing `POSTGRES` backend.
- */
+/** One temporary root isolates local metadata files and Parquet directories; callers initialize each catalog. */
 open class TestingDucklakeLocalDuckDbCatalogFixture : AutoCloseable {
     private val rootDir: Path
 

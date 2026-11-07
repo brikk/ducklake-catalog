@@ -25,7 +25,7 @@ import java.sql.DriverManager
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * `ALTER COLUMN ... TYPE` stats correctness ("widening-invalidated-bounds", P2).
+ * `ALTER COLUMN... TYPE` stats correctness ("widening-invalidated-bounds", ).
  *
  * DuckLake permits only *widening* promotions — but "widen to VARCHAR" is one of them, and
  * ALTER TYPE is metadata-only (data files, and their `ducklake_file_column_stats`, are not
@@ -73,7 +73,6 @@ class TestJdbcDucklakeCatalogAlterTypeStatsInvalidation {
     fun numericToVarcharWideningInvalidatesBoundsAndStopsWrongPrune() {
         val (tableId, colId, fileId) = seedIntFile("5", "100")
 
-        // Before the ALTER: numeric pruning works — an out-of-range predicate prunes the file.
         var snapshotId = catalog!!.currentSnapshotId
         assertThat(catalog!!.findDataFileIdsInRange(tableId, snapshotId, ColumnRangePredicate(colId, "200", "200")))
             .`as`("numeric column: col = 200 is above [5,100] and must prune")
@@ -83,7 +82,6 @@ class TestJdbcDucklakeCatalogAlterTypeStatsInvalidation {
         catalog!!.setColumnType(tableId, colId, "varchar")
         snapshotId = catalog!!.currentSnapshotId
 
-        // The bounds must have been invalidated (NULL), not left as stale numeric text.
         val (min, max) = boundsOf(tableId, colId, fileId)
         assertThat(min).`as`("min_value invalidated on numeric->varchar").isNull()
         assertThat(max).`as`("max_value invalidated on numeric->varchar").isNull()
@@ -99,7 +97,6 @@ class TestJdbcDucklakeCatalogAlterTypeStatsInvalidation {
     fun numericWideningPreservesBoundsAndKeepsPruning() {
         val (tableId, colId, fileId) = seedIntFile("5", "100")
 
-        // Widen INT -> BIGINT: same comparison class, text parses to the same numeric value.
         catalog!!.setColumnType(tableId, colId, "int64")
         val snapshotId = catalog!!.currentSnapshotId
 
@@ -115,8 +112,6 @@ class TestJdbcDucklakeCatalogAlterTypeStatsInvalidation {
             .doesNotContain(fileId)
     }
 
-    // -- helpers ------------------------------------------------------------------------------
-
     private fun seedIntFile(min: String, max: String): Triple<Long, Long, Long> {
         val name = "ints_${tableSeq.incrementAndGet()}"
         catalog!!.createTable(
@@ -131,7 +126,7 @@ class TestJdbcDucklakeCatalogAlterTypeStatsInvalidation {
         val colId = catalog!!.getTableColumns(table.tableId, snapshotId)
             .first { it.columnName == "v" }
             .columnId
-        val stats = DucklakeFileColumnStats(colId, 8L, 3L, 0L, min, max, /* containsNan */ false)
+        val stats = DucklakeFileColumnStats(colId, 8L, 3L, 0L, min, max,  false)
         catalog!!.commitInsert(
             table.tableId,
             listOf(DucklakeWriteFragment("alter/file.parquet", 1024L, 64L, 3L, listOf(stats))),

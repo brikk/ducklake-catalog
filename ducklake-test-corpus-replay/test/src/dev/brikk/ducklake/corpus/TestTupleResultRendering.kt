@@ -10,7 +10,7 @@ import java.sql.DriverManager
 /** Driver2.0.0.1 changes TUPLE objects, not their native text or the SLT golden contract. */
 internal class TestTupleResultRendering {
     private fun requirePatchedGetters() {
-        // A deliberately reverted dependency must fail safely, not crash this test worker.
+
         val jar = Path.of(DuckDBDriver::class.java.protectionDomain.codeSource.location.toURI())
         assertThat(jar.fileName.toString()).isEqualTo("duckdb_jdbc-2.0.0.1.jar")
     }
@@ -18,7 +18,7 @@ internal class TestTupleResultRendering {
         DriverManager.getConnection("jdbc:duckdb:").use { c -> c.createStatement().use { s ->
             s.executeQuery("SELECT $expression,CAST($expression AS VARCHAR)").use { r ->
                 assertThat(r.next()).isTrue()
-                assertThat(r.getString(2)).isEqualTo(expected) // independent native fixture validation
+                assertThat(r.getString(2)).isEqualTo(expected)
                 val value = r.getObject(1)
                 assertThat(GoldenComparator.renderCell(value)).isEqualTo(expected)
                 assertThat(GoldenComparator.renderNested(value)).isEqualTo(expected)
@@ -30,7 +30,8 @@ internal class TestTupleResultRendering {
     @Test fun scalarTupleRetainsPositionalParentheses() = verify("row(1,'x')", "(1, x)")
     @Test fun nestedTuplesAndListsRetainTheirCompoundShape() =
         verify("row(row(1,'x'),[2,NULL],NULL::VARCHAR)", "((1, x), [2, NULL], NULL)")
-    @Test fun nullTupleChildrenAreNotStringsOrNamedStructFields() = verify("row(NULL::INTEGER,NULL::VARCHAR)", "(NULL, NULL)")
+    @Test
+    fun nullTupleChildrenAreNotStringsOrNamedStructFields() = verify("row(NULL::INTEGER,NULL::VARCHAR)", "(NULL, NULL)")
     @Test fun tupleListPreservesNullContainersAndPositionalMembers() = verify("[row(1,'x'),NULL]", "[(1, x), NULL]")
     @Test fun fixedTupleArrayUsesTheSameNativeText() = verify("array_value(row(1,'x'),NULL)", "[(1, x), NULL]")
     @Test fun tupleMapValuesKeepParentheses() = verify("MAP {'k':row(1,'x'),'n':NULL}", "{k=(1, x), n=NULL}")

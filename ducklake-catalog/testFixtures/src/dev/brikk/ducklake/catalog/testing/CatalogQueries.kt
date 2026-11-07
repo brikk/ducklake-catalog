@@ -48,7 +48,6 @@ import java.util.OptionalLong
  */
 class CatalogQueries private constructor() {
     companion object {
-        // ---- snapshots --------------------------------------------------------------------
 
         /**
          * `SELECT max(snapshot_id) FROM ducklake_snapshot`. Throws if the catalog has no
@@ -63,10 +62,6 @@ class CatalogQueries private constructor() {
             return opt.asLong
         }
 
-        /**
-         * Non-throwing variant of [latestSnapshotId] for assertions that need to verify
-         * the catalog is empty.
-         */
         @JvmStatic
         fun latestSnapshotIdOrEmpty(dsl: DSLContext): OptionalLong {
             requireNotNull(dsl) { "dsl is null" }
@@ -77,10 +72,6 @@ class CatalogQueries private constructor() {
             return if (id == null) OptionalLong.empty() else OptionalLong.of(id)
         }
 
-        /**
-         * Latest-snapshot id as a scalar sub-query, for use in `WHERE snapshot_id = (...)`
-         * patterns without round-tripping the value into Java first.
-         */
         @JvmStatic
         fun latestSnapshotIdSubquery(dsl: DSLContext): Select<Record1<Long>> {
             requireNotNull(dsl) { "dsl is null" }
@@ -123,8 +114,6 @@ class CatalogQueries private constructor() {
             return if (version == null) OptionalLong.empty() else OptionalLong.of(version)
         }
 
-        // ---- tables -----------------------------------------------------------------------
-
         /**
          * `table_id` of the currently-active row for `tableName`. Throws if no
          * active row exists — DROP TABLE plus a stale lookup is the typical cause.
@@ -138,7 +127,6 @@ class CatalogQueries private constructor() {
             return opt.asLong
         }
 
-        /** Non-throwing variant of [activeTableId]. */
         @JvmStatic
         fun activeTableIdOrEmpty(dsl: DSLContext, tableName: String): OptionalLong {
             requireNotNull(dsl) { "dsl is null" }
@@ -149,8 +137,6 @@ class CatalogQueries private constructor() {
                 .fetchOne(0, Long::class.java)
             return if (id == null) OptionalLong.empty() else OptionalLong.of(id)
         }
-
-        // ---- data files -------------------------------------------------------------------
 
         /**
          * Count of currently-active Parquet data files for a table — i.e. files whose
@@ -171,13 +157,6 @@ class CatalogQueries private constructor() {
             return count?.toLong() ?: 0L
         }
 
-        // ---- schema versions --------------------------------------------------------------
-
-        /**
-         * Schema-version rows for a table, ordered by `begin_snapshot`. Each row records
-         * one schema-changing event (CREATE / ALTER / DROP), so the list length equals the
-         * number of DDL ops in the table's history.
-         */
         @JvmStatic
         fun schemaVersionsByTable(dsl: DSLContext, tableId: Long): List<SchemaVersionRow> {
             requireNotNull(dsl) { "dsl is null" }
@@ -199,13 +178,6 @@ class CatalogQueries private constructor() {
                 }
         }
 
-        // ---- inlined data -----------------------------------------------------------------
-
-        /**
-         * Schema-version values for which an inlined-data side table exists for `tableId`.
-         * Each value names a `ducklake_inlined_data_<tableId>_<schemaVersion>` table that
-         * a row count would need to query.
-         */
         @JvmStatic
         fun inlinedDataSchemaVersions(dsl: DSLContext, tableId: Long): List<Long> {
             requireNotNull(dsl) { "dsl is null" }
@@ -216,12 +188,6 @@ class CatalogQueries private constructor() {
                 .fetch { r -> r.value1() }
         }
 
-        /**
-         * Build a [Table] reference for the dynamic
-         * `ducklake_inlined_data_<tableId>_<schemaVersion>` table. The columns aren't
-         * known to codegen (the table is created on demand by the runtime), so callers resolve
-         * fields by name — typically via [CatalogPredicates.activeAt].
-         */
         @JvmStatic
         fun inlinedDataTable(tableId: Long, schemaVersion: Long): Table<*> {
             return DSL.table(DSL.name("ducklake_inlined_data_" + tableId + "_" + schemaVersion))
@@ -257,11 +223,6 @@ class CatalogQueries private constructor() {
             return count?.toLong() ?: 0L
         }
 
-        /**
-         * Per-schema-version inlined-row counts visible at `snapshotId` for `tableId`,
-         * keyed by `schema_version` in ascending order. Empty when the table has no
-         * inlined-data tables.
-         */
         @JvmStatic
         fun activeInlinedRowCountsBySchemaVersion(
             dsl: DSLContext,
@@ -279,11 +240,6 @@ class CatalogQueries private constructor() {
             return result
         }
 
-        /**
-         * Total inlined-row count visible at `snapshotId`, summed across every
-         * inlined-data table for `tableId`. Returns 0 when `tableId` has no
-         * inlined-data tables (i.e. the table has only ever written to Parquet).
-         */
         @JvmStatic
         fun activeInlinedRowCount(dsl: DSLContext, tableId: Long, snapshotId: Long): Long {
             requireNotNull(dsl) { "dsl is null" }

@@ -23,7 +23,7 @@ import java.sql.Connection
 import java.sql.DriverManager
 
 /**
- * `ducklake_table_stats.record_count` is the GROSS row count (dev-docs/archive/TODO-rectify-from-eval.md W-B2).
+ * `ducklake_table_stats.record_count` is the GROSS row count.
  * DuckDB folds `SELECT MIN(c)` / `MAX(c)` to the cached `ducklake_table_column_stats` bounds when
  * `record_count == live row count` — its proof that no row was ever deleted and the bounds are
  * still exact. A catalog that decrements `record_count` on DELETE keeps that equality true after
@@ -113,11 +113,9 @@ class TestJdbcDucklakeCatalogGrossRecordCountInterop {
             snapshot,
         )
 
-        // Gross count untouched; live count derived.
         assertThat(catalog.getTableStats(table.tableId)!!.recordCount).`as`("gross record_count").isEqualTo(5L)
         assertThat(catalog.getLiveRowCount(table.tableId, catalog.currentSnapshotId)).`as`("live rows").isEqualTo(4L)
 
-        // The oracle: with record_count (5) != live (4) DuckDB must NOT trust the cached max (5).
         assertThat(q("SELECT max(id), count(*) FROM lake.test_schema.mx"))
             .`as`("DuckDB computes MAX from the surviving rows, not the stale cached bound")
             .containsExactly(4L, 4L)
@@ -146,8 +144,9 @@ class TestJdbcDucklakeCatalogGrossRecordCountInterop {
             .isEqualTo(q("SELECT count(*) FROM lake.test_schema.lrc").single())
             .isEqualTo(135L)
 
-        // A second delete on an already-deleted-from file (DuckDB consolidates the delete file).
-        withDuckDb { c -> c.createStatement().use { st -> st.execute("DELETE FROM lake.test_schema.lrc WHERE id < 5") } }
+        withDuckDb { c ->
+            c.createStatement().use { st -> st.execute("DELETE FROM lake.test_schema.lrc WHERE id < 5") }
+        }
         snapshot = catalog.currentSnapshotId
         assertThat(catalog.getLiveRowCount(table.tableId, snapshot))
             .isEqualTo(q("SELECT count(*) FROM lake.test_schema.lrc").single())

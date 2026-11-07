@@ -26,7 +26,13 @@ internal interface LegacyWriteFixture : AutoCloseable {
     class MySql : LegacyWriteFixture {
         private val fixture = Spec11MySqlFixture()
         override fun seed() = fixture.native("SELECT 1", version = "1.0")
-        override fun reader() = JdbcDucklakeCatalog(fixture.readerConfig().apply { enableFinal11Reads = false; maxCatalogConnections = 1 })
+        override fun reader() =
+            JdbcDucklakeCatalog(
+                fixture.readerConfig().apply {
+                    enableFinal11Reads = false
+                    maxCatalogConnections = 1
+                }
+            )
         override fun metadata(sql: String) = fixture.metadata(sql)
         override fun native(sql: String) = fixture.nativeRows(sql, version = "1.0")
         override fun close() = fixture.close()

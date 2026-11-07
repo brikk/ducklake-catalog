@@ -20,10 +20,16 @@ import java.util.concurrent.atomic.AtomicReference
 
 internal class TestReplayResourceLimits {
     private val sql = SltStatement(1, "SELECT 1", false, null, null)
-    private val earlier = "query I\nSELECT 1\n----\n2\n\nstatement ok\nSELECT 1\n\nskipif duckdb\nquery I\nSELECT 1\n----\n1\n\n"
+    private val earlier =
+        ("query I\nSELECT 1\n----\n2\n\nstatement ok\nSELECT 1\n\nskipif duckdb\nquery I" + "\nSELECT 1\n----\n1\n\n")
 
-    @Test fun oversizedSourceIsBoundedWithOrWithoutTheWatchdogAndDoesNotBlockLaterFiles(@TempDir root: Path) {
-        val large = Files.writeString(root.resolve("large.test"), "statement ok\nSELECT 1\n\n" + "#".repeat(SltLimits.MAX_SOURCE_CHARS))
+    @Test
+    fun oversizedSourceIsBoundedWithOrWithoutTheWatchdogAndDoesNotBlockLaterFiles(@TempDir root: Path) {
+        val large =
+            Files.writeString(
+                root.resolve("large.test"),
+                "statement ok\nSELECT 1\n\n" + "#".repeat(SltLimits.MAX_SOURCE_CHARS),
+            )
         val next = Files.writeString(root.resolve("next.test"), "statement ok\nSELECT 1\n\n")
         for (timeout in listOf(0L, -1L, 5L)) {
             val report = CorpusRunner(root, fileTimeoutSeconds = timeout).run(listOf(large, next))
@@ -63,9 +69,11 @@ internal class TestReplayResourceLimits {
         assertThat(result.outcomes).isEmpty()
     }
 
-    @Test fun dynamicEnvGrowthKeepsEarlierFailuresPassesAndSkipsAndStopsBeforeLaterSql(@TempDir root: Path) {
+    @Test
+    fun dynamicEnvGrowthKeepsEarlierFailuresPassesAndSkipsAndStopsBeforeLaterSql(@TempDir root: Path) {
         val env = "test-env X x\n\n" + "test-env X {X}{X}\n\n".repeat(30)
-        val file = Files.writeString(root.resolve("env.test"), earlier + env + "statement ok\nSELECT 'must not run'\n\n")
+        val file =
+            Files.writeString(root.resolve("env.test"), earlier + env + "statement ok\nSELECT 'must not run'\n\n")
         val report = CorpusRunner(root).run(listOf(file))
         assertThat(report.files.single().fileSkipReason).startsWith("RESOURCE LIMIT:")
         assertThat(report.failures).hasSize(1)

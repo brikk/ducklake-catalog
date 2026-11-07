@@ -60,39 +60,57 @@ internal class Spec11InlineCorpusMirror(
             .find(sql)?.groupValues?.get(1)
     }
 
-    override fun accepts(sql: String): Boolean = mirrors < mirrorLimit && source(sql) != null && payloadQuery(sql) &&
-        !sql.contains("information_schema", ignoreCase = true) && !Regex("\\bAT\\s*\\(", RegexOption.IGNORE_CASE).containsMatchIn(sql)
+    override fun accepts(sql: String): Boolean =
+        mirrors < mirrorLimit &&
+            source(sql) != null &&
+            payloadQuery(sql) &&
+            !sql.contains("information_schema", ignoreCase = true) &&
+            !Regex("\\bAT\\s*\\(", RegexOption.IGNORE_CASE).containsMatchIn(sql)
 
     override fun executeQuery(sql: String): List<List<String?>> {
         val c = requireNotNull(catalog)
         val tableName = requireNotNull(source(sql))
         val zone = queryTimeZone(sql).replace("'", "''")
         scratch.createStatement().use { it.execute("SET TimeZone='$zone'") }
-        c.readSession(Supplier {
-            assertThat(c.getSpecVersion()).isEqualTo("1.1")
-            if (nativeQuack) assertThat(c.readMetadata().getReadMetadataCapabilities().accessRoute).isEqualTo("native-quack")
-            backend?.let { assertThat(c.readBackendProfile().accessRoute).isEqualTo(it.expectedRoute) }
-            val snapshot = c.currentSnapshotId
-            val table = requireNotNull(c.getTable("main", tableName, snapshot))
-            assertThat(c.getDataFiles(table.tableId, snapshot)).`as`("the mirror must read ONLY JVM-decoded inline rows").isEmpty()
-            val columns = c.getTableColumns(table.tableId, snapshot)
-            val all = c.getAllColumnsWithParentage(table.tableId, snapshot)
-            val types = all.filter { it.parentColumn == null }.associate { it.columnId to InlinedValues.typeTree(it, all) }
-            val values = c.getInlinedDataInfos(table.tableId, snapshot).flatMap {
-                c.readInlinedDataDecoded(table.tableId, it.schemaVersion, snapshot, columns)
+        c.readSession(
+            Supplier {
+                assertThat(c.getSpecVersion()).isEqualTo("1.1")
+                if (nativeQuack)
+                    assertThat(c.readMetadata().getReadMetadataCapabilities().accessRoute).isEqualTo("native-quack")
+                backend?.let { assertThat(c.readBackendProfile().accessRoute).isEqualTo(it.expectedRoute) }
+                val snapshot = c.currentSnapshotId
+                val table = requireNotNull(c.getTable("main", tableName, snapshot))
+                assertThat(c.getDataFiles(table.tableId, snapshot))
+                    .`as`("the mirror must read ONLY JVM-decoded inline rows")
+                    .isEmpty()
+                val columns = c.getTableColumns(table.tableId, snapshot)
+                val all = c.getAllColumnsWithParentage(table.tableId, snapshot)
+                val types =
+                    all.filter { it.parentColumn == null }.associate { it.columnId to InlinedValues.typeTree(it, all) }
+                val values =
+                    c.getInlinedDataInfos(table.tableId, snapshot).flatMap {
+                        c.readInlinedDataDecoded(table.tableId, it.schemaVersion, snapshot, columns)
+                    }
+                val target = "${quote(alias)}.${quote(tableName)}"
+                val nodes = columns.map { types.getValue(it.columnId) }
+                val ddl =
+                    columns
+                        .mapIndexed { index, col -> "${quote(col.columnName)} ${physicalType(nodes[index])}" }
+                        .joinToString(",")
+                scratch.createStatement().use { statement ->
+                    statement.execute(
+                        "CREATE SCHEMA IF NOT EXISTS ${quote(alias)}; DROP TABLE IF EXISTS $target; " +
+                            "CREATE TABLE $target($ddl); USE ${quote(alias)}"
+                    )
+                }
+                values.forEach { populate(target, nodes, it) }
+                Unit
             }
-            val target = "${quote(alias)}.${quote(tableName)}"
-            val nodes = columns.map { types.getValue(it.columnId) }
-            val ddl = columns.mapIndexed { index, col -> "${quote(col.columnName)} ${physicalType(nodes[index])}" }.joinToString(",")
-            scratch.createStatement().use { statement ->
-                statement.execute("CREATE SCHEMA IF NOT EXISTS ${quote(alias)}; DROP TABLE IF EXISTS $target; " +
-                    "CREATE TABLE $target($ddl); USE ${quote(alias)}")
-            }
-            values.forEach { populate(target, nodes, it) }
-            Unit
-        })
+        )
         mirrors++
-        return scratch.createStatement().use { statement -> statement.executeQuery(sql).use(GoldenComparator::readRows) }
+        return scratch.createStatement().use { statement ->
+            statement.executeQuery(sql).use(GoldenComparator::readRows)
+        }
     }
 
     private fun populate(target: String, types: List<InlinedTypeNode>, row: List<Any?>) {
@@ -109,28 +127,38 @@ internal class Spec11InlineCorpusMirror(
     private fun expression(value: Any?, type: InlinedTypeNode, bindings: MutableList<Any?>): String {
         val sql = physicalType(type)
         if (value == null) return "CAST(NULL AS $sql)"
-        val expression = when (type.type) {
-            "struct" -> {
-                val fields = value as Map<*, *>
-                check(fields.keys == type.children.map { it.name }.toSet()) { "JVM STRUCT omitted or invented a field" }
-                "struct_pack(" + type.children.joinToString(",") {
-                    "${quote(it.name)} := ${expression(fields[it.name], it, bindings)}"
-                } + ")"
+        val expression =
+            when (type.type) {
+                "struct" -> {
+                    val fields = value as Map<*, *>
+                    check(fields.keys == type.children.map { it.name }.toSet()) {
+                        "JVM STRUCT omitted or invented a field"
+                    }
+                    "struct_pack(" +
+                        type.children.joinToString(",") {
+                            "${quote(it.name)} := ${expression(fields[it.name], it, bindings)}"
+                        } +
+                        ")"
+                }
+                "list" ->
+                    (value as List<*>).joinToString(",", "[", "]") { expression(it, type.children.single(), bindings) }
+                "map" -> {
+                    val entries = (value as Map<*, *>).entries
+                    val keys = entries.joinToString(",", "[", "]") { expression(it.key, type.children[0], bindings) }
+                    val values =
+                        entries.joinToString(",", "[", "]") { expression(it.value, type.children[1], bindings) }
+                    "map($keys,$values)"
+                }
+                "interval" -> {
+                    val interval = value as DucklakeInterval
+                    bindings.addAll(listOf(interval.months, interval.days, interval.micros))
+                    "(to_months(CAST(? AS INTEGER))+to_days(CAST(? AS INTEGER))+to_microseconds(CAST(? AS BIGINT)))"
+                }
+                else -> {
+                    bindings.add(if (type.type in TEMPORAL) temporalText(value) else value)
+                    "?"
+                }
             }
-            "list" -> (value as List<*>).joinToString(",", "[", "]") { expression(it, type.children.single(), bindings) }
-            "map" -> {
-                val entries = (value as Map<*, *>).entries
-                val keys = entries.joinToString(",", "[", "]") { expression(it.key, type.children[0], bindings) }
-                val values = entries.joinToString(",", "[", "]") { expression(it.value, type.children[1], bindings) }
-                "map($keys,$values)"
-            }
-            "interval" -> {
-                val interval = value as DucklakeInterval
-                bindings.addAll(listOf(interval.months, interval.days, interval.micros))
-                "(to_months(CAST(? AS INTEGER))+to_days(CAST(? AS INTEGER))+to_microseconds(CAST(? AS BIGINT)))"
-            }
-            else -> { bindings.add(if (type.type in TEMPORAL) temporalText(value) else value); "?" }
-        }
         return "CAST($expression AS $sql)"
     }
 
@@ -147,13 +175,18 @@ internal class Spec11InlineCorpusMirror(
 
     private fun quote(value: String) = "\"${value.replace("\"", "\"\"")}\""
 
-    private fun temporalText(value: Any): String = when (value) {
-        is OffsetTime -> value.toLocalTime().format(TIME_TEXT) + value.offset.id.replace("Z", "+00")
-        is LocalTime -> value.format(TIME_TEXT)
-        is OffsetDateTime -> value.toLocalDate().toString() + " " + value.toLocalTime().format(TIME_TEXT) + value.offset.id.replace("Z", "+00")
-        is LocalDateTime -> value.toLocalDate().toString() + " " + value.toLocalTime().format(TIME_TEXT)
-        else -> value.toString()
-    }
+    private fun temporalText(value: Any): String =
+        when (value) {
+            is OffsetTime -> value.toLocalTime().format(TIME_TEXT) + value.offset.id.replace("Z", "+00")
+            is LocalTime -> value.format(TIME_TEXT)
+            is OffsetDateTime ->
+                value.toLocalDate().toString() +
+                    " " +
+                    value.toLocalTime().format(TIME_TEXT) +
+                    value.offset.id.replace("Z", "+00")
+            is LocalDateTime -> value.toLocalDate().toString() + " " + value.toLocalTime().format(TIME_TEXT)
+            else -> value.toString()
+        }
 
     override fun close() {
         try { catalog?.close() }
@@ -161,15 +194,35 @@ internal class Spec11InlineCorpusMirror(
     }
 
     companion object {
-        private val SCALAR_SQL = mapOf("int8" to "TINYINT", "int16" to "SMALLINT", "int32" to "INTEGER", "int64" to "BIGINT",
-            "uint8" to "UTINYINT", "float64" to "DOUBLE", "boolean" to "BOOLEAN", "varchar" to "VARCHAR", "blob" to "BLOB",
-            "json" to "JSON", "null" to "\"NULL\"", "date" to "DATE", "time" to "TIME", "time_ns" to "TIME_NS",
-            "timetz" to "TIME WITH TIME ZONE", "timestamp" to "TIMESTAMP", "timestamptz" to "TIMESTAMP WITH TIME ZONE",
-            "timestamptz_ns" to "TIMESTAMPTZ_NS", "interval" to "INTERVAL")
+        private val SCALAR_SQL =
+            mapOf(
+                "int8" to "TINYINT",
+                "int16" to "SMALLINT",
+                "int32" to "INTEGER",
+                "int64" to "BIGINT",
+                "uint8" to "UTINYINT",
+                "float64" to "DOUBLE",
+                "boolean" to "BOOLEAN",
+                "varchar" to "VARCHAR",
+                "blob" to "BLOB",
+                "json" to "JSON",
+                "null" to "\"NULL\"",
+                "date" to "DATE",
+                "time" to "TIME",
+                "time_ns" to "TIME_NS",
+                "timetz" to "TIME WITH TIME ZONE",
+                "timestamp" to "TIMESTAMP",
+                "timestamptz" to "TIMESTAMP WITH TIME ZONE",
+                "timestamptz_ns" to "TIMESTAMPTZ_NS",
+                "interval" to "INTERVAL",
+            )
         private val TEMPORAL = setOf("date", "time", "time_ns", "timetz", "timestamp", "timestamptz", "timestamptz_ns")
         private val TIME_TEXT: DateTimeFormatter = DateTimeFormatterBuilder().appendPattern("HH:mm:ss")
             .appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true).toFormatter()
     }
 }
 
-internal data class Spec11MirrorBackend(val expectedRoute: String, val configuration: (OracleAttachment) -> DucklakeCatalogConfig)
+internal data class Spec11MirrorBackend(
+    val expectedRoute: String,
+    val configuration: (OracleAttachment) -> DucklakeCatalogConfig,
+)

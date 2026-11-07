@@ -23,21 +23,7 @@ import org.junit.jupiter.api.Test
 import java.sql.Connection
 import java.sql.DriverManager
 
-/**
- * `analyzeTable` — the catalog half of the connector's `ANALYZE`. DuckLake maintains the cached
- * table-level aggregates (`ducklake_table_stats` + `ducklake_table_column_stats`) incrementally
- * on every write, and incremental maintenance only ever *widens* min/max, so the cached values
- * can drift loose (or simply wrong) over a table's lifetime. `analyzeTable` recomputes them from
- * ground truth: gross `record_count` from the active data files, `file_size_bytes` and the per-column
- * aggregates from the authoritative per-file stats of the currently-active data files.
- *
- * This pins the recompute by deliberately CORRUPTING the cached aggregates and asserting the call
- * restores them — while preserving `next_row_id` (the row-id allocator high-water mark, which
- * ANALYZE must never reset).
- *
- * The seeded `simple_table` holds 5 rows in a single data file: id INTEGER 1..5, price DOUBLE
- * 19.99..59.99, created_date DATE 2024-01-05..2024-03-10.
- */
+/** ANALYZE repairs deliberately corrupted cached statistics without resetting the row-ID allocator. */
 class TestJdbcDucklakeCatalogAnalyze {
     companion object {
         private lateinit var server: TestingDucklakePostgreSqlCatalogServer
@@ -69,7 +55,7 @@ class TestJdbcDucklakeCatalogAnalyze {
 
             val stats = cat.getTableStats(tableId)!!
             assertThat(stats.recordCount).isEqualTo(5L)
-            // Capture the truth so we can corrupt the cache and assert the recompute matches.
+
             baselineFileSizeBytes = stats.fileSizeBytes
             baselineNextRowId = nextRowId()
         }
@@ -105,15 +91,10 @@ class TestJdbcDucklakeCatalogAnalyze {
         val tabcolst = DUCKLAKE_TABLE_COLUMN_STATS.`as`("tabcolst")
         val sentinelNextRowId = 4242L
 
-        // 1. Corrupt the cached aggregates: a wrong record_count + file_size_bytes, a wrong
-        //    next_row_id sentinel (must survive), an out-of-range min/max + bogus contains_null on
-        //    `id`, and a fully MISSING row for `price` (deleted) to force re-insertion.
         corruptCachedStats(sentinelNextRowId)
 
-        // 2. Recompute from ground truth (5 rows in the active data files, none deleted).
         catalog!!.analyzeTable(tableId)
 
-        // 3a. Table stats: record_count + file_size_bytes recomputed, next_row_id PRESERVED.
         val repaired = catalog!!.getTableStats(tableId)!!
         assertThat(repaired.recordCount).`as`("record_count = gross rows of the active data files").isEqualTo(5L)
         assertThat(repaired.fileSizeBytes)
@@ -130,7 +111,6 @@ class TestJdbcDucklakeCatalogAnalyze {
                 .isEqualTo(sentinelNextRowId)
         }
 
-        // 3b. Column stats: id's out-of-range bounds tightened back to truth, contains_null cleared.
         openConnection().use { conn ->
             val dsl = CatalogTestSupport.dsl(conn)
             val idRow = dsl.select(tabcolst.MIN_VALUE, tabcolst.MAX_VALUE, tabcolst.CONTAINS_NULL)
@@ -144,7 +124,6 @@ class TestJdbcDucklakeCatalogAnalyze {
                 .`as`("contains_null rebuilt from per-file truth (id has no NULLs)")
                 .isFalse()
 
-            // 3c. The deleted `price` row was re-inserted from per-file stats.
             val priceRow = dsl.select(tabcolst.MIN_VALUE, tabcolst.MAX_VALUE)
                 .from(tabcolst)
                 .where(tabcolst.TABLE_ID.eq(tableId))

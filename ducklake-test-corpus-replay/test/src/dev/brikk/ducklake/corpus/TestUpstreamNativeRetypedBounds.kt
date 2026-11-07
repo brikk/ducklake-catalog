@@ -15,19 +15,38 @@ class TestUpstreamNativeRetypedBounds {
         val reports = Files.createDirectories(Path.of(System.getProperty("ducklake.nativeGate.reports")))
         val output = reports.resolve("v10_retyped_bounds.test.log")
         val java = Path.of(System.getProperty("java.home"), "bin", "java")
-        val child = ProcessBuilder(java.toString(), "-Xmx1g", "-XX:-CreateCoredumpOnCrash",
-            "-XX:ErrorFile=$reports/hs_err_pid%p.log", "-cp", System.getProperty("ducklake.nativeGate.classpath"),
-            "dev.brikk.ducklake.corpus.UpstreamR04NativeWorker", System.getProperty("ducklake.read.fixtures"), temp.toString())
-            .directory(temp.toFile()).redirectErrorStream(true).redirectOutput(output.toFile()).start()
+        val child =
+            ProcessBuilder(
+                    java.toString(),
+                    "-Xmx1g",
+                    "-XX:-CreateCoredumpOnCrash",
+                    "-XX:ErrorFile=$reports/hs_err_pid%p.log",
+                    "-cp",
+                    System.getProperty("ducklake.nativeGate.classpath"),
+                    "dev.brikk.ducklake.corpus.UpstreamR04NativeWorker",
+                    System.getProperty("ducklake.read.fixtures"),
+                    temp.toString(),
+                )
+                .directory(temp.toFile())
+                .redirectErrorStream(true)
+                .redirectOutput(output.toFile())
+                .start()
         try {
             check(child.waitFor(120, TimeUnit.SECONDS)) { "Strict R04 native worker timed out" }
-            assertThat(child.exitValue()).withFailMessage {
-                "R04 STRICT NATIVE FAILURE (exit ${child.exitValue()}):\n${Files.readString(output).take(24000)}\nFull output: $output"
-            }.isZero()
-        }
-        finally {
-            if (child.isAlive) { child.destroyForcibly(); check(child.waitFor(5, TimeUnit.SECONDS)) }
-            Files.walk(temp).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } }
+            assertThat(child.exitValue())
+                .withFailMessage {
+                    ("R04 STRICT NATIVE FAILURE (exit ${child.exitValue()}):\n" +
+                        "${Files.readString(output).take(24000)}\nFull output: $output")
+                }
+                .isZero()
+        } finally {
+            if (child.isAlive) {
+                child.destroyForcibly()
+                check(child.waitFor(5, TimeUnit.SECONDS))
+            }
+            Files.walk(temp).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
         }
     }
 }

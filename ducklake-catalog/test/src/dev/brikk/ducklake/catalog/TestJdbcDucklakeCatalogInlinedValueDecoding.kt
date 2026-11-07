@@ -30,7 +30,7 @@ import java.time.ZoneOffset
 import java.util.UUID
 
 /**
- * [DucklakeCatalog.readInlinedDataDecoded] / [InlinedValues] (dev-docs/archive/TODO-rectify-from-eval.md R-D4): one
+ * [DucklakeCatalog.readInlinedDataDecoded] / [InlinedValues]: one
  * row of every inlinable DuckLake type written by DuckDB into a PostgreSQL-backed catalog — where
  * upstream stores text as BYTEA, temporals / wide integers / nested values as DuckDB text and
  * narrows small integers — decodes to the same canonical Java values the DuckDB-file backend
@@ -46,13 +46,17 @@ class TestJdbcDucklakeCatalogInlinedValueDecoding {
             ts TIMESTAMP, tss TIMESTAMP_S, tsms TIMESTAMP_MS, tsns TIMESTAMP_NS, tstz TIMESTAMPTZ, iv INTERVAL,
             st STRUCT(a INTEGER, b VARCHAR, mid STRUCT(x DATE)), li INTEGER[], mp MAP(VARCHAR, INTEGER),
             ls VARCHAR[], js JSON, nulls INTEGER)"""
-        private const val INSERT = """INSERT INTO %s.test_schema.alltypes VALUES (
+        private const val TIMESTAMP_VALUES =
+            "TIMESTAMP '2024-02-29 12:34:56.123456', TIMESTAMP_S '2024-02-29 12:34:56', " +
+                "TIMESTAMP_MS '2024-02-29 12:34:56.123',"
+        private const val INSERT =
+            """INSERT INTO %s.test_schema.alltypes VALUES (
             true, -8, -16, -32, -64, 170141183460469231731687303715884105727,
             255, 65535, 4294967295, 18446744073709551615, 340282366920938463463374607431768211455,
             1.5, 2.25, 12345.678, 1234567890123456789012345678.0123456789,
             'héllo ''q'' [x, y] {z}', '\x00\x01\xFF'::BLOB, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', DATE '2024-02-29',
             TIME '12:34:56.123456', TIMETZ '12:34:56.123456+02',
-            TIMESTAMP '2024-02-29 12:34:56.123456', TIMESTAMP_S '2024-02-29 12:34:56', TIMESTAMP_MS '2024-02-29 12:34:56.123',
+            $TIMESTAMP_VALUES
             TIMESTAMP_NS '2024-02-29 12:34:56.123456789', TIMESTAMPTZ '2024-02-29 12:34:56.123456+02',
             INTERVAL '1 year 2 months 3 days 04:05:06.007',
             {'a': 1, 'b': 'x, y', 'mid': {'x': DATE '2000-01-02'}}, [1, 2, NULL], MAP {'k1': 1, 'k2': NULL},
@@ -138,23 +142,24 @@ class TestJdbcDucklakeCatalogInlinedValueDecoding {
         assertThat(row["f32"]).isEqualTo(1.5f)
         assertThat(row["f64"]).isEqualTo(2.25)
         assertThat((row["dec"] as BigDecimal).compareTo(BigDecimal("12345.678"))).isZero()
-        assertThat((row["dec38"] as BigDecimal).compareTo(BigDecimal("1234567890123456789012345678.0123456789"))).isZero()
+        assertThat((row["dec38"] as BigDecimal).compareTo(BigDecimal("1234567890123456789012345678.0123456789")))
+            .isZero()
         assertThat(row["s"]).isEqualTo("héllo 'q' [x, y] {z}")
         assertThat(row["bl"] as ByteArray).containsExactly(0, 1, 0xFF.toByte())
         assertThat(row["u"]).isEqualTo(UUID.fromString("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"))
         assertThat(row["d"]).isEqualTo(LocalDate.of(2024, 2, 29))
         assertThat(row["t"]).`as`("time keeps microseconds").isEqualTo(LocalTime.of(12, 34, 56, 123_456_000))
         assertThat((row["ttz"] as OffsetTime).withOffsetSameInstant(ZoneOffset.UTC))
-            .`as`("timetz keeps micros and the instant").isEqualTo(OffsetTime.of(10, 34, 56, 123_456_000, ZoneOffset.UTC))
+            .`as`("timetz keeps micros and the instant")
+            .isEqualTo(OffsetTime.of(10, 34, 56, 123_456_000, ZoneOffset.UTC))
         assertThat(row["ts"]).isEqualTo(LocalDateTime.of(2024, 2, 29, 12, 34, 56, 123_456_000))
         assertThat(row["tss"]).isEqualTo(LocalDateTime.of(2024, 2, 29, 12, 34, 56))
         assertThat(row["tsms"]).isEqualTo(LocalDateTime.of(2024, 2, 29, 12, 34, 56, 123_000_000))
         assertThat(row["tsns"]).isEqualTo(LocalDateTime.of(2024, 2, 29, 12, 34, 56, 123_456_789))
         assertThat(row["tstz"]).isEqualTo(OffsetDateTime.of(2024, 2, 29, 10, 34, 56, 123_456_000, ZoneOffset.UTC))
         assertThat(row["iv"]).isEqualTo(DucklakeInterval(14, 3, 4 * 3_600_000_000L + 5 * 60_000_000L + 6_007_000L))
-        assertThat(row["st"]).isEqualTo(
-            linkedMapOf("a" to 1, "b" to "x, y", "mid" to linkedMapOf("x" to LocalDate.of(2000, 1, 2))),
-        )
+        assertThat(row["st"])
+            .isEqualTo(linkedMapOf("a" to 1, "b" to "x, y", "mid" to linkedMapOf("x" to LocalDate.of(2000, 1, 2))))
         assertThat(row["li"]).isEqualTo(listOf(1, 2, null))
         assertThat(row["mp"]).isEqualTo(linkedMapOf("k1" to 1, "k2" to null))
         assertThat(row["ls"]).isEqualTo(listOf("plain", "it's", "", null, "a,b", "sp ace", "NULL"))
@@ -182,10 +187,13 @@ class TestJdbcDucklakeCatalogInlinedValueDecoding {
         val cols = pgCatalog.getTableColumns(table.tableId, snapshot)
         val sv = pgCatalog.getInlinedDataInfos(table.tableId, snapshot).single().schemaVersion
         val raw = pgCatalog.readInlinedData(table.tableId, sv, snapshot, cols).single()
-        assertThat(raw[cols.indexOfFirst { it.columnName == "s" }]).`as`("raw form is the backend's (BYTEA)").isInstanceOf(ByteArray::class.java)
+        assertThat(raw[cols.indexOfFirst { it.columnName == "s" }])
+            .`as`("raw form is the backend's (BYTEA)")
+            .isInstanceOf(ByteArray::class.java)
         assertThat(raw[cols.indexOfFirst { it.columnName == "d" }]).isInstanceOf(String::class.java)
 
-        val changes = pgCatalog.getInlinedChangesBetweenDecoded(table.tableId, sv, snapshot, snapshot, cols.map { it.columnId })
+        val changes =
+            pgCatalog.getInlinedChangesBetweenDecoded(table.tableId, sv, snapshot, snapshot, cols.map { it.columnId })
         assertThat(changes).hasSize(1)
         assertCanonical(cols.indices.associate { cols[it].columnName to changes.single().values[it] })
     }

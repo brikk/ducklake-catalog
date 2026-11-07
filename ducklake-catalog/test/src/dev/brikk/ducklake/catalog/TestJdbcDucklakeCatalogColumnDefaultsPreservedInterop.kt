@@ -23,8 +23,8 @@ import java.sql.DriverManager
 /**
  * `renameColumn` / `setColumnType` / `setFieldType` replace a `ducklake_column` row with a new
  * version. Every other attribute must carry over — above all `initial_default` and `default_value`
- * (dev-docs/archive/TODO-rectify-from-eval.md W-B6): `initial_default` is what readers substitute for the column in
- * files written BEFORE an `ADD COLUMN ... DEFAULT x`, so discarding it changes the values DuckDB
+ *: `initial_default` is what readers substitute for the column in
+ * files written BEFORE an `ADD COLUMN... DEFAULT x`, so discarding it changes the values DuckDB
  * returns for old rows.
  *
  * Oracle: DuckDB adds the defaulted column itself, the library renames / retypes it, DuckDB reads.
@@ -60,14 +60,13 @@ class TestJdbcDucklakeCatalogColumnDefaultsPreservedInterop {
     private fun <T> withDuckDb(block: (Connection) -> T): T =
         NativeDucklake(isolated.duckDbAttachUri, isolated.dataDir.toAbsolutePath()).withConnection(block = block)
 
-    private fun duckDbValues(sql: String): List<Long?> =
-        withDuckDb { c ->
-            c.createStatement().use { st ->
-                st.executeQuery(sql).use { rs ->
-                    generateSequence { if (rs.next()) rs.getObject(1)?.let { (it as Number).toLong() } else null }.toList()
-                }
+    private fun duckDbValues(sql: String): List<Long?> = withDuckDb { c ->
+        c.createStatement().use { st ->
+            st.executeQuery(sql).use { rs ->
+                generateSequence { if (rs.next()) rs.getObject(1)?.let { (it as Number).toLong() } else null }.toList()
             }
         }
+    }
 
     private data class RawColumn(
         val name: String,
@@ -82,15 +81,22 @@ class TestJdbcDucklakeCatalogColumnDefaultsPreservedInterop {
         DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { c ->
             c.createStatement().use { st ->
                 st.executeQuery(
-                    "SELECT column_name, column_type, initial_default, default_value, default_value_type, parent_column " +
-                        "FROM ducklake_column WHERE table_id = $tableId AND column_id = $columnId AND end_snapshot IS NULL",
-                ).use { rs ->
-                    check(rs.next()) { "no active row for column $columnId" }
-                    RawColumn(
-                        rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5),
-                        rs.getObject(6)?.let { (it as Number).toLong() },
+                        ("SELECT column_name, column_type, initial_default, default_value, " +
+                            "default_value_type, parent_column ") +
+                            ("FROM ducklake_column WHERE table_id = $tableId AND column_id = $columnId AND " +
+                                "end_snapshot IS NULL")
                     )
-                }
+                    .use { rs ->
+                        check(rs.next()) { "no active row for column $columnId" }
+                        RawColumn(
+                            rs.getString(1),
+                            rs.getString(2),
+                            rs.getString(3),
+                            rs.getString(4),
+                            rs.getString(5),
+                            rs.getObject(6)?.let { (it as Number).toLong() },
+                        )
+                    }
             }
         }
 
@@ -100,7 +106,10 @@ class TestJdbcDucklakeCatalogColumnDefaultsPreservedInterop {
             c.createStatement().use { st ->
                 st.execute("CREATE TABLE lake.test_schema.defaults (id INTEGER)")
                 st.execute("INSERT INTO lake.test_schema.defaults VALUES (1), (2), (3)")
-                st.execute("CALL ducklake_flush_inlined_data('lake', schema_name => 'test_schema', table_name => 'defaults')")
+                st.execute(
+                    ("CALL ducklake_flush_inlined_data('lake', schema_name => 'test_schema', " +
+                        "table_name => 'defaults')")
+                )
                 // Existing rows have no physical value for c; readers substitute initial_default.
                 st.execute("ALTER TABLE lake.test_schema.defaults ADD COLUMN c INTEGER DEFAULT 42")
             }
@@ -128,15 +137,18 @@ class TestJdbcDucklakeCatalogColumnDefaultsPreservedInterop {
         assertThat(afterRetype.type).isEqualTo("int64")
         assertThat(afterRetype.initialDefault).`as`("initial_default survives retype").isEqualTo("42")
         assertThat(afterRetype.defaultValue).isEqualTo("42")
-        assertThat(duckDbValues("SELECT c_renamed FROM lake.test_schema.defaults ORDER BY id")).containsExactly(42L, 42L, 42L)
+        assertThat(duckDbValues("SELECT c_renamed FROM lake.test_schema.defaults ORDER BY id"))
+            .containsExactly(42L, 42L, 42L)
 
         // And a DuckDB INSERT that omits the column still gets default_value.
-        withDuckDb { c -> c.createStatement().use { st -> st.execute("INSERT INTO lake.test_schema.defaults (id) VALUES (4)") } }
+        withDuckDb { c ->
+            c.createStatement().use { st -> st.execute("INSERT INTO lake.test_schema.defaults (id) VALUES (4)") }
+        }
         assertThat(duckDbValues("SELECT c_renamed FROM lake.test_schema.defaults WHERE id = 4")).containsExactly(42L)
 
-        // Time travel to before the rename still sees the old name.
         snapshot = catalog.currentSnapshotId
-        assertThat(catalog.getTableColumns(table.tableId, snapshot - 3).map { it.columnName }).containsExactly("id", "c")
+        assertThat(catalog.getTableColumns(table.tableId, snapshot - 3).map { it.columnName })
+            .containsExactly("id", "c")
     }
 
     @Test
@@ -145,7 +157,10 @@ class TestJdbcDucklakeCatalogColumnDefaultsPreservedInterop {
             c.createStatement().use { st ->
                 st.execute("CREATE TABLE lake.test_schema.nested_defaults (id INTEGER, s STRUCT(a INTEGER, b VARCHAR))")
                 st.execute("INSERT INTO lake.test_schema.nested_defaults VALUES (1, {'a': 7, 'b': 'x'})")
-                st.execute("CALL ducklake_flush_inlined_data('lake', schema_name => 'test_schema', table_name => 'nested_defaults')")
+                st.execute(
+                    ("CALL ducklake_flush_inlined_data('lake', schema_name => 'test_schema', " +
+                        "table_name => 'nested_defaults')")
+                )
             }
         }
         val snapshot = catalog.currentSnapshotId
@@ -163,7 +178,12 @@ class TestJdbcDucklakeCatalogColumnDefaultsPreservedInterop {
         assertThat(afterA.defaultValue).isEqualTo(beforeA.defaultValue)
         assertThat(afterA.defaultType).isEqualTo(beforeA.defaultType)
         assertThat(duckDbValues("SELECT s.a FROM lake.test_schema.nested_defaults")).containsExactly(7L)
-        assertThat(catalog.getTableColumns(table.tableId, catalog.currentSnapshotId).single { it.columnName == "s" }.columnType)
+        assertThat(
+                catalog
+                    .getTableColumns(table.tableId, catalog.currentSnapshotId)
+                    .single { it.columnName == "s" }
+                    .columnType
+            )
             .isEqualTo("struct<a:int64,b:varchar>")
     }
 }

@@ -42,7 +42,10 @@ class TestConcurrentInsertDifferentTables {
         fun setUpClass() {
             server = TestingDucklakePostgreSqlCatalogServer()
             val isolated =
-                JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "concurrent-insert-different-tables")
+                JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(
+                    server,
+                    "concurrent-insert-different-tables",
+                )
 
             val config = isolated.config(5)
             catalog = JdbcDucklakeCatalog(config)
@@ -50,19 +53,25 @@ class TestConcurrentInsertDifferentTables {
             val snapshotId = catalog.currentSnapshotId
             val simpleTable = catalog.getTable("test_schema", "simple_table", snapshotId)!!
             simpleTableId = simpleTable.tableId
-            simpleIdColumnId = catalog.getTableColumns(simpleTableId, snapshotId).stream()
-                .filter { c -> c.columnName == "id" }
-                .findFirst()
-                .orElseThrow()
-                .columnId
+            simpleIdColumnId =
+                catalog
+                    .getTableColumns(simpleTableId, snapshotId)
+                    .stream()
+                    .filter { c -> c.columnName == "id" }
+                    .findFirst()
+                    .orElseThrow()
+                    .columnId
 
             val partitionedTable = catalog.getTable("test_schema", "partitioned_table", snapshotId)!!
             partitionedTableId = partitionedTable.tableId
-            partitionedIdColumnId = catalog.getTableColumns(partitionedTableId, snapshotId).stream()
-                .filter { c -> c.columnName == "id" }
-                .findFirst()
-                .orElseThrow()
-                .columnId
+            partitionedIdColumnId =
+                catalog
+                    .getTableColumns(partitionedTableId, snapshotId)
+                    .stream()
+                    .filter { c -> c.columnName == "id" }
+                    .findFirst()
+                    .orElseThrow()
+                    .columnId
         }
 
         @AfterAll
@@ -80,17 +89,17 @@ class TestConcurrentInsertDifferentTables {
             val idStats = DucklakeFileColumnStats(
                 columnId,
                 32L,
-                /* valueCount */ 10L,
-                /* nullCount */ 0L,
+                 10L,
+                 0L,
                 minId.toString(),
                 maxId.toString(),
-                /* containsNan */ false,
+                 false,
             )
             return DucklakeWriteFragment(
                 path,
-                /* fileSizeBytes */ 1024L,
-                /* footerSize */ 64L,
-                /* recordCount */ 10L,
+                 1024L,
+                 64L,
+                 10L,
                 listOf(idStats),
             )
         }
@@ -146,7 +155,6 @@ class TestConcurrentInsertDifferentTables {
             .extracting(java.util.function.Function<DucklakeDataFile, String> { it.path })
             .contains(loserFragment.path)
 
-        // Cross-talk negative checks: winner's file must NOT appear on the loser's table and vice versa.
         assertThat(simpleFiles)
             .extracting(java.util.function.Function<DucklakeDataFile, String> { it.path })
             .doesNotContain(loserFragment.path)

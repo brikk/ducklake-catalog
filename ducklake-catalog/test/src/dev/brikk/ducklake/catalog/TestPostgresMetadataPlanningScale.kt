@@ -40,24 +40,43 @@ class TestPostgresMetadataPlanningScale {
     fun seed(@TempDir directory: Path) {
         root = directory
         server = TestingDucklakePostgreSqlCatalogServer()
-        NativeDucklake(server.getDuckDbAttachUri(), directory.resolve("data"), version = "1.0").withConnection { }
+        NativeDucklake(server.getDuckDbAttachUri(), directory.resolve("data"), version = "1.0").withConnection {}
         DriverManager.getConnection(server.getJdbcUrl(), server.getUser(), server.getPassword()).use { conn ->
             conn.createStatement().use { st ->
                 // Synthetic metadata only: no physical files, writers, GC or destructive filesystem operations.
-                st.execute("INSERT INTO ducklake_snapshot (snapshot_id,schema_version,next_catalog_id,next_file_id) " +
-                    "SELECT i,i,50000,200001 FROM generate_series(1,10) AS g(i)")
-                st.execute("INSERT INTO ducklake_table (table_id,schema_id,table_name,begin_snapshot,end_snapshot,path,path_is_relative) " +
-                    "SELECT t,0,'t_'||t,v,CASE WHEN v<9 THEN v+1 ELSE NULL END,'t_'||t||'/',true " +
-                    "FROM generate_series(1,5000) AS a(t) CROSS JOIN generate_series(0,9) AS b(v)")
-                st.execute("INSERT INTO ducklake_column (column_id,table_id,begin_snapshot,column_order,column_name,column_type,nulls_allowed) " +
-                    "SELECT t*8+c,t,0,c,'c_'||c,'int64',true FROM generate_series(1,5000) AS a(t) CROSS JOIN generate_series(1,8) AS b(c)")
-                st.execute("INSERT INTO ducklake_data_file (data_file_id,table_id,begin_snapshot,path,path_is_relative,file_format,record_count) " +
-                    "SELECT i,(i-1)/40+1,0,'file_'||i||'.parquet',true,'parquet',1 FROM generate_series(1,200000) AS g(i)")
-                st.execute("INSERT INTO ducklake_file_column_stats " +
-                    "(data_file_id,table_id,column_id,column_size_bytes,value_count,null_count,min_value,max_value,contains_nan) " +
-                    "SELECT i,(i-1)/40+1,((i-1)/40+1)*8+c,8,1,0,'10','10',false " +
-                    "FROM generate_series(1,200000) AS a(i) CROSS JOIN generate_series(1,8) AS b(c)")
-                st.execute("ANALYZE") // PostgreSQL planner statistics, NOT catalog ANALYZE publication (C05).
+                st.execute(
+                    "INSERT INTO ducklake_snapshot (snapshot_id,schema_version,next_catalog_id,next_file_id) " +
+                        "SELECT i,i,50000,200001 FROM generate_series(1,10) AS g(i)"
+                )
+                st.execute(
+                    ("INSERT INTO ducklake_table " +
+                        "(table_id,schema_id,table_name,begin_snapshot,end_snapshot,path," +
+                        "path_is_relative) ") +
+                        "SELECT t,0,'t_'||t,v,CASE WHEN v<9 THEN v+1 ELSE NULL END,'t_'||t||'/',true " +
+                        "FROM generate_series(1,5000) AS a(t) CROSS JOIN generate_series(0,9) AS b(v)"
+                )
+                st.execute(
+                    ("INSERT INTO ducklake_column " +
+                        "(column_id,table_id,begin_snapshot,column_order,column_name,column_type," +
+                        "nulls_allowed) ") +
+                        ("SELECT t*8+c,t,0,c,'c_'||c,'int64',true FROM generate_series(1,5000) AS " +
+                            "a(t) CROSS JOIN generate_series(1,8) AS b(c)")
+                )
+                st.execute(
+                    ("INSERT INTO ducklake_data_file " +
+                        "(data_file_id,table_id,begin_snapshot,path,path_is_relative,file_format," +
+                        "record_count) ") +
+                        ("SELECT i,(i-1)/40+1,0,'file_'||i||'.parquet',true,'parquet',1 FROM " +
+                            "generate_series(1,200000) AS g(i)")
+                )
+                st.execute(
+                    "INSERT INTO ducklake_file_column_stats " +
+                        ("(data_file_id,table_id,column_id,column_size_bytes,value_count," +
+                            "null_count,min_value,max_value,contains_nan) ") +
+                        "SELECT i,(i-1)/40+1,((i-1)/40+1)*8+c,8,1,0,'10','10',false " +
+                        "FROM generate_series(1,200000) AS a(i) CROSS JOIN generate_series(1,8) AS b(c)"
+                )
+                st.execute("ANALYZE") // PostgreSQL planner statistics, NOT catalog ANALYZE publication.
             }
         }
     }
@@ -71,13 +90,14 @@ class TestPostgresMetadataPlanningScale {
     private fun exercise(mode: String) {
         val base = server.getJdbcUrl()
         val url = base + (if ('?' in base) "&" else "?") + "options=-c%20plan_cache_mode%3D$mode&prepareThreshold=1"
-        val config = DucklakeCatalogConfig().apply {
-            catalogDatabaseUrl = url
-            catalogDatabaseUser = server.getUser()
-            catalogDatabasePassword = server.getPassword()
-            dataPath = root.resolve("data").toString()
-            maxCatalogConnections = 1
-        }
+        val config =
+            DucklakeCatalogConfig().apply {
+                catalogDatabaseUrl = url
+                catalogDatabaseUser = server.getUser()
+                catalogDatabasePassword = server.getPassword()
+                dataPath = root.resolve("data").toString()
+                maxCatalogConnections = 1
+            }
         JdbcDucklakeCatalog(config).use { catalog ->
             DriverManager.getConnection(url, server.getUser(), server.getPassword()).use { conn ->
                 val ctx = catalog.forConnection(conn)
@@ -101,7 +121,9 @@ class TestPostgresMetadataPlanningScale {
                 }
                 val statisticsPlan = explain(conn, catalog.fileColumnStatisticsQuery(ctx, 20, 10), "statistics", mode)
                 assertThat(maxLoops(filePlan)).isLessThanOrEqualTo(940.0)
-                assertThat(maxLoops(tablePlan)).`as`("latest-parent lookup must not repeat for every historical row").isLessThanOrEqualTo(24.0)
+                assertThat(maxLoops(tablePlan))
+                    .`as`("latest-parent lookup must not repeat for every historical row")
+                    .isLessThanOrEqualTo(24.0)
                 assertThat(maxLoops(schemaPlan)).isLessThanOrEqualTo(1.0)
                 assertThat(statisticsPlan["Plan"]["Actual Rows"].asInt()).isEqualTo(320)
                 assertThat(maxLoops(statisticsPlan)).isLessThanOrEqualTo(320.0)
@@ -126,13 +148,16 @@ class TestPostgresMetadataPlanningScale {
                     result = ObjectMapper().readTree(rs.getString(1))[0]
                 }
             }
-            st.executeQuery("SELECT custom_plans,generic_plans FROM pg_prepared_statements WHERE name='$name'").use { rs ->
-                assertThat(rs.next()).isTrue()
-                assertThat(rs.getLong(if (mode == "force_custom_plan") 1 else 2)).isEqualTo(6L)
-            }
+            st.executeQuery(("SELECT custom_plans,generic_plans FROM pg_prepared_statements WHERE " + "name='$name'"))
+                .use { rs ->
+                    assertThat(rs.next()).isTrue()
+                    assertThat(rs.getLong(if (mode == "force_custom_plan") 1 else 2)).isEqualTo(6L)
+                }
             val plan = requireNotNull(result)
-            println("PG_SCALE mode=$mode query=$label execution_ms=${plan["Execution Time"].asDouble()} " +
-                "rows=${plan["Plan"]["Actual Rows"].asInt()} max_loops=${maxLoops(plan)}")
+            println(
+                "PG_SCALE mode=$mode query=$label execution_ms=${plan["Execution Time"].asDouble()} " +
+                    "rows=${plan["Plan"]["Actual Rows"].asInt()} max_loops=${maxLoops(plan)}"
+            )
             st.execute("DEALLOCATE $name")
             return plan
         }

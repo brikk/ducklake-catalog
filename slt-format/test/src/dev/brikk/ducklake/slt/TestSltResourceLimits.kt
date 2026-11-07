@@ -29,11 +29,18 @@ internal class TestSltResourceLimits {
         refusal("loop i ${Long.MIN_VALUE} ${Long.MAX_VALUE}\n\nendloop\n", "loop values")
     }
 
-    @Test fun exactRangeBoundaryAndDescendingEmptyRangesRemainValid() {
-        val file = parse("loop i 0 ${SltLimits.MAX_LOOP_VALUES}\n\nendloop\n\n" +
-            "loop j 5 -5\n\nstatement ok\nSELECT 1\n\nendloop\n")
+    @Test
+    fun exactRangeBoundaryAndDescendingEmptyRangesRemainValid() {
+        val file =
+            parse(
+                "loop i 0 ${SltLimits.MAX_LOOP_VALUES}\n\nendloop\n\n" +
+                    "loop j 5 -5\n\nstatement ok\nSELECT 1\n\nendloop\n"
+            )
         assertThat(file.records).hasSize(2).allMatch { it is SltLoop }
-        assertThat((file.records[0] as SltLoop).values).hasSize(SltLimits.MAX_LOOP_VALUES).startsWith("0").endsWith("9999")
+        assertThat((file.records[0] as SltLoop).values)
+            .hasSize(SltLimits.MAX_LOOP_VALUES)
+            .startsWith("0")
+            .endsWith("9999")
         assertThat((file.records[1] as SltLoop).values).isEmpty()
         assertThat(SltExpander.expand(file, "duckdb")).isEmpty()
     }
@@ -88,12 +95,15 @@ internal class TestSltResourceLimits {
             .isInstanceOf(SltLimitExceeded::class.java).hasMessageContaining("nesting")
     }
 
-    @Test fun publicAstCannotBypassValueOrProductLimits() {
-        for (loop in listOf(
-            SltLoop(1, "i", List(SltLimits.MAX_LOOP_VALUES + 1) { "0" }, emptyList()),
-            SltLoop(1, "i", List(1000) { "0" }, listOf(SltLoop(2, "j", List(1000) { "0" }, emptyList()))),
-        )) {
-            assertThatThrownBy { SltExpander.expand(ast(listOf(loop)), "duckdb") }.isInstanceOf(SltLimitExceeded::class.java)
+    @Test
+    fun publicAstCannotBypassValueOrProductLimits() {
+        for (loop in
+            listOf(
+                SltLoop(1, "i", List(SltLimits.MAX_LOOP_VALUES + 1) { "0" }, emptyList()),
+                SltLoop(1, "i", List(1000) { "0" }, listOf(SltLoop(2, "j", List(1000) { "0" }, emptyList()))),
+            )) {
+            assertThatThrownBy { SltExpander.expand(ast(listOf(loop)), "duckdb") }
+                .isInstanceOf(SltLimitExceeded::class.java)
         }
     }
 
@@ -132,9 +142,13 @@ internal class TestSltResourceLimits {
             .isInstanceOf(SltLimitExceeded::class.java).hasMessageContaining("scan characters")
     }
 
-    @Test fun oversizedExternalEnvironmentIsRejectedBeforeCopyingIt() {
-        assertThatThrownBy { SltExpander.expand(ast(listOf(sql)), "duckdb", mapOf("X" to "x".repeat(SltLimits.MAX_SOURCE_CHARS + 1))) }
-            .isInstanceOf(SltLimitExceeded::class.java).hasMessageContaining("environment characters")
+    @Test
+    fun oversizedExternalEnvironmentIsRejectedBeforeCopyingIt() {
+        assertThatThrownBy {
+                SltExpander.expand(ast(listOf(sql)), "duckdb", mapOf("X" to "x".repeat(SltLimits.MAX_SOURCE_CHARS + 1)))
+            }
+            .isInstanceOf(SltLimitExceeded::class.java)
+            .hasMessageContaining("environment characters")
     }
 
     @Test fun commaSplitsAreBoundedBeforeBuildingHundredsOfThousandsOfParts() {
@@ -150,11 +164,16 @@ internal class TestSltResourceLimits {
             .isInstanceOf(SltLimitExceeded::class.java).hasMessageContaining("expanded visits")
     }
 
-    @Test fun publicAstSourceStringsAndRecordListsCannotBypassParserBudgets() {
+    @Test
+    fun publicAstSourceStringsAndRecordListsCannotBypassParserBudgets() {
         assertThatThrownBy { SltExpander.expand(ast(List(SltLimits.MAX_RECORDS + 1) { sql }), "duckdb") }
-            .isInstanceOf(SltLimitExceeded::class.java).hasMessageContaining("records")
-        assertThatThrownBy { SltExpander.expand(ast(listOf(sql.copy(sql = "x".repeat(SltLimits.MAX_SOURCE_CHARS + 1)))), "duckdb") }
-            .isInstanceOf(SltLimitExceeded::class.java).hasMessageContaining("source characters")
+            .isInstanceOf(SltLimitExceeded::class.java)
+            .hasMessageContaining("records")
+        assertThatThrownBy {
+                SltExpander.expand(ast(listOf(sql.copy(sql = "x".repeat(SltLimits.MAX_SOURCE_CHARS + 1)))), "duckdb")
+            }
+            .isInstanceOf(SltLimitExceeded::class.java)
+            .hasMessageContaining("source characters")
     }
 
     @Test fun eachExpansionGetsAnIndependentBudgetAndOrdinaryUnknownRecordsStayOmitted() {
@@ -168,34 +187,65 @@ internal class TestSltResourceLimits {
         assertThat(SltExpander.expand(file, "duckdb")).singleElement().extracting { it.sql }.isEqualTo("SELECT 1")
     }
 
-    @Test fun interruptedParsingDoesNotKeepWorkingOrTurnCancellationIntoUnsupported() {
+    @Test
+    fun interruptedParsingDoesNotKeepWorkingOrTurnCancellationIntoUnsupported() {
         Thread.currentThread().interrupt()
-        try { assertThatThrownBy { parse("statement ok\nSELECT 1\n\n") }.isInstanceOf(InterruptedException::class.java) }
-        finally { Thread.interrupted() }
-    }
-
-    @Test fun exhaustionWitnessesRunOnlyInSeparatelyBoundedChildren(@TempDir root: Path) {
-        val classpath = listOf(ResourceLimitChild::class.java, SltParser::class.java, Unit::class.java)
-            .map { Path.of(it.protectionDomain.codeSource.location.toURI()).toString() }.distinct()
-            .joinToString(java.io.File.pathSeparator)
-        for (mode in listOf("range", "nesting", "product", "cycle", "expansion")) {
-            val log = root.resolve("$mode.log")
-            val child = ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-Xmx32m", "-Xss256k", "-cp", classpath, ResourceLimitChild::class.java.name, mode)
-                .redirectErrorStream(true).redirectOutput(log.toFile()).start()
-            try {
-                assertThat(child.waitFor(20, TimeUnit.SECONDS)).describedAs("bounded child %s", mode).isTrue()
-                assertThat(child.exitValue()).withFailMessage(Files.readString(log)).isZero()
-                assertThat(Files.readString(log)).contains("SLT resource limit:").doesNotContain("OutOfMemoryError", "StackOverflowError")
-            } finally { if (child.isAlive) { child.destroyForcibly(); child.waitFor(5, TimeUnit.SECONDS) } }
+        try {
+            assertThatThrownBy { parse("statement ok\nSELECT 1\n\n") }.isInstanceOf(InterruptedException::class.java)
+        } finally {
+            Thread.interrupted()
         }
     }
 
-    @Test fun normalTemplatesCommaLoopsAndProvenanceRemainUnchanged() {
-        val file = parse("foreach i,v 1,a 2,b\n\nstatement error\nSELECT '{i}:{v}:{X}'\n----\nerror {X} {i}\n\nendloop\n")
+    @Test
+    fun exhaustionWitnessesRunOnlyInSeparatelyBoundedChildren(@TempDir root: Path) {
+        val classpath =
+            listOf(ResourceLimitChild::class.java, SltParser::class.java, Unit::class.java)
+                .map { Path.of(it.protectionDomain.codeSource.location.toURI()).toString() }
+                .distinct()
+                .joinToString(java.io.File.pathSeparator)
+        for (mode in listOf("range", "nesting", "product", "cycle", "expansion")) {
+            val log = root.resolve("$mode.log")
+            val child =
+                ProcessBuilder(
+                        Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                        "-Xmx32m",
+                        "-Xss256k",
+                        "-cp",
+                        classpath,
+                        ResourceLimitChild::class.java.name,
+                        mode,
+                    )
+                    .redirectErrorStream(true)
+                    .redirectOutput(log.toFile())
+                    .start()
+            try {
+                assertThat(child.waitFor(20, TimeUnit.SECONDS)).describedAs("bounded child %s", mode).isTrue()
+                assertThat(child.exitValue()).withFailMessage(Files.readString(log)).isZero()
+                assertThat(Files.readString(log))
+                    .contains("SLT resource limit:")
+                    .doesNotContain("OutOfMemoryError", "StackOverflowError")
+            } finally {
+                if (child.isAlive) {
+                    child.destroyForcibly()
+                    child.waitFor(5, TimeUnit.SECONDS)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun normalTemplatesCommaLoopsAndProvenanceRemainUnchanged() {
+        val file =
+            parse(
+                ("foreach i,v 1,a 2,b\n\nstatement error\nSELECT '{i}:{v}:{X}'\n----\nerror " + "{X} {i}\n\nendloop\n")
+            )
         val records = SltExpander.expand(file, "duckdb", mapOf("X" to "ok"))
         assertThat(records.map { it.sql }).containsExactly("SELECT '1:a:ok'", "SELECT '2:b:ok'")
         assertThat(records.map { it.expectedError }).containsExactly("error ok {i}", "error ok {i}")
-        assertThat(records).allSatisfy { assertThat(it.file).isEqualTo("limits.test"); assertThat(it.line).isEqualTo(3) }
+        assertThat(records).allSatisfy {
+            assertThat(it.file).isEqualTo("limits.test")
+            assertThat(it.line).isEqualTo(3)
+        }
     }
 }

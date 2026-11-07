@@ -47,21 +47,29 @@ class TestJdbcDucklakeCatalogExpiredConflictHistory {
 
     @Test
     fun expiredAlterStillRejectsTheParkedJvmWriterOnRetry() {
-        catalog.createTable("test_schema", "alter_expiry", listOf(TableColumnSpec.leaf("id", "int32", true)), null, null)
+        catalog.createTable(
+            "test_schema",
+            "alter_expiry",
+            listOf(TableColumnSpec.leaf("id", "int32", true)),
+            null,
+            null,
+        )
         val table = catalog.getTable("test_schema", "alter_expiry", catalog.currentSnapshotId)!!
         var expired = -1L
-        val result = ConcurrentWriterHarness.runWinnerWhileLoserParked(
-            catalog,
-            Runnable {
-                catalog.addColumn(table.tableId, TableColumnSpec.leaf("winner", "int32", true))
-                expired = catalog.currentSnapshotId
-                catalog.createSchema("alter_expiry_marker") // keep the latest snapshot unexpired
-                catalog.expireSnapshots(setOf(expired))
-            },
-            Runnable { catalog.addColumn(table.tableId, TableColumnSpec.leaf("loser", "int32", true)) },
-        )
+        val result =
+            ConcurrentWriterHarness.runWinnerWhileLoserParked(
+                catalog,
+                Runnable {
+                    catalog.addColumn(table.tableId, TableColumnSpec.leaf("winner", "int32", true))
+                    expired = catalog.currentSnapshotId
+                    catalog.createSchema("alter_expiry_marker") // keep the latest snapshot unexpired
+                    catalog.expireSnapshots(setOf(expired))
+                },
+                Runnable { catalog.addColumn(table.tableId, TableColumnSpec.leaf("loser", "int32", true)) },
+            )
 
-        assertThat(result.loserException).isInstanceOf(LogicalConflictException::class.java)
+        assertThat(result.loserException)
+            .isInstanceOf(LogicalConflictException::class.java)
             .hasMessageContaining("altered it")
         assertThat((result.loserException as TransactionConflictException).retryable()).isFalse()
         assertThat(result.loserAttemptCount).isEqualTo(2)
@@ -152,8 +160,10 @@ class TestJdbcDucklakeCatalogExpiredConflictHistory {
             val commitError = runCatching { stale.exec("COMMIT") }.exceptionOrNull()
             val rowsAfterCommit = withDuckDb { it.ids(name) }
             assertThat(rowsAfterCommit).isEqualTo((1..initialRows + 1).map { it.toLong() })
-            assertThat(commitError).`as`("COMMIT must conflict instead of succeeding with rows $rowsAfterCommit unchanged")
-                .isInstanceOf(SQLException::class.java).hasMessageContaining("conflict")
+            assertThat(commitError)
+                .`as`(("COMMIT must conflict instead of succeeding with rows $rowsAfterCommit " + "unchanged"))
+                .isInstanceOf(SQLException::class.java)
+                .hasMessageContaining("conflict")
             assertThat(catalog.currentSnapshotId).isEqualTo(latest)
             assertThat(catalog.getDataFiles(table.tableId, latest).all { it.deleteFilePath == null }).isTrue()
             assertThat(catalog.listSnapshotChanges().map { it.snapshotId }).containsAll(expired)

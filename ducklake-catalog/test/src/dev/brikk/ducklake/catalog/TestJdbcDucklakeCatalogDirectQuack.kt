@@ -140,32 +140,48 @@ class TestJdbcDucklakeCatalogDirectQuack {
         val sourcePath = directory.resolve("source.parquet")
         withNative { connection ->
             connection.createStatement().use { statement ->
-                statement.execute("COPY (SELECT i::INTEGER AS i FROM range(1, 3) t(i)) TO '$sourcePath' " +
-                    "(FORMAT PARQUET, FIELD_IDS {i: $columnId})")
+                statement.execute(
+                    "COPY (SELECT i::INTEGER AS i FROM range(1, 3) t(i)) TO '$sourcePath' " +
+                        "(FORMAT PARQUET, FIELD_IDS {i: $columnId})"
+                )
             }
         }
-        catalog.commitInsert(table.tableId, listOf(DucklakeWriteFragment("source.parquet", Files.size(sourcePath), 0, 2, emptyList())))
+        catalog.commitInsert(
+            table.tableId,
+            listOf(DucklakeWriteFragment("source.parquet", Files.size(sourcePath), 0, 2, emptyList())),
+        )
         val inserted = catalog.currentSnapshotId
         val source = catalog.getDataFiles(table.tableId, inserted).single()
         val deletePath = directory.resolve("delete.parquet")
         withNative { connection ->
             connection.createStatement().use { statement ->
-                statement.execute("COPY (SELECT '$sourcePath'::VARCHAR AS file_path, 0::BIGINT AS pos) " +
-                    "TO '$deletePath' (FORMAT PARQUET)")
+                statement.execute(
+                    "COPY (SELECT '$sourcePath'::VARCHAR AS file_path, 0::BIGINT AS pos) " +
+                        "TO '$deletePath' (FORMAT PARQUET)"
+                )
             }
         }
-        catalog.commitDelete(table.tableId,
-            listOf(DucklakeDeleteFragment(source.dataFileId, "delete.parquet", 1, Files.size(deletePath), 0, 1)), inserted)
+        catalog.commitDelete(
+            table.tableId,
+            listOf(DucklakeDeleteFragment(source.dataFileId, "delete.parquet", 1, Files.size(deletePath), 0, 1)),
+            inserted,
+        )
         assertNativeFileRows(listOf(listOf(2L, 1L)))
         val output = directory.resolve("rewritten.parquet")
         withNative { connection ->
             connection.createStatement().use { statement ->
-                statement.execute("COPY (SELECT 2::INTEGER AS i, 1::BIGINT AS _ducklake_internal_row_id) TO '$output' " +
-                    "(FORMAT PARQUET, FIELD_IDS {i: $columnId, _ducklake_internal_row_id: 2147483540})")
+                statement.execute(
+                    ("COPY (SELECT 2::INTEGER AS i, 1::BIGINT AS _ducklake_internal_row_id) " + "TO '$output' ") +
+                        "(FORMAT PARQUET, FIELD_IDS {i: $columnId, _ducklake_internal_row_id: 2147483540})"
+                )
             }
         }
-        catalog.rewriteDataFiles(table.tableId, setOf(source.dataFileId),
-            listOf(DucklakeWriteFragment("rewritten.parquet", Files.size(output), 0, 1, emptyList())), catalog.currentSnapshotId)
+        catalog.rewriteDataFiles(
+            table.tableId,
+            setOf(source.dataFileId),
+            listOf(DucklakeWriteFragment("rewritten.parquet", Files.size(output), 0, 1, emptyList())),
+            catalog.currentSnapshotId,
+        )
         assertThat(catalog.getDataFiles(table.tableId, catalog.currentSnapshotId).single().rowIdStart).isNull()
         assertNativeFileRows(listOf(listOf(2L, 1L)))
     }

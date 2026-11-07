@@ -34,7 +34,11 @@ internal class PreviewQuackServer(
     private val seedCatalog: Path? = null,
 ) : AutoCloseable {
     private val cli = Path.of(System.getProperty("ducklake.preview.cli")).toAbsolutePath()
-    private val root = Files.createTempDirectory(Path.of(System.getProperty("ducklake.testing.tmpdir", "/tmp/opencode")), "catalog-quack-v3-$format-")
+    private val root =
+        Files.createTempDirectory(
+            Path.of(System.getProperty("ducklake.testing.tmpdir", "/tmp/opencode")),
+            "catalog-quack-v3-$format-",
+        )
     private val reports = Files.createDirectories(Path.of(System.getProperty("ducklake.preview.reports")))
     private val extensions = root.resolve("extensions")
     private val database = root.resolve("metadata.db")
@@ -48,23 +52,36 @@ internal class PreviewQuackServer(
 
     val url: String get() = "jdbc:quack://127.0.0.1:$port"
 
+    private fun prepareCatalog() {
+        check(Files.isExecutable(cli)) { "Preview CLI is not executable: $cli" }
+        val identity = rows("PRAGMA version")
+        assertThat(identity.single().take(2)).containsExactly(VERSION, CORE)
+        execute("INSTALL quack; INSTALL ducklake; LOAD quack; LOAD ducklake")
+        val provenance =
+            rows(
+                "LOAD quack; LOAD ducklake; SELECT extension_name,extension_version,installed_from " +
+                    "FROM duckdb_extensions() WHERE extension_name IN ('quack','ducklake') AND loaded ORDER BY 1"
+            )
+        assertThat(provenance).containsExactly(listOf("ducklake", DUCKLAKE, "core"), listOf("quack", QUACK, "core"))
+        seed()
+        if (migrateFrom10) seedAndMigrate()
+    }
+
     fun start() {
         var ready = false
         try {
-            check(Files.isExecutable(cli)) { "Preview CLI is not executable: $cli" }
-            val identity = rows("PRAGMA version")
-            assertThat(identity.single().take(2)).containsExactly(VERSION, CORE)
-            execute("INSTALL quack; INSTALL ducklake; LOAD quack; LOAD ducklake")
-            val provenance = rows("LOAD quack; LOAD ducklake; SELECT extension_name,extension_version,installed_from " +
-                "FROM duckdb_extensions() WHERE extension_name IN ('quack','ducklake') AND loaded ORDER BY 1")
-            assertThat(provenance).containsExactly(listOf("ducklake", DUCKLAKE, "core"), listOf("quack", QUACK, "core"))
-            seed()
-            if (migrateFrom10) seedAndMigrate()
-
-            val builder = command(database).redirectErrorStream(true).redirectOutput(reports.resolve("server-$reportLabel.log").toFile())
+            prepareCatalog()
+            val builder =
+                command(database)
+                    .redirectErrorStream(true)
+                    .redirectOutput(reports.resolve("server-$reportLabel.log").toFile())
             val server = builder.start().also { process = it }
-            server.outputStream.write(("SET extension_directories=[${literal(extensions.toString())}]; " +
-                "LOAD ducklake; LOAD quack; SELECT * FROM quack_serve('quack://127.0.0.1:$port/',token:='$token');\n").toByteArray())
+            server.outputStream.write(
+                ("SET extension_directories=[${literal(extensions.toString())}]; " +
+                        ("LOAD ducklake; LOAD quack; SELECT * FROM quack_serve('quack://127.0.0.1:" +
+                            "$port/',token:='$token');\n"))
+                    .toByteArray()
+            )
             server.outputStream.flush() // Keep stdin open until close; EOF would terminate the CLI/listener.
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
             var failure: Exception? = null
@@ -75,26 +92,31 @@ internal class PreviewQuackServer(
                         assertThat(c.metaData.driverVersion).isEqualTo("0.13.0")
                         val session = c.javaClass.getMethod("session").invoke(c)
                         assertThat(session.javaClass.getMethod("protocolVersion").invoke(session)).isEqualTo(3L)
-                        assertThat(sha256(Path.of(c.javaClass.protectionDomain.codeSource.location.toURI()))).isEqualTo(DRIVER_SHA256)
+                        assertThat(sha256(Path.of(c.javaClass.protectionDomain.codeSource.location.toURI())))
+                            .isEqualTo(DRIVER_SHA256)
                         assertThat(jdbcRows(c, "PRAGMA version").single().take(2)).containsExactly(VERSION, CORE)
-                        assertThat(jdbcRows(c, "SELECT value FROM ducklake_metadata WHERE key='version'")).containsExactly(listOf(format))
-                        assertThat(jdbcRows(c, "SELECT current_setting('allow_unsigned_extensions')")).containsExactly(listOf("false"))
+                        assertThat(jdbcRows(c, "SELECT value FROM ducklake_metadata WHERE key='version'"))
+                            .containsExactly(listOf(format))
+                        assertThat(jdbcRows(c, "SELECT current_setting('allow_unsigned_extensions')"))
+                            .containsExactly(listOf("false"))
                     }
-                    Files.writeString(reports.resolve("provenance-$reportLabel.txt"),
+                    Files.writeString(
+                        reports.resolve("provenance-$reportLabel.txt"),
                         "cli=$cli\ncli_sha256=${sha256(cli)}\ncore=$CORE\nversion=$VERSION\n" +
                             "ducklake=$DUCKLAKE\nquack=$QUACK\nformat=$format\ndriver=0.13.0\n" +
-                            "driver_sha256=$DRIVER_SHA256\nprotocol=3\nunsigned=false\n")
+                            "driver_sha256=$DRIVER_SHA256\nprotocol=3\nunsigned=false\n",
+                    )
                     ready = true
                     return
-                }
-                catch (e: java.sql.SQLException) {
+                } catch (e: java.sql.SQLException) {
                     failure = e
                     Thread.sleep(100)
                 }
             }
             error("Preview server readiness timed out: ${failure?.message}")
+        } finally {
+            if (!ready) close()
         }
-        finally { if (!ready) close() }
     }
 
     fun connection(): Connection = DriverManager.getConnection(url, Properties().apply { setProperty("token", token) })
@@ -103,48 +125,70 @@ internal class PreviewQuackServer(
         if (seedCatalog != null) {
             require(format == "1.1" && !migrateFrom10)
             Files.copy(seedCatalog, database)
-            // An explicit native migration of an owned copy, not a reader-side action.
-            execute("LOAD ducklake; ATTACH ${literal("ducklake:$database")} AS lake " +
-                "(DATA_PATH ${literal(data.toString())},OVERRIDE_DATA_PATH TRUE,METADATA_CATALOG 'meta'," +
-                "DUCKLAKE_VERSION '1.1',AUTOMATIC_MIGRATION TRUE); DETACH lake")
-            seededSnapshotId = rows("ATTACH ${literal(database.toString())} AS meta; SELECT max(snapshot_id) FROM meta.ducklake_snapshot")
-                .single().single()!!.toLong()
+
+            execute(
+                "LOAD ducklake; ATTACH ${literal("ducklake:$database")} AS lake " +
+                    "(DATA_PATH ${literal(data.toString())},OVERRIDE_DATA_PATH TRUE,METADATA_CATALOG 'meta'," +
+                    "DUCKLAKE_VERSION '1.1',AUTOMATIC_MIGRATION TRUE); DETACH lake"
+            )
+            seededSnapshotId =
+                rows(
+                        ("ATTACH ${literal(database.toString())} AS meta; SELECT max(snapshot_id) " +
+                            "FROM meta.ducklake_snapshot")
+                    )
+                    .single()
+                    .single()!!
+                    .toLong()
             return
         }
         val seedFormat = if (migrateFrom10) "1.0" else format
-        execute("LOAD ducklake; ATTACH ${literal("ducklake:$database")} AS lake " +
-            "(DATA_PATH ${literal(data.toString())},METADATA_CATALOG 'meta',DUCKLAKE_VERSION '$seedFormat'); " +
-            "CREATE TABLE lake.scalar_seed(i INTEGER); INSERT INTO lake.scalar_seed VALUES (11),(22); " +
-            "CREATE TABLE lake.nested_seed AS SELECT {'a':42::INTEGER,'b':[1::INTEGER,NULL]} AS s, " +
-            "MAP([1::INTEGER],[{'v':'x'}]) AS m; DETACH lake")
+        execute(
+            "LOAD ducklake; ATTACH ${literal("ducklake:$database")} AS lake " +
+                "(DATA_PATH ${literal(data.toString())},METADATA_CATALOG 'meta',DUCKLAKE_VERSION '$seedFormat'); " +
+                "CREATE TABLE lake.scalar_seed(i INTEGER); INSERT INTO lake.scalar_seed VALUES (11),(22); " +
+                "CREATE TABLE lake.nested_seed AS SELECT {'a':42::INTEGER,'b':[1::INTEGER,NULL]} AS s, " +
+                "MAP([1::INTEGER],[{'v':'x'}]) AS m; DETACH lake"
+        )
     }
 
     private fun seedAndMigrate() {
         require(format == "1.1")
-        val attach = "LOAD ducklake; ATTACH ${literal("ducklake:$database")} AS lake " +
-            "(DATA_PATH ${literal(data.toString())},METADATA_CATALOG 'meta',DUCKLAKE_VERSION '1.0'); "
-        execute(attach + "CREATE TABLE lake.migrate_seed(i INTEGER,v VARCHAR); " +
-            "CALL lake.set_option('data_inlining_row_limit',0,table_name=>'migrate_seed'); " +
-            "INSERT INTO lake.migrate_seed VALUES (1,'file'),(2,'file'),(3,'file'); " +
-            "CALL lake.set_option('data_inlining_row_limit',10,table_name=>'migrate_seed'); " +
-            "INSERT INTO lake.migrate_seed VALUES (100,'old'); " +
-            "ALTER TABLE lake.migrate_seed ADD COLUMN x INTEGER; INSERT INTO lake.migrate_seed VALUES (101,'new',7); " +
-            "CREATE TABLE lake.migrate_initial_default(i INTEGER); INSERT INTO lake.migrate_initial_default VALUES (1); " +
-            "ALTER TABLE lake.migrate_initial_default ADD COLUMN v VARCHAR DEFAULT 'NULL'; " +
-            "INSERT INTO lake.migrate_initial_default VALUES (2,NULL)")
-        seededSnapshotId = rows(attach + "SELECT max(snapshot_id) FROM meta.ducklake_snapshot").single().single()!!.toLong()
-        // This is explicit native migration of a disposable copy, never an action by the JVM reader.
-        execute("LOAD ducklake; ATTACH ${literal("ducklake:$database")} AS lake " +
-            "(DATA_PATH ${literal(data.toString())},METADATA_CATALOG 'meta',AUTOMATIC_MIGRATION TRUE); DETACH lake")
+        val attach =
+            "LOAD ducklake; ATTACH ${literal("ducklake:$database")} AS lake " +
+                "(DATA_PATH ${literal(data.toString())},METADATA_CATALOG 'meta',DUCKLAKE_VERSION '1.0'); "
+        execute(
+            attach +
+                "CREATE TABLE lake.migrate_seed(i INTEGER,v VARCHAR); " +
+                "CALL lake.set_option('data_inlining_row_limit',0,table_name=>'migrate_seed'); " +
+                "INSERT INTO lake.migrate_seed VALUES (1,'file'),(2,'file'),(3,'file'); " +
+                "CALL lake.set_option('data_inlining_row_limit',10,table_name=>'migrate_seed'); " +
+                "INSERT INTO lake.migrate_seed VALUES (100,'old'); " +
+                ("ALTER TABLE lake.migrate_seed ADD COLUMN x INTEGER; INSERT INTO " +
+                    "lake.migrate_seed VALUES (101,'new',7); ") +
+                ("CREATE TABLE lake.migrate_initial_default(i INTEGER); INSERT INTO " +
+                    "lake.migrate_initial_default VALUES (1); ") +
+                "ALTER TABLE lake.migrate_initial_default ADD COLUMN v VARCHAR DEFAULT 'NULL'; " +
+                "INSERT INTO lake.migrate_initial_default VALUES (2,NULL)"
+        )
+        seededSnapshotId =
+            rows(attach + "SELECT max(snapshot_id) FROM meta.ducklake_snapshot").single().single()!!.toLong()
+
+        execute(
+            "LOAD ducklake; ATTACH ${literal("ducklake:$database")} AS lake " +
+                "(DATA_PATH ${literal(data.toString())},METADATA_CATALOG 'meta',AUTOMATIC_MIGRATION TRUE); DETACH lake"
+        )
     }
 
-    fun catalog(enableFinal11Reads: Boolean = false): JdbcDucklakeCatalog = JdbcDucklakeCatalog(DucklakeCatalogConfig().apply {
-        catalogDatabaseUrl = url
-        catalogDatabasePassword = token
-        dataPath = data.toString()
-        maxCatalogConnections = 1
-        this.enableFinal11Reads = enableFinal11Reads
-    })
+    fun catalog(enableFinal11Reads: Boolean = false): JdbcDucklakeCatalog =
+        JdbcDucklakeCatalog(
+            DucklakeCatalogConfig().apply {
+                catalogDatabaseUrl = url
+                catalogDatabasePassword = token
+                dataPath = data.toString()
+                maxCatalogConnections = 1
+                this.enableFinal11Reads = enableFinal11Reads
+            }
+        )
 
     fun native(sql: String): List<List<String?>> = rows("LOAD quack; LOAD ducklake; " +
         "CREATE SECRET (TYPE quack,TOKEN '$token'); " +
@@ -215,11 +259,12 @@ internal class PreviewQuackServer(
             return result.map { row -> row.map { if (it.isNull) null else it.asText() } }
         }
 
-        fun jdbcRows(connection: Connection, sql: String): List<List<String?>> = connection.createStatement().use { st ->
-            st.executeQuery(sql).use { rows ->
-                buildList { while (rows.next()) add((1..rows.metaData.columnCount).map { rows.getString(it) }) }
+        fun jdbcRows(connection: Connection, sql: String): List<List<String?>> =
+            connection.createStatement().use { st ->
+                st.executeQuery(sql).use { rows ->
+                    buildList { while (rows.next()) add((1..rows.metaData.columnCount).map { rows.getString(it) }) }
+                }
             }
-        }
 
         private fun stop(process: Process) {
             if (process.isAlive) {

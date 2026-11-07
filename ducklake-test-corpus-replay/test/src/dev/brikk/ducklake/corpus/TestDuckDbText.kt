@@ -12,21 +12,21 @@ import java.time.LocalDateTime
 class TestDuckDbText {
 
     private val doubles = mapOf(
-        // integral values keep ".0" up to the 16-digit threshold
+
         "12345678.0" to "12345678.0",
         "1e7" to "10000000.0",
         "100.0" to "100.0",
         "0.0" to "0.0",
         "1e15" to "1000000000000000.0",
         "9999999999999998.0" to "9999999999999998.0",
-        // >= 1e16 switches to exponent notation (sign always written, two-digit minimum)
+
         "1e16" to "1e+16",
         "1e20" to "1e+20",
         "1.5e20" to "1.5e+20",
         "123456789012345678.0" to "1.2345678901234568e+17",
         "1.7976931348623157e308" to "1.7976931348623157e+308",
         "1e100" to "1e+100",
-        // fixed notation down to 1e-4, exponent below that
+
         "0.1" to "0.1",
         "0.0001" to "0.0001",
         "0.00012345" to "0.00012345",
@@ -35,13 +35,13 @@ class TestDuckDbText {
         "1.5e-7" to "1.5e-07",
         "1.2345678e-5" to "1.2345678e-05",
         "1e-100" to "1e-100",
-        // shortest round-trip digits, no padding
+
         "123.456" to "123.456",
         "12345678.5" to "12345678.5",
         "999999999999999.9" to "999999999999999.9",
         "1.0000000000000002" to "1.0000000000000002",
         "0.30000000000000004" to "0.30000000000000004",
-        // sign
+
         "-1.5e-7" to "-1.5e-07",
         "-123.5" to "-123.5",
     )
@@ -88,18 +88,18 @@ class TestDuckDbText {
 
     @Test
     fun `prettify boundaries follow fmt thresholds exactly`() {
-        // decimal exponent 15 is still fixed, 16 is exponential
+
         assertThat(DuckDbText.prettify("1", 15)).isEqualTo("1000000000000000.0")
         assertThat(DuckDbText.prettify("1", 16)).isEqualTo("1e+16")
-        // decimal exponent -4 is still fixed, -5 is exponential
+
         assertThat(DuckDbText.prettify("1", -4)).isEqualTo("0.0001")
         assertThat(DuckDbText.prettify("1", -5)).isEqualTo("1e-05")
-        // multi-digit mantissas
+
         assertThat(DuckDbText.prettify("15", 19)).isEqualTo("1.5e+20")
         assertThat(DuckDbText.prettify("1234", -2)).isEqualTo("12.34")
         assertThat(DuckDbText.prettify("1234", -6)).isEqualTo("0.001234")
         assertThat(DuckDbText.prettify("1234", 3)).isEqualTo("1234000.0")
-        // three-digit exponents are not zero-padded further
+
         assertThat(DuckDbText.prettify("1", 100)).isEqualTo("1e+100")
         assertThat(DuckDbText.prettify("1", -100)).isEqualTo("1e-100")
     }

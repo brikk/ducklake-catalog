@@ -10,40 +10,63 @@ import java.util.logging.LogRecord
 import java.util.logging.Logger
 
 internal class TestCatalogDiagnosticUrls {
-    @Test fun publicDiagnosticExceptionsDoNotExposeUrlCredentials() {
-        val urls = listOf(
-            "jdbc:postgresql://person:synthetic-secret@db.example/lake?password=query-secret&sslmode=require",
-            "jdbc:mysql://db.example/lake?password=encoded%26secret&access_token=token-secret",
-            "jdbc:duckdb:quack://db.example:9494?token=quack-secret&metadata_catalog=main",
-            "jdbc:sqlserver://db.example;password=semicolon-secret;databaseName=lake",
-            "jdbc:mysql:address=(host=db.example)(user=reader)(password=address-secret)/lake",
-        )
+    @Test
+    fun publicDiagnosticExceptionsDoNotExposeUrlCredentials() {
+        val urls =
+            listOf(
+                "jdbc:postgresql://person:synthetic-secret@db.example/lake?password=query-secret&sslmode=require",
+                "jdbc:mysql://db.example/lake?password=encoded%26secret&access_token=token-secret",
+                "jdbc:duckdb:quack://db.example:9494?token=quack-secret&metadata_catalog=main",
+                "jdbc:sqlserver://db.example;password=semicolon-secret;databaseName=lake",
+                "jdbc:mysql:address=(host=db.example)(user=reader)(password=address-secret)/lake",
+            )
         for (url in urls) {
             val version = DucklakeUnsupportedCatalogVersionException(url, "unsupported")
             val encrypted = DucklakeEncryptedCatalogUnsupportedException(url)
-            for (text in listOf(version.message!!, version.catalogDatabaseUrl, encrypted.message!!, encrypted.catalogDatabaseUrl)) {
-                assertThat(text).doesNotContain("synthetic-secret", "query-secret", "encoded%26secret", "token-secret",
-                    "quack-secret", "semicolon-secret", "address-secret")
+            for (text in
+                listOf(
+                    version.message!!,
+                    version.catalogDatabaseUrl,
+                    encrypted.message!!,
+                    encrypted.catalogDatabaseUrl,
+                )) {
+                assertThat(text)
+                    .doesNotContain(
+                        "synthetic-secret",
+                        "query-secret",
+                        "encoded%26secret",
+                        "token-secret",
+                        "quack-secret",
+                        "semicolon-secret",
+                        "address-secret",
+                    )
             }
         }
     }
 
-    @Test fun realCatalogInfoLogAndInitializationErrorUseSanitizedUrlWithoutChangingConnectionConfig() {
+    @Test
+    fun realCatalogInfoLogAndInitializationErrorUseSanitizedUrlWithoutChangingConnectionConfig() {
         TestingDucklakePostgreSqlCatalogServer().use { server ->
             val secret = "diagnostic-url-test-secret"
             val url = server.getJdbcUrl() + "?access_token=$secret"
-            val config = DucklakeCatalogConfig().apply {
-                catalogDatabaseUrl = url; catalogDatabaseUser = server.getUser(); catalogDatabasePassword = server.getPassword()
-                maxCatalogConnections = 1
-            }
-            val messages = CopyOnWriteArrayList<String>()
-            val handler = object : Handler() {
-                override fun publish(record: LogRecord) {
-                    messages.add(MessageFormat.format(record.message, *(record.parameters ?: emptyArray())))
+            val config =
+                DucklakeCatalogConfig().apply {
+                    catalogDatabaseUrl = url
+                    catalogDatabaseUser = server.getUser()
+                    catalogDatabasePassword = server.getPassword()
+                    maxCatalogConnections = 1
                 }
-                override fun flush() = Unit
-                override fun close() = Unit
-            }
+            val messages = CopyOnWriteArrayList<String>()
+            val handler =
+                object : Handler() {
+                    override fun publish(record: LogRecord) {
+                        messages.add(MessageFormat.format(record.message, *(record.parameters ?: emptyArray())))
+                    }
+
+                    override fun flush() = Unit
+
+                    override fun close() = Unit
+                }
             val logger = Logger.getLogger(JdbcDucklakeCatalog::class.java.name)
             logger.addHandler(handler)
             try {
@@ -55,7 +78,9 @@ internal class TestCatalogDiagnosticUrls {
                 }
                 assertThat(messages.filter { it.contains("Initialized Ducklake JDBC catalog") }).isNotEmpty()
                 assertThat(messages.joinToString("\n")).doesNotContain(secret)
-            } finally { logger.removeHandler(handler) }
+            } finally {
+                logger.removeHandler(handler)
+            }
         }
     }
 }

@@ -30,7 +30,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.function.Supplier
 
-/** R01: independent default values, not replacement goldens derived from native reads. */
+/** Independent default values, not replacement goldens derived from native reads. */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class TestSpec11InitialDefaults {
     private lateinit var server: PreviewQuackServer
@@ -53,42 +53,68 @@ class TestSpec11InitialDefaults {
     private fun <T> read(action: () -> T): T = reader.readSession(Supplier { action() })
 
     private fun withInitialDefault(tableId: Long, column: String, value: String, restore: String?, action: () -> Unit) {
-        fun set(default: String?) = server.connection().use { raw -> raw.createStatement().use { statement ->
-            statement.execute("UPDATE ducklake_column SET initial_default=${default?.let(PreviewQuackServer::literal) ?: "NULL"} " +
-                "WHERE table_id=$tableId AND column_name=${PreviewQuackServer.literal(column)}")
-        } }
-        try { set(value); action() }
-        finally { set(restore) }
+        fun set(default: String?) =
+            server.connection().use { raw ->
+                raw.createStatement().use { statement ->
+                    statement.execute(
+                        ("UPDATE ducklake_column SET initial_default=" +
+                            "${default?.let(PreviewQuackServer::literal) ?: "NULL"} ") +
+                            "WHERE table_id=$tableId AND column_name=${PreviewQuackServer.literal(column)}"
+                    )
+                }
+            }
+        try {
+            set(value)
+            action()
+        } finally {
+            set(restore)
+        }
     }
 
     @Test
     fun supportedScalarDefaultsRetainTheirTypesBytesAndNulls() {
         val name = name()
-        server.native("CREATE TABLE lake.$name(i INTEGER); INSERT INTO lake.$name VALUES (1); " +
-            "ALTER TABLE lake.$name ADD COLUMN n DECIMAL(38,9) DEFAULT 12345678901234567890.123456789; " +
-            "ALTER TABLE lake.$name ADD COLUMN u UBIGINT DEFAULT 18446744073709551615; " +
-            "ALTER TABLE lake.$name ADD COLUMN d DATE DEFAULT DATE '2026-10-21'; " +
-            "ALTER TABLE lake.$name ADD COLUMN ts TIMESTAMP_NS DEFAULT TIMESTAMP_NS '1969-12-31 23:59:59.123456789'; " +
-            "ALTER TABLE lake.$name ADD COLUMN k UUID DEFAULT UUID '12345678-1234-5678-9abc-123456789abc'; " +
-            "ALTER TABLE lake.$name ADD COLUMN tz TIMESTAMPTZ DEFAULT TIMESTAMPTZ '2026-10-21 12:00:00+02'; " +
-            "ALTER TABLE lake.$name ADD COLUMN b BLOB DEFAULT '\\x00\\x5C\\xFF\\x27'::BLOB; " +
-            "ALTER TABLE lake.$name ADD COLUMN v VARCHAR DEFAULT 'it''s \\\\ a literal'; " +
-            "ALTER TABLE lake.$name ADD COLUMN flag BOOLEAN DEFAULT true; " +
-            "INSERT INTO lake.$name VALUES (2,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)")
+        server.native(
+            "CREATE TABLE lake.$name(i INTEGER); INSERT INTO lake.$name VALUES (1); " +
+                "ALTER TABLE lake.$name ADD COLUMN n DECIMAL(38,9) DEFAULT 12345678901234567890.123456789; " +
+                "ALTER TABLE lake.$name ADD COLUMN u UBIGINT DEFAULT 18446744073709551615; " +
+                "ALTER TABLE lake.$name ADD COLUMN d DATE DEFAULT DATE '2026-10-21'; " +
+                ("ALTER TABLE lake.$name ADD COLUMN ts TIMESTAMP_NS DEFAULT TIMESTAMP_NS " +
+                    "'1969-12-31 23:59:59.123456789'; ") +
+                "ALTER TABLE lake.$name ADD COLUMN k UUID DEFAULT UUID '12345678-1234-5678-9abc-123456789abc'; " +
+                "ALTER TABLE lake.$name ADD COLUMN tz TIMESTAMPTZ DEFAULT TIMESTAMPTZ '2026-10-21 12:00:00+02'; " +
+                "ALTER TABLE lake.$name ADD COLUMN b BLOB DEFAULT '\\x00\\x5C\\xFF\\x27'::BLOB; " +
+                "ALTER TABLE lake.$name ADD COLUMN v VARCHAR DEFAULT 'it''s \\\\ a literal'; " +
+                "ALTER TABLE lake.$name ADD COLUMN flag BOOLEAN DEFAULT true; " +
+                "INSERT INTO lake.$name VALUES (2,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)"
+        )
         read {
             val snapshot = reader.currentSnapshotId
             val table = reader.getTable("main", name, snapshot)!!
             val columns = reader.getTableColumns(table.tableId, snapshot)
-            val infos = reader.getInlinedDataInfos(table.tableId, snapshot).filter { it.hasLiveRows }.sortedBy { it.schemaVersion }
-            val old = reader.readInlinedDataDecoded(table.tableId, infos.first().schemaVersion, snapshot, columns).single()
-            assertThat(old.take(6)).containsExactly(1, BigDecimal("12345678901234567890.123456789"),
-                BigInteger("18446744073709551615"), LocalDate.parse("2026-10-21"),
-                LocalDateTime.parse("1969-12-31T23:59:59.123456789"), UUID.fromString("12345678-1234-5678-9abc-123456789abc"))
+            val infos =
+                reader
+                    .getInlinedDataInfos(table.tableId, snapshot)
+                    .filter { it.hasLiveRows }
+                    .sortedBy { it.schemaVersion }
+            val old =
+                reader.readInlinedDataDecoded(table.tableId, infos.first().schemaVersion, snapshot, columns).single()
+            assertThat(old.take(6))
+                .containsExactly(
+                    1,
+                    BigDecimal("12345678901234567890.123456789"),
+                    BigInteger("18446744073709551615"),
+                    LocalDate.parse("2026-10-21"),
+                    LocalDateTime.parse("1969-12-31T23:59:59.123456789"),
+                    UUID.fromString("12345678-1234-5678-9abc-123456789abc"),
+                )
             assertThat((old[6] as OffsetDateTime).toInstant()).isEqualTo(Instant.parse("2026-10-21T10:00:00Z"))
             assertThat(old[7] as ByteArray).containsExactly(0, 0x5c, 0xff.toByte(), 0x27)
             assertThat(old.drop(8)).containsExactly("it's \\\\ a literal", true)
-            assertThat(reader.readInlinedRowIds(table.tableId, infos.first().schemaVersion, snapshot)).containsExactly(0L)
-            val stored = reader.readInlinedDataDecoded(table.tableId, infos.last().schemaVersion, snapshot, columns).single()
+            assertThat(reader.readInlinedRowIds(table.tableId, infos.first().schemaVersion, snapshot))
+                .containsExactly(0L)
+            val stored =
+                reader.readInlinedDataDecoded(table.tableId, infos.last().schemaVersion, snapshot, columns).single()
             assertThat(stored).containsExactly(2, null, null, null, null, null, null, null, null, null)
             assertThat(reader.currentSnapshotId).isEqualTo(snapshot)
         }
@@ -99,47 +125,73 @@ class TestSpec11InitialDefaults {
     @Test
     fun emptyStringsFalseZeroNanAndJsonAreRealDefaultsNotMissingValues() {
         val name = name()
-        server.native("CREATE TABLE lake.$name(i INTEGER); INSERT INTO lake.$name VALUES (1); " +
-            "ALTER TABLE lake.$name ADD COLUMN s VARCHAR DEFAULT ''; " +
-            "ALTER TABLE lake.$name ADD COLUMN z INTEGER DEFAULT 0; " +
-            "ALTER TABLE lake.$name ADD COLUMN flag BOOLEAN DEFAULT false; " +
-            "ALTER TABLE lake.$name ADD COLUMN j JSON DEFAULT '{\"k\":null}'; " +
-            "ALTER TABLE lake.$name ADD COLUMN f DOUBLE DEFAULT 'nan'::DOUBLE; " +
-            "ALTER TABLE lake.$name ADD COLUMN b BLOB DEFAULT ''::BLOB; " +
-            "INSERT INTO lake.$name VALUES (2,NULL,NULL,NULL,NULL,NULL,NULL)")
+        server.native(
+            "CREATE TABLE lake.$name(i INTEGER); INSERT INTO lake.$name VALUES (1); " +
+                "ALTER TABLE lake.$name ADD COLUMN s VARCHAR DEFAULT ''; " +
+                "ALTER TABLE lake.$name ADD COLUMN z INTEGER DEFAULT 0; " +
+                "ALTER TABLE lake.$name ADD COLUMN flag BOOLEAN DEFAULT false; " +
+                "ALTER TABLE lake.$name ADD COLUMN j JSON DEFAULT '{\"k\":null}'; " +
+                "ALTER TABLE lake.$name ADD COLUMN f DOUBLE DEFAULT 'nan'::DOUBLE; " +
+                "ALTER TABLE lake.$name ADD COLUMN b BLOB DEFAULT ''::BLOB; " +
+                "INSERT INTO lake.$name VALUES (2,NULL,NULL,NULL,NULL,NULL,NULL)"
+        )
         read {
             val snapshot = reader.currentSnapshotId
             val table = reader.getTable("main", name, snapshot)!!
             val columns = reader.getTableColumns(table.tableId, snapshot)
-            val infos = reader.getInlinedDataInfos(table.tableId, snapshot).filter { it.hasLiveRows }.sortedBy { it.schemaVersion }
-            val first = reader.readInlinedDataDecoded(table.tableId, infos.first().schemaVersion, snapshot, columns).single()
+            val infos =
+                reader
+                    .getInlinedDataInfos(table.tableId, snapshot)
+                    .filter { it.hasLiveRows }
+                    .sortedBy { it.schemaVersion }
+            val first =
+                reader.readInlinedDataDecoded(table.tableId, infos.first().schemaVersion, snapshot, columns).single()
             assertThat(first.take(5)).containsExactly(1, "", 0, false, "{\"k\":null}")
             assertThat(first[5] as Double).isNaN()
             assertThat(first[6] as ByteArray).isEmpty()
             assertThat(reader.readInlinedDataDecoded(table.tableId, infos.last().schemaVersion, snapshot, columns))
                 .containsExactly(listOf(2, null, null, null, null, null, null))
         }
-        assertThat(server.native("SELECT i,length(s),z,flag,CAST(j AS VARCHAR),octet_length(b) FROM lake.$name ORDER BY i"))
-            .containsExactly(listOf("1", "0", "0", "false", "{\"k\":null}", "0"), listOf("2", null, null, null, null, null))
+        assertThat(
+                server.native(
+                    ("SELECT i,length(s),z,flag,CAST(j AS VARCHAR),octet_length(b) FROM lake." + "$name ORDER BY i")
+                )
+            )
+            .containsExactly(
+                listOf("1", "0", "0", "false", "{\"k\":null}", "0"),
+                listOf("2", null, null, null, null, null),
+            )
     }
 
     @Test
     fun nativelyMigrated10DefaultsKeepLiteralNullStringsStoredNullsAndAbsoluteIds() {
         PreviewQuackServer("1.1", "1.1-default-migration", migrateFrom10 = true).use { migrated ->
             migrated.start()
-            migrated.catalog(enableFinal11Reads = true).use { c -> c.readSession(Supplier {
-                val snapshot = c.currentSnapshotId
-                val table = c.getTable("main", "migrate_initial_default", snapshot)!!
-                val columns = c.getTableColumns(table.tableId, snapshot)
-                val infos = c.getInlinedDataInfos(table.tableId, snapshot)
-                val rows = infos.flatMap { c.readInlinedDataDecoded(table.tableId, it.schemaVersion, snapshot, columns) }
-                    .sortedBy { it[0] as Int }
-                assertThat(rows).containsExactly(listOf(1, "NULL"), listOf(2, null))
-                assertThat(infos.flatMap { c.readInlinedRowIds(table.tableId, it.schemaVersion, snapshot) }.sorted())
-                    .containsExactly(0L, 1L)
-                assertThat(c.currentSnapshotId).isEqualTo(migrated.seededSnapshotId)
-                Unit
-            }) }
+            migrated.catalog(enableFinal11Reads = true).use { c ->
+                c.readSession(
+                    Supplier {
+                        val snapshot = c.currentSnapshotId
+                        val table = c.getTable("main", "migrate_initial_default", snapshot)!!
+                        val columns = c.getTableColumns(table.tableId, snapshot)
+                        val infos = c.getInlinedDataInfos(table.tableId, snapshot)
+                        val rows =
+                            infos
+                                .flatMap {
+                                    c.readInlinedDataDecoded(table.tableId, it.schemaVersion, snapshot, columns)
+                                }
+                                .sortedBy { it[0] as Int }
+                        assertThat(rows).containsExactly(listOf(1, "NULL"), listOf(2, null))
+                        assertThat(
+                                infos
+                                    .flatMap { c.readInlinedRowIds(table.tableId, it.schemaVersion, snapshot) }
+                                    .sorted()
+                            )
+                            .containsExactly(0L, 1L)
+                        assertThat(c.currentSnapshotId).isEqualTo(migrated.seededSnapshotId)
+                        Unit
+                    }
+                )
+            }
             assertThat(migrated.native("SELECT i,v,rowid FROM lake.migrate_initial_default ORDER BY i"))
                 .containsExactly(listOf("1", "NULL", "0"), listOf("2", null, "1"))
         }
@@ -148,16 +200,22 @@ class TestSpec11InitialDefaults {
     @Test
     fun absentNestedColumnsWithoutDefaultsStayNullAndUnsupportedContainerDefaultsAreRejected() {
         val name = name()
-        server.native("CREATE TABLE lake.$name(i INTEGER); INSERT INTO lake.$name VALUES (1); " +
-            "ALTER TABLE lake.$name ADD COLUMN s STRUCT(a INTEGER,v VARCHAR); " +
-            "ALTER TABLE lake.$name ADD COLUMN xs INTEGER[]; " +
-            "ALTER TABLE lake.$name ADD COLUMN m MAP(VARCHAR,INTEGER[]); " +
-            "INSERT INTO lake.$name VALUES (2,NULL,NULL,NULL)")
+        server.native(
+            "CREATE TABLE lake.$name(i INTEGER); INSERT INTO lake.$name VALUES (1); " +
+                "ALTER TABLE lake.$name ADD COLUMN s STRUCT(a INTEGER,v VARCHAR); " +
+                "ALTER TABLE lake.$name ADD COLUMN xs INTEGER[]; " +
+                "ALTER TABLE lake.$name ADD COLUMN m MAP(VARCHAR,INTEGER[]); " +
+                "INSERT INTO lake.$name VALUES (2,NULL,NULL,NULL)"
+        )
         read {
             val snapshot = reader.currentSnapshotId
             val table = reader.getTable("main", name, snapshot)!!
             val columns = reader.getTableColumns(table.tableId, snapshot)
-            val infos = reader.getInlinedDataInfos(table.tableId, snapshot).filter { it.hasLiveRows }.sortedBy { it.schemaVersion }
+            val infos =
+                reader
+                    .getInlinedDataInfos(table.tableId, snapshot)
+                    .filter { it.hasLiveRows }
+                    .sortedBy { it.schemaVersion }
             assertThat(reader.readInlinedDataDecoded(table.tableId, infos.first().schemaVersion, snapshot, columns))
                 .containsExactly(listOf(1, null, null, null))
             assertThat(reader.readInlinedDataDecoded(table.tableId, infos.last().schemaVersion, snapshot, columns))
@@ -165,12 +223,16 @@ class TestSpec11InitialDefaults {
         }
         val table = read { reader.getTable("main", name, reader.currentSnapshotId)!! }
         withInitialDefault(table.tableId, "xs", "[1,NULL,3]", null) {
-            assertThatThrownBy { read {
-                val snapshot = reader.currentSnapshotId
-                val columns = reader.getTableColumns(table.tableId, snapshot)
-                val info = reader.getInlinedDataInfos(table.tableId, snapshot).first()
-                reader.readInlinedDataDecoded(table.tableId, info.schemaVersion, snapshot, columns)
-            } }.isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining("initial default for nested")
+            assertThatThrownBy {
+                    read {
+                        val snapshot = reader.currentSnapshotId
+                        val columns = reader.getTableColumns(table.tableId, snapshot)
+                        val info = reader.getInlinedDataInfos(table.tableId, snapshot).first()
+                        reader.readInlinedDataDecoded(table.tableId, info.schemaVersion, snapshot, columns)
+                    }
+                }
+                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("initial default for nested")
         }
     }
 
@@ -179,9 +241,11 @@ class TestSpec11InitialDefaults {
         val name = name()
         server.native("CREATE TABLE lake.$name(i INTEGER); INSERT INTO lake.$name VALUES (1)")
         val inserted = read { reader.currentSnapshotId }
-        server.native("ALTER TABLE lake.$name ADD COLUMN c INTEGER DEFAULT 42; " +
-            "ALTER TABLE lake.$name ALTER COLUMN c SET DEFAULT 77; " +
-            "INSERT INTO lake.$name(i) VALUES (2); INSERT INTO lake.$name VALUES (3,NULL)")
+        server.native(
+            "ALTER TABLE lake.$name ADD COLUMN c INTEGER DEFAULT 42; " +
+                "ALTER TABLE lake.$name ALTER COLUMN c SET DEFAULT 77; " +
+                "INSERT INTO lake.$name(i) VALUES (2); INSERT INTO lake.$name VALUES (3,NULL)"
+        )
         val beforeDelete = read { reader.currentSnapshotId }
         server.native("DELETE FROM lake.$name WHERE i=1")
         read {
@@ -189,19 +253,40 @@ class TestSpec11InitialDefaults {
             val table = reader.getTable("main", name, snapshot)!!
             val columns = reader.getTableColumns(table.tableId, snapshot)
             val infos = reader.getInlinedDataInfos(table.tableId, snapshot)
-            val rows = infos.flatMap { reader.readInlinedDataDecoded(table.tableId, it.schemaVersion, beforeDelete, columns) }
-                .sortedBy { it[0] as Int }
+            val rows =
+                infos
+                    .flatMap { reader.readInlinedDataDecoded(table.tableId, it.schemaVersion, beforeDelete, columns) }
+                    .sortedBy { it[0] as Int }
             assertThat(rows).containsExactly(listOf(1, 42), listOf(2, 77), listOf(3, null))
             val old = infos.first()
             assertThat(reader.readInlinedDataDecoded(table.tableId, old.schemaVersion, snapshot, columns)).isEmpty()
-            val deletion = reader.getInlinedChangesBetweenDecoded(table.tableId, old.schemaVersion, snapshot, snapshot,
-                columns.map { it.columnId }).single()
+            val deletion =
+                reader
+                    .getInlinedChangesBetweenDecoded(
+                        table.tableId,
+                        old.schemaVersion,
+                        snapshot,
+                        snapshot,
+                        columns.map { it.columnId },
+                    )
+                    .single()
             assertThat(deletion.values).containsExactly(1, 42)
             assertThat(deletion.rowId).isEqualTo(0L)
             assertThat(deletion.beginSnapshot).isEqualTo(inserted)
             assertThat(deletion.endSnapshot).isEqualTo(snapshot)
-            assertThat(reader.getInlinedChangesBetween(table.tableId, old.schemaVersion, snapshot, snapshot,
-                columns.map { it.columnId }).single().values).containsExactly(1, 42)
+            assertThat(
+                    reader
+                        .getInlinedChangesBetween(
+                            table.tableId,
+                            old.schemaVersion,
+                            snapshot,
+                            snapshot,
+                            columns.map { it.columnId },
+                        )
+                        .single()
+                        .values
+                )
+                .containsExactly(1, 42)
         }
         assertThat(server.native("SELECT i,c,rowid FROM lake.$name ORDER BY i"))
             .containsExactly(listOf("2", "77", "1"), listOf("3", null, "2"))

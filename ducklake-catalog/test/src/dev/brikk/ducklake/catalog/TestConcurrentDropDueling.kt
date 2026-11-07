@@ -18,26 +18,7 @@ import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 
-/**
- * Pins behavior for two writers concurrently dropping the SAME catalog
- * object. Upstream's matrix flags
- * `dropped_tables × dropped_tables` (ducklake_transaction.cpp:1188–1190),
- * `dropped_schemas × dropped_schemas` (:1206), and
- * `dropped_views × dropped_views` (:1192–1194).
- *
- * In our short-lived-transaction model, the loser's retry's action calls
- * `resolveTableId` / `resolveSchemaId` / `resolveActiveViewRow`
- * before the matrix runs, so the abort actually surfaces as a generic
- * "{Table,Schema,View} not found" [RuntimeException] from the action,
- * not as a [LogicalConflictException] from the matrix. Either way
- * the loser fails non-silently and the catalog ends in a clean state —
- * which is what these tests pin.
- *
- * The matrix entries remain live for the same scenarios in upstream's
- * deferred-write model and would fire in our flow too if any future action
- * accumulated a [WriteChange.DroppedTable] / etc. without re-resolving
- * its target.
- */
+/** A second concurrent drop must fail; its retry may report a missing target before reaching the conflict matrix. */
 class TestConcurrentDropDueling {
     companion object {
         private lateinit var server: TestingDucklakePostgreSqlCatalogServer

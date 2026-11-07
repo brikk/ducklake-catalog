@@ -13,11 +13,15 @@ class TestShippingCorpusCapabilities {
     fun `static JSON precondition fails unchanged while all remaining import checks pass`() {
         DriverManager.getConnection("jdbc:duckdb:").use { connection ->
             connection.createStatement().use { statement ->
-                statement.executeQuery("SELECT loaded,install_mode FROM duckdb_extensions() WHERE extension_name='json'").use { rows ->
-                    assertThat(rows.next()).isTrue()
-                    assertThat(rows.getBoolean(1)).isTrue()
-                    assertThat(rows.getString(2)).isEqualTo("STATICALLY_LINKED")
-                }
+                statement
+                    .executeQuery(
+                        ("SELECT loaded,install_mode FROM duckdb_extensions() WHERE " + "extension_name='json'")
+                    )
+                    .use { rows ->
+                        assertThat(rows.next()).isTrue()
+                        assertThat(rows.getBoolean(1)).isTrue()
+                        assertThat(rows.getString(2)).isEqualTo("STATICALLY_LINKED")
+                    }
             }
         }
         val root = Path.of(System.getProperty("ducklake.corpus.root")).parent.parent
@@ -30,7 +34,9 @@ class TestShippingCorpusCapabilities {
         assertThat(failure.record.line).isEqualTo(16)
         assertThat(failure.reason).isEqualTo("row 1: expected [false], got [true]")
         assertThat(result.passed).isGreaterThanOrEqualTo(10)
-        println("Explicit official-binary capability gap, unchanged golden: $path:16 ${failure.reason}; " +
-            "${result.passed} remaining checks passed")
+        println(
+            "Explicit official-binary capability gap, unchanged golden: $path:16 ${failure.reason}; " +
+                "${result.passed} remaining checks passed"
+        )
     }
 }
