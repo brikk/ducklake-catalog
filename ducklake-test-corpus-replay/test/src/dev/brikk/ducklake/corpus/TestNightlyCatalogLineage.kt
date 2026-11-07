@@ -1,5 +1,7 @@
 package dev.brikk.ducklake.corpus
 
+import dev.brikk.ducklake.catalog.NativeDucklake
+
 import dev.brikk.ducklake.catalog.DucklakeCatalogConfig
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import dev.brikk.ducklake.catalog.TestingDucklakePostgreSqlCatalogServer
@@ -66,10 +68,9 @@ class TestNightlyCatalogLineage {
                 catalogDatabasePassword = server.getPassword()
                 dataPath = attachment.dataPath
             })
-            connection.createStatement().use { st ->
-                st.execute("LOAD ducklake")
-                st.execute("ATTACH 'ducklake:${attachment.metadataUri}' AS ${attachment.catalogAlias} (DATA_PATH '${attachment.dataPath}')")
-            }
+            NativeDucklake(
+                "ducklake:${attachment.metadataUri}", Path.of(attachment.dataPath), alias = attachment.catalogAlias,
+            ).attach(connection)
         }
 
         override fun accepts(sql: String): Boolean = sql in queries

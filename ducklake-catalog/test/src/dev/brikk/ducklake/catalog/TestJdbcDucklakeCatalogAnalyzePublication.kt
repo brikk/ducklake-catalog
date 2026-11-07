@@ -43,13 +43,7 @@ class TestJdbcDucklakeCatalogAnalyzePublication {
         writer = openCatalog()
     }
 
-    private fun openCatalog() = JdbcDucklakeCatalog(DucklakeCatalogConfig().apply {
-        catalogDatabaseUrl = fixture.jdbcUrl
-        catalogDatabaseUser = fixture.user
-        catalogDatabasePassword = fixture.password
-        dataPath = fixture.dataDir.toAbsolutePath().toString()
-        maxCatalogConnections = 1
-    })
+    private fun openCatalog() = JdbcDucklakeCatalog(fixture.config(1))
 
     @AfterAll
     fun close() {
@@ -58,10 +52,9 @@ class TestJdbcDucklakeCatalogAnalyzePublication {
         if (::server.isInitialized) server.close()
     }
 
-    private fun <T> native(block: (Connection) -> T): T = DriverManager.getConnection("jdbc:duckdb:").use { conn ->
+    private fun <T> native(block: (Connection) -> T): T =
+        NativeDucklake(fixture.duckDbAttachUri, fixture.dataDir.toAbsolutePath()).withConnection { conn ->
         conn.createStatement().use { st ->
-            st.execute("INSTALL ducklake; LOAD ducklake; INSTALL postgres; LOAD postgres")
-            st.execute("ATTACH '${fixture.duckDbAttachUri}' AS lake (DATA_PATH '${fixture.dataDir.toAbsolutePath()}')")
             st.execute("CALL lake.set_option('data_inlining_row_limit',0)")
         }
         block(conn)

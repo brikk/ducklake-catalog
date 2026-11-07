@@ -88,19 +88,19 @@ class TestJdbcDucklakeCatalogBoundedCleanup {
                     config.catalogDatabaseUrl = pg.getJdbcUrl()
                     config.catalogDatabaseUser = pg.getUser()
                     config.catalogDatabasePassword = pg.getPassword()
-                    bootstrap(pg.getDuckDbAttachUri(), "postgres", config.dataPath!!)
+                    bootstrap(pg.getDuckDbAttachUri(), config.dataPath!!)
                 }
                 Backend.MYSQL -> {
                     val mysql = TestingDucklakeMySqlCatalogServer().also { server = it }
                     config.catalogDatabaseUrl = mysql.getJdbcUrl()
                     config.catalogDatabaseUser = mysql.getUser()
                     config.catalogDatabasePassword = mysql.getPassword()
-                    bootstrap(mysql.getDuckDbAttachUri(), "mysql", config.dataPath!!)
+                    bootstrap(mysql.getDuckDbAttachUri(), config.dataPath!!)
                 }
                 Backend.DUCKDB -> {
                     val file = directory.resolve("lake.db")
                     config.catalogDatabaseUrl = "jdbc:duckdb:$file"
-                    bootstrap("ducklake:$file", null, config.dataPath!!)
+                    bootstrap("ducklake:$file", config.dataPath!!)
                 }
                 Backend.QUACK -> {
                     val quack = TestingDucklakeDuckDbQuackCatalogServer().also { server = it }
@@ -153,19 +153,8 @@ class TestJdbcDucklakeCatalogBoundedCleanup {
             }
         }
 
-        private fun bootstrap(uri: String, extension: String?, dataPath: String) {
-            DriverManager.getConnection("jdbc:duckdb:").use { conn ->
-                conn.createStatement().use { stmt ->
-                    stmt.execute("INSTALL ducklake")
-                    stmt.execute("LOAD ducklake")
-                    if (extension != null) {
-                        stmt.execute("INSTALL $extension")
-                        stmt.execute("LOAD $extension")
-                    }
-                    stmt.execute("ATTACH '$uri' AS lake (DATA_PATH '$dataPath', DUCKLAKE_VERSION '1.0')")
-                    stmt.execute("DETACH lake")
-                }
-            }
+        private fun bootstrap(uri: String, dataPath: String) {
+            NativeDucklake(uri, Path.of(dataPath), version = "1.0").withConnection { }
         }
 
         @AfterAll

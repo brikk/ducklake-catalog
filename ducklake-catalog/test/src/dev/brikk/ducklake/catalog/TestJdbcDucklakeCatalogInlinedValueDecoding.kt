@@ -70,28 +70,14 @@ class TestJdbcDucklakeCatalogInlinedValueDecoding {
         fun setUpClass() {
             server = TestingDucklakePostgreSqlCatalogServer()
             isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "inlined-decoding")
-            DriverManager.getConnection("jdbc:duckdb:").use { c ->
+            NativeDucklake(isolated.duckDbAttachUri, isolated.dataDir.toAbsolutePath()).withConnection { c ->
                 c.createStatement().use { st ->
-                    st.execute("INSTALL ducklake")
-                    st.execute("LOAD ducklake")
-                    st.execute("INSTALL postgres")
-                    st.execute("LOAD postgres")
-                    st.execute(
-                        "ATTACH '" + isolated.duckDbAttachUri.replace("'", "''") + "' AS lake (DATA_PATH '" +
-                            isolated.dataDir.toAbsolutePath().toString().replace("'", "''") + "')",
-                    )
                     st.execute(CREATE.format("lake"))
                     st.execute(INSERT.format("lake"))
                 }
             }
             pgCatalog = JdbcDucklakeCatalog(
-                DucklakeCatalogConfig().apply {
-                    catalogDatabaseUrl = isolated.jdbcUrl
-                    catalogDatabaseUser = isolated.user
-                    catalogDatabasePassword = isolated.password
-                    dataPath = isolated.dataDir.toAbsolutePath().toString()
-                    maxCatalogConnections = 3
-                },
+                isolated.config(3),
             )
 
             // Same table on a DuckDB-file catalog: native driver objects instead of text/BYTEA.
@@ -100,15 +86,13 @@ class TestJdbcDucklakeCatalogInlinedValueDecoding {
             Files.createDirectories(dir)
             val file = dir.resolve("lake.db")
             val data = dir.resolve("data").also { Files.createDirectories(it) }
-            DriverManager.getConnection("jdbc:duckdb:").use { c ->
+            NativeDucklake(
+                "ducklake:${file.toAbsolutePath()}", data.toAbsolutePath(), alias = "dl", version = "1.0",
+            ).withConnection { c ->
                 c.createStatement().use { st ->
-                    st.execute("INSTALL ducklake")
-                    st.execute("LOAD ducklake")
-                    st.execute("ATTACH 'ducklake:${file.toAbsolutePath()}' AS dl (DATA_PATH '${data.toAbsolutePath()}', DUCKLAKE_VERSION '1.0')")
                     st.execute("CREATE SCHEMA dl.test_schema")
                     st.execute(CREATE.format("dl"))
                     st.execute(INSERT.format("dl"))
-                    st.execute("DETACH dl")
                 }
             }
             duckCatalog = JdbcDucklakeCatalog(

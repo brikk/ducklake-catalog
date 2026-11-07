@@ -25,12 +25,7 @@ class TestJdbcDucklakeCatalogTableScopedCleanup {
     @Test
     fun tablesAreCleanedIndependentlyAndListedUntilDone(@TempDir directory: Path) {
         val file = directory.resolve("lake.db")
-        DriverManager.getConnection("jdbc:duckdb:").use { native ->
-            native.createStatement().use { st ->
-                st.execute("INSTALL ducklake; LOAD ducklake")
-                st.execute("ATTACH 'ducklake:$file' AS lake (DATA_PATH '${directory.resolve("data")}', DUCKLAKE_VERSION '1.0')")
-            }
-        }
+        NativeDucklake("ducklake:$file", directory.resolve("data"), version = "1.0").withConnection { }
         val url = "jdbc:duckdb:$file"
         JdbcDucklakeCatalog(DucklakeCatalogConfig().apply { catalogDatabaseUrl = url }).use { catalog ->
             DriverManager.getConnection(url).use { conn ->

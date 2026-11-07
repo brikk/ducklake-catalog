@@ -31,11 +31,10 @@ internal class TestReadSessionSetupFailures {
     @BeforeAll fun start() {
         root = Files.createTempDirectory(Path.of(System.getProperty("ducklake.testing.tmpdir", "/tmp/opencode")), "catalog-review-r04-")
         server = TestingDucklakePostgreSqlCatalogServer()
-        DriverManager.getConnection("jdbc:duckdb:").use { c -> c.createStatement().use { s ->
-            s.execute("INSTALL ducklake; LOAD ducklake; INSTALL postgres; LOAD postgres")
-            s.execute("ATTACH '${server.getDuckDbAttachUri()}' AS lake (DATA_PATH '$root'," +
-                "DUCKLAKE_VERSION '1.0',AUTOMATIC_MIGRATION FALSE); DETACH lake")
-        } }
+        NativeDucklake(
+            server.getDuckDbAttachUri(), root, version = "1.0",
+            options = listOf("AUTOMATIC_MIGRATION FALSE"),
+        ).withConnection { }
     }
 
     @AfterAll fun stop() {

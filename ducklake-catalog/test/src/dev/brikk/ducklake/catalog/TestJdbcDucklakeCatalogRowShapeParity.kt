@@ -42,13 +42,7 @@ class TestJdbcDucklakeCatalogRowShapeParity {
         fun setUpClass() {
             server = TestingDucklakePostgreSqlCatalogServer()
             isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "row-shape-parity")
-            val config = DucklakeCatalogConfig().apply {
-                catalogDatabaseUrl = isolated.jdbcUrl
-                catalogDatabaseUser = isolated.user
-                catalogDatabasePassword = isolated.password
-                dataPath = isolated.dataDir.toAbsolutePath().toString()
-                maxCatalogConnections = 5
-            }
+            val config = isolated.config(5)
             catalog = JdbcDucklakeCatalog(config)
         }
 
@@ -81,16 +75,7 @@ class TestJdbcDucklakeCatalogRowShapeParity {
 
     private fun openDuckDb(): Connection {
         val connection = DriverManager.getConnection("jdbc:duckdb:")
-        connection.createStatement().use { st ->
-            st.execute("INSTALL ducklake")
-            st.execute("LOAD ducklake")
-            st.execute("INSTALL postgres")
-            st.execute("LOAD postgres")
-            st.execute(
-                "ATTACH '" + isolated.duckDbAttachUri.replace("'", "''") + "' AS lake (DATA_PATH '" +
-                    isolated.dataDir.toAbsolutePath().toString().replace("'", "''") + "')",
-            )
-        }
+        NativeDucklake(isolated.duckDbAttachUri, isolated.dataDir.toAbsolutePath()).attach(connection)
         return connection
     }
 

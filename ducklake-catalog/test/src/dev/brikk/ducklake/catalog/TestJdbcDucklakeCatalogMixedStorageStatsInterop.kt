@@ -37,13 +37,7 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
         fun setUpClass() {
             server = TestingDucklakePostgreSqlCatalogServer()
             isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "mixed-storage-stats")
-            catalog = JdbcDucklakeCatalog(DucklakeCatalogConfig().apply {
-                catalogDatabaseUrl = isolated.jdbcUrl
-                catalogDatabaseUser = isolated.user
-                catalogDatabasePassword = isolated.password
-                dataPath = isolated.dataDir.toAbsolutePath().toString()
-                maxCatalogConnections = 5
-            })
+            catalog = JdbcDucklakeCatalog(isolated.config(5))
         }
 
         @AfterAll
@@ -231,13 +225,7 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
 
     @Test
     fun maintenanceUsesOneConnectionAndMissingInlineTablesDoNotAbortIt() {
-        JdbcDucklakeCatalog(DucklakeCatalogConfig().apply {
-            catalogDatabaseUrl = isolated.jdbcUrl
-            catalogDatabaseUser = isolated.user
-            catalogDatabasePassword = isolated.password
-            dataPath = isolated.dataDir.toAbsolutePath().toString()
-            maxCatalogConnections = 1
-        }).use { single ->
+        JdbcDucklakeCatalog(isolated.config(1)).use { single ->
             for (partial in listOf(false, true)) {
                 val (table, source) = createSource("single_connection_$partial", listOf(1, 2))
                 insertInlineRows(table)
@@ -473,11 +461,5 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
     private fun native(sql: String) = withOracle { connection -> connection.createStatement().use { it.execute(sql) } }
 
     private fun <T> withOracle(block: (Connection) -> T): T =
-        DriverManager.getConnection("jdbc:duckdb:").use { connection ->
-            connection.createStatement().use { statement ->
-                statement.execute("INSTALL ducklake; LOAD ducklake; INSTALL postgres; LOAD postgres")
-                statement.execute("ATTACH ${q(isolated.duckDbAttachUri)} AS lake (DATA_PATH ${q(isolated.dataDir.toAbsolutePath().toString())})")
-            }
-            block(connection)
-        }
+        NativeDucklake(isolated.duckDbAttachUri, isolated.dataDir.toAbsolutePath()).withConnection(block = block)
 }

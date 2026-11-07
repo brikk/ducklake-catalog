@@ -1,5 +1,7 @@
 package dev.brikk.ducklake.corpus
 
+import dev.brikk.ducklake.catalog.NativeDucklake
+
 import dev.brikk.ducklake.slt.SltParser
 import dev.brikk.ducklake.catalog.TestingDucklakePostgreSqlCatalogServer
 import org.assertj.core.api.Assertions.assertThat
@@ -188,10 +190,10 @@ class TestGeometryComparison {
         var queries = 0
 
         override fun connect(attachment: OracleAttachment) {
+            NativeDucklake(
+                "ducklake:${attachment.metadataUri}", Path.of(attachment.dataPath), alias = attachment.catalogAlias,
+            ).attach(connection)
             connection.createStatement().use { st ->
-                st.execute("LOAD ducklake")
-                st.execute("ATTACH 'ducklake:${attachment.metadataUri.replace("'", "''")}' AS ${attachment.catalogAlias} " +
-                    "(DATA_PATH '${attachment.dataPath.replace("'", "''")}')")
                 st.execute("USE ${attachment.catalogAlias}")
             }
         }

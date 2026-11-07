@@ -1,5 +1,6 @@
 package dev.brikk.ducklake.corpus
 
+import dev.brikk.ducklake.catalog.NativeDucklake
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
@@ -16,8 +17,9 @@ class TestUpstreamR03IntervalNativeGate {
     fun `acknowledged inline interval components and microseconds survive native flush`() {
         val temp = Files.createTempDirectory(Path.of("/tmp/opencode"), "catalog-r03-native-interval-")
         try {
-            DriverManager.getConnection("jdbc:duckdb:").use { connection -> connection.createStatement().use { statement ->
-                statement.execute("LOAD ducklake")
+            NativeDucklake(
+                "ducklake:${temp.resolve("metadata.db")}", temp.resolve("data"), version = "1.1",
+            ).withStatement(beforeAttach = { statement ->
                 statement.executeQuery("PRAGMA version").use { rows ->
                     assertThat(rows.next()).isTrue()
                     assertThat(rows.getString(1)).isEqualTo("v2.0.0")
@@ -29,9 +31,9 @@ class TestUpstreamR03IntervalNativeGate {
                     assertThat(rows.getString(1)).isEqualTo("417a9117f5")
                     assertThat(rows.getBoolean(2)).isFalse()
                 }
-                statement.execute("ATTACH 'ducklake:${temp.resolve("metadata.db")}' AS lake " +
-                    "(DATA_PATH '${temp.resolve("data")}',DUCKLAKE_VERSION '1.1'); " +
-                    "CREATE TABLE lake.t(id INTEGER,iv INTERVAL); INSERT INTO lake.t VALUES(1,INTERVAL '1 day 100:00:00.123456')")
+            }) { statement ->
+                statement.execute("CREATE TABLE lake.t(id INTEGER,iv INTERVAL)")
+                statement.execute("INSERT INTO lake.t VALUES(1,INTERVAL '1 day 100:00:00.123456')")
                 val query = "SELECT CAST(iv AS VARCHAR),date_part('microseconds',iv) FROM lake.t"
                 statement.executeQuery(query).use { rows ->
                     assertThat(rows.next()).isTrue()
@@ -46,7 +48,7 @@ class TestUpstreamR03IntervalNativeGate {
                     assertThat(rows.getString(1)).`as`("independent native month/day/micros components must not be silently normalized")
                         .isEqualTo("1 day 100:00:00.123456")
                 }
-            } }
+            }
         }
         finally { Files.walk(temp).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } } }
     }

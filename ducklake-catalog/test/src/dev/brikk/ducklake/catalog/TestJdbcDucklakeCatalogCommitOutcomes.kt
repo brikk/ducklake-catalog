@@ -67,19 +67,19 @@ class TestJdbcDucklakeCatalogCommitOutcomes {
                     config.catalogDatabaseUrl = pg.getJdbcUrl()
                     config.catalogDatabaseUser = pg.getUser()
                     config.catalogDatabasePassword = pg.getPassword()
-                    bootstrap(pg.getDuckDbAttachUri(), "postgres", config.dataPath!!)
+                    bootstrap(pg.getDuckDbAttachUri(), config.dataPath!!)
                 }
                 Backend.MYSQL -> {
                     val mysql = TestingDucklakeMySqlCatalogServer().also { server = it }
                     config.catalogDatabaseUrl = mysql.getJdbcUrl()
                     config.catalogDatabaseUser = mysql.getUser()
                     config.catalogDatabasePassword = mysql.getPassword()
-                    bootstrap(mysql.getDuckDbAttachUri(), "mysql", config.dataPath!!)
+                    bootstrap(mysql.getDuckDbAttachUri(), config.dataPath!!)
                 }
                 Backend.LOCAL -> {
                     val file = root.resolve("meta.db")
                     config.catalogDatabaseUrl = "jdbc:duckdb:$file"
-                    bootstrap("ducklake:$file", null, config.dataPath!!)
+                    bootstrap("ducklake:$file", config.dataPath!!)
                 }
                 Backend.QUACK, Backend.JAVA_QUACK -> {
                     val quack = TestingDucklakeDuckDbQuackCatalogServer().also { server = it }
@@ -98,12 +98,8 @@ class TestJdbcDucklakeCatalogCommitOutcomes {
             catalog = JdbcDucklakeCatalog(config)
         }
 
-        private fun bootstrap(uri: String, extension: String?, path: String) {
-            DriverManager.getConnection("jdbc:duckdb:").use { conn -> conn.createStatement().use { st ->
-                st.execute("INSTALL ducklake; LOAD ducklake")
-                if (extension != null) st.execute("INSTALL $extension; LOAD $extension")
-                st.execute("ATTACH '$uri' AS lake (DATA_PATH '$path', DUCKLAKE_VERSION '1.0')")
-            } }
+        private fun bootstrap(uri: String, path: String) {
+            NativeDucklake(uri, Path.of(path), version = "1.0").withConnection { }
         }
 
         @BeforeEach

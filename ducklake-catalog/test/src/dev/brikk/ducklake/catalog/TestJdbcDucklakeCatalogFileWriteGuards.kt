@@ -71,16 +71,11 @@ class TestJdbcDucklakeCatalogFileWriteGuards {
         val db = "enc_lake"
         server.createDatabase(db)
         val dataDir = Files.createTempDirectory("enc-lake-data")
-        DriverManager.getConnection("jdbc:duckdb:").use { c ->
+        NativeDucklake(
+            server.getDuckDbAttachUri(db), dataDir.toAbsolutePath(), alias = "enc", version = "1.0",
+            options = listOf("ENCRYPTED"),
+        ).withConnection { c ->
             c.createStatement().use { st ->
-                st.execute("INSTALL ducklake")
-                st.execute("LOAD ducklake")
-                st.execute("INSTALL postgres")
-                st.execute("LOAD postgres")
-                st.execute(
-                    "ATTACH '" + server.getDuckDbAttachUri(db).replace("'", "''") + "' AS enc (DATA_PATH '" +
-                        dataDir.toAbsolutePath().toString().replace("'", "''") + "', ENCRYPTED, DUCKLAKE_VERSION '1.0')",
-                )
                 st.execute("CREATE TABLE enc.main.t (id INTEGER)")
                 st.execute("INSERT INTO enc.main.t SELECT range FROM range(20)")
             }

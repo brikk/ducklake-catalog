@@ -73,17 +73,9 @@ class TestInlinedMetadataLayouts {
     fun readsFollowExternallyRenamedMetadataWithoutEnablingDevWrites() {
         TestingDucklakePostgreSqlCatalogServer().use { server ->
             val fixture = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "inlined-layouts")
-            val config = DucklakeCatalogConfig().apply {
-                catalogDatabaseUrl = fixture.jdbcUrl
-                catalogDatabaseUser = fixture.user
-                catalogDatabasePassword = fixture.password
-                dataPath = fixture.dataDir.toAbsolutePath().toString()
-                maxCatalogConnections = 1
-            }
-            DriverManager.getConnection("jdbc:duckdb:").use { native ->
+            val config = fixture.config(1)
+            NativeDucklake(fixture.duckDbAttachUri, fixture.dataDir.toAbsolutePath()).withConnection { native ->
                 native.createStatement().use { st ->
-                    st.execute("INSTALL ducklake; LOAD ducklake; INSTALL postgres; LOAD postgres")
-                    st.execute("ATTACH '${fixture.duckDbAttachUri}' AS lake (DATA_PATH '${fixture.dataDir.toAbsolutePath()}')")
                     st.execute("CREATE TABLE lake.test_schema.layout(i INTEGER)")
                     st.execute("INSERT INTO lake.test_schema.layout VALUES (11), (22)")
                 }

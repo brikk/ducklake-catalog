@@ -13,6 +13,8 @@
  */
 package dev.brikk.ducklake.catalog
 
+import dev.brikk.ducklake.catalog.testing.CatalogTestSupport
+
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
@@ -71,13 +73,7 @@ class TestJdbcDucklakeCatalogDuckDbOracleInterop {
         fun setUpClass() {
             server = TestingDucklakePostgreSqlCatalogServer()
             isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "duckdb-oracle-interop")
-            val config = DucklakeCatalogConfig().apply {
-                catalogDatabaseUrl = isolated.jdbcUrl
-                catalogDatabaseUser = isolated.user
-                catalogDatabasePassword = isolated.password
-                dataPath = isolated.dataDir.toAbsolutePath().toString()
-                maxCatalogConnections = 5
-            }
+            val config = isolated.config(5)
             catalog = JdbcDucklakeCatalog(config)
             catalog.createSchema(SCHEMA)
             schemaSnapshot = catalog.currentSnapshotId
@@ -99,30 +95,11 @@ class TestJdbcDucklakeCatalogDuckDbOracleInterop {
 
     /** A fresh stock-DuckDB session with the lake attached as `lake` (UTC so TIMESTAMPTZ text is stable). */
     private fun <T> withDuckDb(block: (Connection) -> T): T =
-        DriverManager.getConnection("jdbc:duckdb:").use { connection ->
-            connection.createStatement().use { st ->
-                st.execute("INSTALL ducklake")
-                st.execute("LOAD ducklake")
-                st.execute("INSTALL postgres")
-                st.execute("LOAD postgres")
-                st.execute("SET TimeZone = 'UTC'")
-                val dataPath = q(isolated.dataDir.toAbsolutePath().toString())
-                st.execute("ATTACH ${q(isolated.duckDbAttachUri)} AS lake (DATA_PATH $dataPath)")
-            }
-            block(connection)
-        }
+        NativeDucklake(isolated.duckDbAttachUri, isolated.dataDir.toAbsolutePath())
+            .withConnection(beforeAttach = { it.execute("SET TimeZone = 'UTC'") }, block = block)
 
     /** Runs [sql]; every row of its result set (none for a statement such as `COPY`), each cell as text. */
-    private fun Connection.rows(sql: String): List<List<String?>> =
-        createStatement().use { st ->
-            if (!st.execute(sql)) {
-                return emptyList()
-            }
-            st.resultSet.use { rs ->
-                val n = rs.metaData.columnCount
-                generateSequence { if (rs.next()) (1..n).map { rs.getString(it) } else null }.toList()
-            }
-        }
+    private fun Connection.rows(sql: String): List<List<String?>> = CatalogTestSupport.rows(this, sql)
 
     /** All rows of [sql] in DuckDB, every cell as its DuckDB text rendering. */
     private fun duck(sql: String): List<List<String?>> = withDuckDb { it.rows(sql) }

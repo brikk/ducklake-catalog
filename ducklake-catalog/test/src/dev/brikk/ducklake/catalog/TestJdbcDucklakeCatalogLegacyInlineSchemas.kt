@@ -40,13 +40,7 @@ class TestJdbcDucklakeCatalogLegacyInlineSchemas {
     fun open() {
         server = TestingDucklakePostgreSqlCatalogServer()
         fixture = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "legacy-inline")
-        catalog = JdbcDucklakeCatalog(DucklakeCatalogConfig().apply {
-            catalogDatabaseUrl = fixture.jdbcUrl
-            catalogDatabaseUser = fixture.user
-            catalogDatabasePassword = fixture.password
-            dataPath = fixture.dataDir.toAbsolutePath().toString()
-            maxCatalogConnections = 1
-        })
+        catalog = JdbcDucklakeCatalog(fixture.config(1))
     }
 
     @AfterAll

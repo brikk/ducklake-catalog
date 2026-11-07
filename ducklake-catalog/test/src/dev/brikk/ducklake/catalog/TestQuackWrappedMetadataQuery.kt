@@ -119,14 +119,11 @@ internal class TestQuackWrappedMetadataQuery {
         @Throws(Exception::class)
         private fun openAttachedConnection(): Connection {
             val conn = DriverManager.getConnection("jdbc:duckdb:")
+            NativeDucklake(
+                server.getDucklakeAttachUri(), dataDir.toAbsolutePath(), version = "1.0",
+                options = listOf("METADATA_CATALOG '$METADATA_CATALOG'"),
+            ).attach(conn) { it.execute("CREATE OR REPLACE SECRET (TYPE quack, TOKEN '" + server.getToken() + "')") }
             conn.createStatement().use { s ->
-                s.execute("INSTALL quack")
-                s.execute("LOAD quack")
-                s.execute("INSTALL ducklake")
-                s.execute("LOAD ducklake")
-                s.execute("CREATE OR REPLACE SECRET (TYPE quack, TOKEN '" + server.getToken() + "')")
-                s.execute("ATTACH '" + server.getDucklakeAttachUri() + "' AS lake " +
-                        "(DATA_PATH '" + dataDir.toAbsolutePath() + "', METADATA_CATALOG '" + METADATA_CATALOG + "', DUCKLAKE_VERSION '1.0')")
                 // USE the metadata catalog so bare ducklake_* references in jOOQ-rendered SQL
                 // resolve via the sibling catalog (matches what
                 // QuackBackedDuckDbCatalogUrl.connectionInitSql does in production).

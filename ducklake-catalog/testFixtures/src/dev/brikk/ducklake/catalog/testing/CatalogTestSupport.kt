@@ -13,6 +13,7 @@
  */
 package dev.brikk.ducklake.catalog.testing
 
+import dev.brikk.ducklake.catalog.DucklakeCatalogConfig
 import org.jooq.DSLContext
 import org.jooq.SQLDialect
 import org.jooq.conf.RenderQuotedNames
@@ -20,6 +21,7 @@ import org.jooq.conf.Settings
 import org.jooq.impl.DSL
 import org.jooq.tools.jdbc.JDBCUtils
 import java.sql.Connection
+import java.nio.file.Path
 
 /**
  * Bootstraps a [DSLContext] configured to match the runtime catalog
@@ -47,5 +49,34 @@ class CatalogTestSupport private constructor() {
             val dialect: SQLDialect = JDBCUtils.dialect(connection)
             return DSL.using(connection, dialect, JOOQ_SETTINGS)
         }
+
+        @JvmStatic
+        fun config(
+            jdbcUrl: String,
+            user: String,
+            password: String,
+            dataPath: Path,
+            maxConnections: Int,
+        ): DucklakeCatalogConfig = DucklakeCatalogConfig().apply {
+            catalogDatabaseUrl = jdbcUrl
+            catalogDatabaseUser = user
+            catalogDatabasePassword = password
+            this.dataPath = dataPath.toString()
+            maxCatalogConnections = maxConnections
+        }
+
+        @JvmStatic
+        fun rows(connection: Connection, sql: String): List<List<String?>> =
+            connection.createStatement().use { statement ->
+                if (!statement.execute(sql)) {
+                    return emptyList()
+                }
+                statement.resultSet.use { result ->
+                    val columns = result.metaData.columnCount
+                    generateSequence {
+                        if (result.next()) (1..columns).map { result.getString(it) } else null
+                    }.toList()
+                }
+            }
     }
 }

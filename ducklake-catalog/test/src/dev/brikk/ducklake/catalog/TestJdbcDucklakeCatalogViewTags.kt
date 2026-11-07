@@ -46,13 +46,7 @@ class TestJdbcDucklakeCatalogViewTags {
         fun setUpClass() {
             server = TestingDucklakePostgreSqlCatalogServer()
             isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "view-tags")
-            val config = DucklakeCatalogConfig().apply {
-                catalogDatabaseUrl = isolated.jdbcUrl
-                catalogDatabaseUser = isolated.user
-                catalogDatabasePassword = isolated.password
-                dataPath = isolated.dataDir.toAbsolutePath().toString()
-                maxCatalogConnections = 5
-            }
+            val config = isolated.config(5)
             catalog = JdbcDucklakeCatalog(config)
         }
 
@@ -160,16 +154,8 @@ class TestJdbcDucklakeCatalogViewTags {
             mapOf(DucklakeView.COMMENT_TAG_KEY to "written by another engine", "other.meta" to "{\"json\":true}"),
         )
 
-        DriverManager.getConnection("jdbc:duckdb:").use { connection ->
+        NativeDucklake(isolated.duckDbAttachUri, isolated.dataDir.toAbsolutePath()).withConnection { connection ->
             connection.createStatement().use { statement ->
-                statement.execute("INSTALL ducklake")
-                statement.execute("LOAD ducklake")
-                statement.execute("INSTALL postgres")
-                statement.execute("LOAD postgres")
-                statement.execute(
-                    "ATTACH '" + isolated.duckDbAttachUri.replace("'", "''") + "' AS lake (DATA_PATH '" +
-                        isolated.dataDir.toAbsolutePath().toString().replace("'", "''") + "')",
-                )
                 // The catalog loads (this is exactly what a non-quoted-list column_aliases breaks).
                 statement.executeQuery("SELECT count(*) FROM lake.test_schema.simple_table").use { rs ->
                     assertThat(rs.next()).isTrue()

@@ -58,19 +58,8 @@ class TestJdbcDucklakeCatalogOnMySqlSmoke {
             // Bootstrap the ducklake_* metadata schema in MySQL via a one-shot DuckDB ATTACH,
             // then DETACH/close. Only the bootstrap touches DuckDB's mysql extension; all
             // subsequent operations go through JdbcDucklakeCatalog's MySQL JDBC connection.
-            DriverManager.getConnection("jdbc:duckdb:").use { conn ->
-                conn.createStatement().use { stmt ->
-                    stmt.execute("INSTALL ducklake")
-                    stmt.execute("LOAD ducklake")
-                    stmt.execute("INSTALL mysql")
-                    stmt.execute("LOAD mysql")
-                    stmt.execute(
-                        "ATTACH '" + server!!.getDuckDbAttachUri() + "' AS lake " +
-                            "(DATA_PATH '" + dataDir.toAbsolutePath() + "', DUCKLAKE_VERSION '1.0')",
-                    )
-                    stmt.execute("DETACH lake")
-                }
-            }
+            NativeDucklake(server!!.getDuckDbAttachUri(), dataDir.toAbsolutePath(), version = "1.0")
+                .withConnection { }
 
             val config = DucklakeCatalogConfig().apply {
                 catalogDatabaseUrl = server!!.getJdbcUrl()

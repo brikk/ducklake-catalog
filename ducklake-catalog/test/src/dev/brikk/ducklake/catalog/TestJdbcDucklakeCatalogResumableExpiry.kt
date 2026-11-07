@@ -26,12 +26,7 @@ class TestJdbcDucklakeCatalogResumableExpiry {
     fun aCappedExpiryResumesToTheSameEndStateWithoutSchedulingLiveFiles(@TempDir directory: Path) {
         val file = directory.resolve("lake.db")
         val data = directory.resolve("data")
-        DriverManager.getConnection("jdbc:duckdb:").use { native ->
-            native.createStatement().use { st ->
-                st.execute("INSTALL ducklake; LOAD ducklake")
-                st.execute("ATTACH 'ducklake:$file' AS lake (DATA_PATH '$data', DUCKLAKE_VERSION '1.0')")
-            }
-        }
+        NativeDucklake("ducklake:$file", data, version = "1.0").withConnection { }
         val config = DucklakeCatalogConfig().apply { catalogDatabaseUrl = "jdbc:duckdb:$file" }
         // 2,500 data files (more than one cleanup page) plus one delete file each; table 30 is dropped.
         JdbcDucklakeCatalog(config).use { catalog -> seed(catalog, config.catalogDatabaseUrl!!) }
@@ -80,12 +75,7 @@ class TestJdbcDucklakeCatalogResumableExpiry {
     @Test
     fun aZeroBudgetExpiresSnapshotsAndDefersAllCleanup(@TempDir directory: Path) {
         val file = directory.resolve("lake.db")
-        DriverManager.getConnection("jdbc:duckdb:").use { native ->
-            native.createStatement().use { st ->
-                st.execute("INSTALL ducklake; LOAD ducklake")
-                st.execute("ATTACH 'ducklake:$file' AS lake (DATA_PATH '${directory.resolve("data")}', DUCKLAKE_VERSION '1.0')")
-            }
-        }
+        NativeDucklake("ducklake:$file", directory.resolve("data"), version = "1.0").withConnection { }
         val config = DucklakeCatalogConfig().apply { catalogDatabaseUrl = "jdbc:duckdb:$file" }
         JdbcDucklakeCatalog(config).use { catalog ->
             seed(catalog, config.catalogDatabaseUrl!!)
@@ -192,12 +182,7 @@ class TestJdbcDucklakeCatalogResumableExpiry {
 
     private fun native(directory: Path): Pair<Path, DucklakeCatalogConfig> {
         val file = directory.resolve("lake.db")
-        DriverManager.getConnection("jdbc:duckdb:").use { native ->
-            native.createStatement().use { st ->
-                st.execute("INSTALL ducklake; LOAD ducklake")
-                st.execute("ATTACH 'ducklake:$file' AS lake (DATA_PATH '${directory.resolve("data")}', DUCKLAKE_VERSION '1.0')")
-            }
-        }
+        NativeDucklake("ducklake:$file", directory.resolve("data"), version = "1.0").withConnection { }
         return file to DucklakeCatalogConfig().apply { catalogDatabaseUrl = "jdbc:duckdb:$file" }
     }
 

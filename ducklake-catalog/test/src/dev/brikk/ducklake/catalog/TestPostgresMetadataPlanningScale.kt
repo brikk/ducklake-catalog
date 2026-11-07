@@ -40,10 +40,7 @@ class TestPostgresMetadataPlanningScale {
     fun seed(@TempDir directory: Path) {
         root = directory
         server = TestingDucklakePostgreSqlCatalogServer()
-        DriverManager.getConnection("jdbc:duckdb:").use { conn -> conn.createStatement().use { st ->
-            st.execute("INSTALL ducklake; LOAD ducklake; INSTALL postgres; LOAD postgres")
-            st.execute("ATTACH '${server.getDuckDbAttachUri()}' AS lake (DATA_PATH '$directory/data', DUCKLAKE_VERSION '1.0')")
-        } }
+        NativeDucklake(server.getDuckDbAttachUri(), directory.resolve("data"), version = "1.0").withConnection { }
         DriverManager.getConnection(server.getJdbcUrl(), server.getUser(), server.getPassword()).use { conn ->
             conn.createStatement().use { st ->
                 // Synthetic metadata only: no physical files, writers, GC or destructive filesystem operations.

@@ -30,8 +30,11 @@ internal class Spec11MySqlFixture : AutoCloseable {
 
     fun nativeRows(sql: String, version: String = "1.1", migrate: Boolean = false): List<List<String?>> {
         Spec11DuckDbBackendFixture.requirePinnedJdbc()
-        return DriverManager.getConnection("jdbc:duckdb:").use { c -> c.createStatement().use { s ->
-            s.execute("INSTALL ducklake; LOAD ducklake; INSTALL mysql; LOAD mysql")
+        val attachment = NativeDucklake(
+            server.getDuckDbAttachUri(), data, version = version,
+            options = listOf("METADATA_SCHEMA 'ducklake'", "AUTOMATIC_MIGRATION $migrate"),
+        )
+        return attachment.withStatement(beforeAttach = { s ->
             s.executeQuery("PRAGMA version").use { r ->
                 check(r.next()); assertThat(r.getString(1)).isEqualTo("v2.0.0"); assertThat(r.getString(2)).isEqualTo("d54cbbe3df")
             }
@@ -44,19 +47,16 @@ internal class Spec11MySqlFixture : AutoCloseable {
             if (!initialized) {
                 // The generic initializer creates tables in the selected database but subsequent reads
                 // default to `main`. Close it and reopen with the actual MySQL database/schema explicitly.
-                s.execute("ATTACH '${server.getDuckDbAttachUri()}' AS seed " +
-                    "(DATA_PATH '$data',DUCKLAKE_VERSION '$version',AUTOMATIC_MIGRATION FALSE)")
+                attachment.copy(alias = "seed", options = listOf("AUTOMATIC_MIGRATION FALSE")).attach(s.connection)
                 s.execute("DETACH seed")
                 initialized = true
             }
-            s.execute("ATTACH '${server.getDuckDbAttachUri()}' AS lake " +
-                "(DATA_PATH '$data',METADATA_SCHEMA 'ducklake',DUCKLAKE_VERSION '$version',AUTOMATIC_MIGRATION $migrate)")
+        }) { s ->
             val rows = if (s.execute(sql)) s.resultSet.use { r -> buildList {
                 while (r.next()) add((1..r.metaData.columnCount).map { r.getString(it) })
             } } else emptyList()
-            s.execute("DETACH lake")
             rows
-        } }
+        }
     }
 
     fun metadata(sql: String) {

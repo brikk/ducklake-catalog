@@ -36,13 +36,7 @@ class TestJdbcDucklakeCatalogReadSession {
         private lateinit var writer: JdbcDucklakeCatalog
 
         private fun open(): JdbcDucklakeCatalog = JdbcDucklakeCatalog(
-            DucklakeCatalogConfig().apply {
-                catalogDatabaseUrl = isolated.jdbcUrl
-                catalogDatabaseUser = isolated.user
-                catalogDatabasePassword = isolated.password
-                dataPath = isolated.dataDir.toAbsolutePath().toString()
-                maxCatalogConnections = 4
-            },
+            isolated.config(4),
         )
 
         @BeforeAll

@@ -48,17 +48,9 @@ class TestConcurrentCommitOnLocalDuckDb {
             val catalogFile = catalogDir.resolve("lake.db")
             val dataDir = catalogDir.resolve("data")
             Files.createDirectories(dataDir)
-            DriverManager.getConnection("jdbc:duckdb:").use { conn ->
-                conn.createStatement().use { stmt ->
-                    stmt.execute("INSTALL ducklake")
-                    stmt.execute("LOAD ducklake")
-                    stmt.execute(
-                        "ATTACH 'ducklake:" + catalogFile.toAbsolutePath() + "' AS lake " +
-                            "(DATA_PATH '" + dataDir.toAbsolutePath() + "', DUCKLAKE_VERSION '1.0')",
-                    )
-                    stmt.execute("DETACH lake")
-                }
-            }
+            NativeDucklake(
+                "ducklake:${catalogFile.toAbsolutePath()}", dataDir.toAbsolutePath(), version = "1.0",
+            ).withConnection { }
             catalog = JdbcDucklakeCatalog(
                 DucklakeCatalogConfig().apply {
                     catalogDatabaseUrl = "jdbc:duckdb:" + catalogFile.toAbsolutePath()

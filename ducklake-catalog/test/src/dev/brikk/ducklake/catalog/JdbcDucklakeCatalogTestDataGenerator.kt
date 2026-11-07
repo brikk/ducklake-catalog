@@ -15,6 +15,7 @@ package dev.brikk.ducklake.catalog
 
 import java.nio.file.Files
 import java.nio.file.Path
+import dev.brikk.ducklake.catalog.testing.CatalogTestSupport
 import java.sql.DriverManager
 import java.util.Comparator
 import java.util.Locale
@@ -38,15 +39,11 @@ object JdbcDucklakeCatalogTestDataGenerator {
 
         val attachUri = server.getDuckDbAttachUri(databaseName)
         DriverManager.getConnection("jdbc:duckdb:").use { connection ->
+            NativeDucklake(
+                attachUri, dataDir.toAbsolutePath(), alias = "ducklake_db", version = "1.0",
+                options = listOf("AUTOMATIC_MIGRATION FALSE"),
+            ).attach(connection)
             connection.createStatement().use { statement ->
-                statement.execute("INSTALL ducklake")
-                statement.execute("LOAD ducklake")
-                statement.execute("INSTALL postgres")
-                statement.execute("LOAD postgres")
-                statement.execute(
-                    "ATTACH '" + escapeSql(attachUri) + "' AS ducklake_db (DATA_PATH '" +
-                        escapeSql(dataDir.toAbsolutePath().toString()) + "', DUCKLAKE_VERSION '1.0', AUTOMATIC_MIGRATION FALSE)",
-                )
 
                 statement.execute("CREATE SCHEMA ducklake_db.test_schema")
 
@@ -144,10 +141,6 @@ object JdbcDucklakeCatalogTestDataGenerator {
         return "ducklake_$normalized"
     }
 
-    private fun escapeSql(value: String): String {
-        return value.replace("'", "''")
-    }
-
     @JvmRecord
     data class IsolatedCatalog(
         val jdbcUrl: String,
@@ -156,5 +149,8 @@ object JdbcDucklakeCatalogTestDataGenerator {
         val dataDir: Path,
         /** `ducklake:postgres:...` URI a DuckDB `ATTACH` uses to open this same catalog. */
         val duckDbAttachUri: String,
-    )
+    ) {
+        fun config(maxConnections: Int): DucklakeCatalogConfig =
+            CatalogTestSupport.config(jdbcUrl, user, password, dataDir.toAbsolutePath(), maxConnections)
+    }
 }

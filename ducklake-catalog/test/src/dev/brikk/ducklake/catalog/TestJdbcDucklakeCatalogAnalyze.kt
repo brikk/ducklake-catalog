@@ -56,13 +56,7 @@ class TestJdbcDucklakeCatalogAnalyze {
             server = TestingDucklakePostgreSqlCatalogServer()
             isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "analyze-table")
 
-            val config = DucklakeCatalogConfig().apply {
-                catalogDatabaseUrl = isolated.jdbcUrl
-                catalogDatabaseUser = isolated.user
-                catalogDatabasePassword = isolated.password
-                dataPath = isolated.dataDir.toAbsolutePath().toString()
-                maxCatalogConnections = 5
-            }
+            val config = isolated.config(5)
             val cat = JdbcDucklakeCatalog(config)
             catalog = cat
 

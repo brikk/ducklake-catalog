@@ -60,13 +60,7 @@ class TestApplyDeleteFragmentsEndSnapshotsPrior {
             server = TestingDucklakePostgreSqlCatalogServer()
             isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "apply-delete-fragments-end-snapshot")
 
-            val config = DucklakeCatalogConfig().apply {
-                catalogDatabaseUrl = isolated.jdbcUrl
-                catalogDatabaseUser = isolated.user
-                catalogDatabasePassword = isolated.password
-                dataPath = isolated.dataDir.toAbsolutePath().toString()
-                maxCatalogConnections = 5
-            }
+            val config = isolated.config(5)
             val cat = JdbcDucklakeCatalog(config)
             catalog = cat
 

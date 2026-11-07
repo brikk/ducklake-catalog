@@ -26,15 +26,16 @@ class TestCurrentColumnBounds {
     @Test
     fun nativeTableBoundsMatchTheFileAggregationAndDeletesOnlyKeepThemWide(@TempDir dir: Path) {
         val file = dir.resolve("lake.db")
-        fun native(sql: String) = DriverManager.getConnection("jdbc:duckdb:").use { c -> c.createStatement().use { s ->
-            s.execute("INSTALL ducklake; LOAD ducklake")
-            s.execute("ATTACH 'ducklake:$file' AS lake (DATA_PATH '${dir.resolve("data")}', DUCKLAKE_VERSION '1.0', AUTOMATIC_MIGRATION FALSE)")
-            s.execute(sql)
-            s.execute("DETACH lake")
-        } }
-        native("CREATE TABLE lake.t(i INTEGER, d DOUBLE, s VARCHAR); " +
-            "CALL lake.set_option('data_inlining_row_limit', 0, table_name => 't'); " +
-            "INSERT INTO lake.t VALUES (5, 1.5, 'b'), (10, NULL, 'a'); INSERT INTO lake.t VALUES (-3, 'nan'::DOUBLE, 'z')")
+        val native = NativeDucklake(
+            "ducklake:$file", dir.resolve("data"), version = "1.0",
+            options = listOf("AUTOMATIC_MIGRATION FALSE"),
+        )
+        native.withStatement { statement ->
+            statement.execute("CREATE TABLE lake.t(i INTEGER, d DOUBLE, s VARCHAR)")
+            statement.execute("CALL lake.set_option('data_inlining_row_limit', 0, table_name => 't')")
+            statement.execute("INSERT INTO lake.t VALUES (5, 1.5, 'b'), (10, NULL, 'a')")
+            statement.execute("INSERT INTO lake.t VALUES (-3, 'nan'::DOUBLE, 'z')")
+        }
         JdbcDucklakeCatalog(DucklakeCatalogConfig().apply { catalogDatabaseUrl = "jdbc:duckdb:$file" }).use { c ->
             assertThatThrownBy { c.getCurrentColumnBounds(1) }.isInstanceOf(DucklakeInvalidOperationException::class.java)
                 .hasMessageContaining("readSession")
@@ -54,7 +55,7 @@ class TestCurrentColumnBounds {
             assertThat(bounds.getValue(ids.getValue("s")).let { it.minValue to it.maxValue }).isEqualTo("a" to "z")
         }
         // A partial delete of the max row never narrows the gross bounds: a superset, not exact MIN/MAX.
-        native("DELETE FROM lake.t WHERE i = 10")
+        native.withStatement { it.execute("DELETE FROM lake.t WHERE i = 10") }
         fun currentI(): DucklakeColumnBounds? = JdbcDucklakeCatalog(DucklakeCatalogConfig().apply { catalogDatabaseUrl = "jdbc:duckdb:$file" }).use { c ->
             c.readSession(Supplier {
                 val table = c.getTable("main", "t", c.currentSnapshotId)!!
@@ -64,20 +65,21 @@ class TestCurrentColumnBounds {
         }
         assertThat(currentI()!!.let { it.minValue to it.maxValue }).isEqualTo("-3" to "10")
         // Native DuckLake drops the table's rows when a delete retires a whole file: omitted = unknown, fall back.
-        native("DELETE FROM lake.t WHERE i = -3")
+        native.withStatement { it.execute("DELETE FROM lake.t WHERE i = -3") }
         assertThat(currentI()).isNull()
     }
 
     @Test
     fun aColumnWithoutATableLevelRowIsOmittedAsUnknown(@TempDir dir: Path) {
         val file = dir.resolve("lake.db")
-        DriverManager.getConnection("jdbc:duckdb:").use { c -> c.createStatement().use { s ->
-            s.execute("INSTALL ducklake; LOAD ducklake")
-            s.execute("ATTACH 'ducklake:$file' AS lake (DATA_PATH '${dir.resolve("data")}', DUCKLAKE_VERSION '1.0', AUTOMATIC_MIGRATION FALSE)")
-            s.execute("CREATE TABLE lake.t(i INTEGER, j INTEGER); CALL lake.set_option('data_inlining_row_limit', 0, table_name => 't'); " +
-                "INSERT INTO lake.t VALUES (1, 2)")
-            s.execute("DETACH lake")
-        } }
+        NativeDucklake(
+            "ducklake:$file", dir.resolve("data"), version = "1.0",
+            options = listOf("AUTOMATIC_MIGRATION FALSE"),
+        ).withStatement { statement ->
+            statement.execute("CREATE TABLE lake.t(i INTEGER, j INTEGER)")
+            statement.execute("CALL lake.set_option('data_inlining_row_limit', 0, table_name => 't')")
+            statement.execute("INSERT INTO lake.t VALUES (1, 2)")
+        }
         DriverManager.getConnection("jdbc:duckdb:$file").use { c -> c.createStatement().use {
             it.execute("DELETE FROM ducklake_table_column_stats WHERE column_id = (SELECT max(column_id) FROM ducklake_column)")
         } }

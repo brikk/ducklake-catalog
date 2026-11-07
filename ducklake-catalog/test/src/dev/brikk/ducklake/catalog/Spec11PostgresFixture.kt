@@ -31,8 +31,12 @@ internal class Spec11PostgresFixture(private val migrate: Boolean = false, priva
 
     fun nativeRows(sql: String): List<List<String?>> {
         Spec11DuckDbBackendFixture.requirePinnedJdbc()
-        return DriverManager.getConnection("jdbc:duckdb:").use { c -> c.createStatement().use { s ->
-            s.execute("INSTALL ducklake; LOAD ducklake; INSTALL postgres; LOAD postgres")
+        val version = if (migrate && !initialized) "1.0" else formatVersion
+        val attachment = NativeDucklake(
+            server.getDuckDbAttachUri(), data, version = version,
+            options = listOf("AUTOMATIC_MIGRATION ${migrate && initialized}"),
+        )
+        return attachment.withStatement(beforeAttach = { s ->
             s.executeQuery("PRAGMA version").use { r ->
                 check(r.next())
                 assertThat(r.getString(1)).isEqualTo("v2.0.0")
@@ -51,17 +55,13 @@ internal class Spec11PostgresFixture(private val migrate: Boolean = false, priva
                 assertThat(r.getString(3)).isEqualTo("core")
             }
             s.executeQuery("SELECT current_setting('allow_unsigned_extensions')").use { r -> check(r.next()); assertThat(r.getBoolean(1)).isFalse() }
-            val version = if (migrate && !initialized) "1.0" else formatVersion
-            s.execute("ATTACH '${server.getDuckDbAttachUri().replace("'", "''")}' AS lake " +
-                "(DATA_PATH '${data.toString().replace("'", "''")}',DUCKLAKE_VERSION '$version'," +
-                "AUTOMATIC_MIGRATION ${if (migrate && initialized) "TRUE" else "FALSE"})")
+        }) { s ->
             val rows = if (s.execute(sql)) s.resultSet.use { r -> buildList {
                 while (r.next()) add((1..r.metaData.columnCount).map { r.getString(it) })
             } } else emptyList()
-            s.execute("DETACH lake")
             initialized = true
             rows
-        } }
+        }
     }
 
     fun metadata(sql: String) {

@@ -26,12 +26,7 @@ class TestJdbcDucklakeCatalogExpirationScale {
     @Test
     fun localDuckDb(@TempDir directory: Path) {
         val file = directory.resolve("lake.db")
-        DriverManager.getConnection("jdbc:duckdb:").use { native ->
-            native.createStatement().use { st ->
-                st.execute("INSTALL ducklake; LOAD ducklake")
-                st.execute("ATTACH 'ducklake:$file' AS lake (DATA_PATH '$directory/data', DUCKLAKE_VERSION '1.0')")
-            }
-        }
+        NativeDucklake("ducklake:$file", directory.resolve("data"), version = "1.0").withConnection { }
         val config = DucklakeCatalogConfig().apply { catalogDatabaseUrl = "jdbc:duckdb:$file" }
         DriverManager.getConnection(config.catalogDatabaseUrl).use { conn -> exercise(config, conn, DirectMetadataQuery()) }
     }

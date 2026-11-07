@@ -48,13 +48,7 @@ class TestJdbcDucklakeCatalogDeleteReadSnapshotGuard {
         fun setUpClass() {
             server = TestingDucklakePostgreSqlCatalogServer()
             isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "delete-read-guard")
-            val config = DucklakeCatalogConfig().apply {
-                catalogDatabaseUrl = isolated.jdbcUrl
-                catalogDatabaseUser = isolated.user
-                catalogDatabasePassword = isolated.password
-                dataPath = isolated.dataDir.toAbsolutePath().toString()
-                maxCatalogConnections = 5
-            }
+            val config = isolated.config(5)
             catalog = JdbcDucklakeCatalog(config)
             val snapshot = catalog.currentSnapshotId
             tableId = catalog.getTable("test_schema", "partitioned_table", snapshot)!!.tableId

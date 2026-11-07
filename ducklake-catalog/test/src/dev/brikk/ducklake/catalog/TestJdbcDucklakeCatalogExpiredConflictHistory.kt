@@ -34,13 +34,7 @@ class TestJdbcDucklakeCatalogExpiredConflictHistory {
         fun start() {
             server = TestingDucklakePostgreSqlCatalogServer()
             isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "expired-conflict-history")
-            catalog = JdbcDucklakeCatalog(DucklakeCatalogConfig().apply {
-                catalogDatabaseUrl = isolated.jdbcUrl
-                catalogDatabaseUser = isolated.user
-                catalogDatabasePassword = isolated.password
-                dataPath = isolated.dataDir.toAbsolutePath().toString()
-                maxCatalogConnections = 5
-            })
+            catalog = JdbcDucklakeCatalog(isolated.config(5))
         }
 
         @AfterAll
@@ -166,12 +160,10 @@ class TestJdbcDucklakeCatalogExpiredConflictHistory {
         }
     }
 
-    private fun <T> withDuckDb(action: (Connection) -> T): T = DriverManager.getConnection("jdbc:duckdb:").use { connection ->
-        connection.exec("INSTALL ducklake; LOAD ducklake; INSTALL postgres; LOAD postgres")
-        connection.exec("ATTACH '${isolated.duckDbAttachUri.replace("'", "''")}' AS lake " +
-            "(DATA_PATH '${isolated.dataDir.toAbsolutePath().toString().replace("'", "''")}', DATA_INLINING_ROW_LIMIT 0)")
-        action(connection)
-    }
+    private fun <T> withDuckDb(action: (Connection) -> T): T = NativeDucklake(
+        isolated.duckDbAttachUri, isolated.dataDir.toAbsolutePath(),
+        options = listOf("DATA_INLINING_ROW_LIMIT 0"),
+    ).withConnection(block = action)
 
     private fun Connection.exec(sql: String) = createStatement().use { it.execute(sql); Unit }
 

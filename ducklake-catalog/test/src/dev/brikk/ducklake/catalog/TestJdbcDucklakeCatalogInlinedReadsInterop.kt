@@ -41,25 +41,11 @@ class TestJdbcDucklakeCatalogInlinedReadsInterop {
         fun setUpClass() {
             server = TestingDucklakePostgreSqlCatalogServer()
             isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "inlined-reads")
-            val config = DucklakeCatalogConfig().apply {
-                catalogDatabaseUrl = isolated.jdbcUrl
-                catalogDatabaseUser = isolated.user
-                catalogDatabasePassword = isolated.password
-                dataPath = isolated.dataDir.toAbsolutePath().toString()
-                maxCatalogConnections = 5
-            }
+            val config = isolated.config(5)
             catalog = JdbcDucklakeCatalog(config)
             // Rows are inlined by default (data_inlining_row_limit = 10); hostile column names.
-            DriverManager.getConnection("jdbc:duckdb:").use { c ->
+            NativeDucklake(isolated.duckDbAttachUri, isolated.dataDir.toAbsolutePath()).withConnection { c ->
                 c.createStatement().use { st ->
-                    st.execute("INSTALL ducklake")
-                    st.execute("LOAD ducklake")
-                    st.execute("INSTALL postgres")
-                    st.execute("LOAD postgres")
-                    st.execute(
-                        "ATTACH '" + isolated.duckDbAttachUri.replace("'", "''") + "' AS lake (DATA_PATH '" +
-                            isolated.dataDir.toAbsolutePath().toString().replace("'", "''") + "')",
-                    )
                     st.execute(
                         "CREATE TABLE lake.test_schema.hostile (\"My Col\" INTEGER, \"select\" VARCHAR, \"Order\" INTEGER)",
                     )

@@ -53,13 +53,7 @@ class TestJdbcDucklakeCatalogUpstreamFileShapesInterop {
         fun setUpClass() {
             server = TestingDucklakePostgreSqlCatalogServer()
             isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "upstream-file-shapes")
-            val config = DucklakeCatalogConfig().apply {
-                catalogDatabaseUrl = isolated.jdbcUrl
-                catalogDatabaseUser = isolated.user
-                catalogDatabasePassword = isolated.password
-                dataPath = isolated.dataDir.toAbsolutePath().toString()
-                maxCatalogConnections = 5
-            }
+            val config = isolated.config(5)
             catalog = JdbcDucklakeCatalog(config)
         }
 
@@ -76,19 +70,7 @@ class TestJdbcDucklakeCatalogUpstreamFileShapesInterop {
     }
 
     private fun <T> withDuckDb(block: (Connection) -> T): T =
-        DriverManager.getConnection("jdbc:duckdb:").use { connection ->
-            connection.createStatement().use { statement ->
-                statement.execute("INSTALL ducklake")
-                statement.execute("LOAD ducklake")
-                statement.execute("INSTALL postgres")
-                statement.execute("LOAD postgres")
-                statement.execute(
-                    "ATTACH '" + isolated.duckDbAttachUri.replace("'", "''") + "' AS lake (DATA_PATH '" +
-                        isolated.dataDir.toAbsolutePath().toString().replace("'", "''") + "')",
-                )
-            }
-            block(connection)
-        }
+        NativeDucklake(isolated.duckDbAttachUri, isolated.dataDir.toAbsolutePath()).withConnection(block = block)
 
     private fun duck(sql: String): List<Long> =
         withDuckDb { c ->

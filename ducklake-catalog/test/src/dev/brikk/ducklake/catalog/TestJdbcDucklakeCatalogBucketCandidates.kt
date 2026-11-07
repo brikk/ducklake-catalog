@@ -24,13 +24,7 @@ class TestJdbcDucklakeCatalogBucketCandidates {
     fun nanAndNestedZeroBucketsRemainUnmodifiedAndAllFilesAreOffered() {
         TestingDucklakePostgreSqlCatalogServer().use { server ->
             val fixture = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "bucket-candidates")
-            val config = DucklakeCatalogConfig().apply {
-                catalogDatabaseUrl = fixture.jdbcUrl
-                catalogDatabaseUser = fixture.user
-                catalogDatabasePassword = fixture.password
-                dataPath = fixture.dataDir.toAbsolutePath().toString()
-                maxCatalogConnections = 1
-            }
+            val config = fixture.config(1)
             DriverManager.getConnection("jdbc:duckdb:").use { native -> native.createStatement().use { st ->
                 st.execute("LOAD ducklake; LOAD postgres")
                 st.execute("ATTACH '${fixture.duckDbAttachUri}' AS lake (DATA_PATH '${fixture.dataDir.toAbsolutePath()}',METADATA_CATALOG 'meta')")

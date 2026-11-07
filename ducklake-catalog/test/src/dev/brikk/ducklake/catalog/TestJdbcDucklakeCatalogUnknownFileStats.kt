@@ -42,13 +42,7 @@ class TestJdbcDucklakeCatalogUnknownFileStats {
             server = TestingDucklakePostgreSqlCatalogServer()
             isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "unknown-file-stats")
             catalog = JdbcDucklakeCatalog(
-                DucklakeCatalogConfig().apply {
-                    catalogDatabaseUrl = isolated.jdbcUrl
-                    catalogDatabaseUser = isolated.user
-                    catalogDatabasePassword = isolated.password
-                    dataPath = isolated.dataDir.toAbsolutePath().toString()
-                    maxCatalogConnections = 5
-                },
+                isolated.config(5),
             )
         }
 
@@ -115,14 +109,7 @@ class TestJdbcDucklakeCatalogUnknownFileStats {
         ) { rs -> if (rs.next()) (1..4).map { rs.getString(it) } else emptyList() }
 
     private fun <T> withOracle(block: (Connection) -> T): T =
-        DriverManager.getConnection("jdbc:duckdb:").use { connection ->
-            connection.createStatement().use { statement ->
-                statement.execute("INSTALL ducklake; LOAD ducklake; INSTALL postgres; LOAD postgres")
-                statement.execute("ATTACH '${isolated.duckDbAttachUri.replace("'", "''")}' AS lake " +
-                    "(DATA_PATH '${isolated.dataDir.toAbsolutePath()}')")
-            }
-            block(connection)
-        }
+        NativeDucklake(isolated.duckDbAttachUri, isolated.dataDir.toAbsolutePath()).withConnection(block = block)
 
     private fun oracleLongs(query: String): List<Long> = withOracle { connection ->
         connection.createStatement().use { statement ->
@@ -452,16 +439,8 @@ class TestJdbcDucklakeCatalogUnknownFileStats {
         val cols = newTable()
         catalog!!.commitInsert(cols.tableId, listOf(unknownFragment("ddb/a.parquet", cols)))
         val tableName = cols.tableName
-        DriverManager.getConnection("jdbc:duckdb:").use { conn ->
+        withOracle { conn ->
             conn.createStatement().use { st ->
-                st.execute("INSTALL ducklake")
-                st.execute("LOAD ducklake")
-                st.execute("INSTALL postgres")
-                st.execute("LOAD postgres")
-                st.execute(
-                    "ATTACH '${isolated.duckDbAttachUri.replace("'", "''")}' AS lake " +
-                        "(DATA_PATH '${isolated.dataDir.toAbsolutePath()}')",
-                )
                 // The data file does not exist, so no scan — but the metadata (stats included) must load.
                 st.executeQuery(
                     "SELECT file_count, file_size_bytes FROM ducklake_table_info('lake') WHERE table_name = '$tableName'",

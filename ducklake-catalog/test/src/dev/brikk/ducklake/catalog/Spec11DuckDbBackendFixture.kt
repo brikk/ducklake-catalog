@@ -49,10 +49,16 @@ internal class Spec11DuckDbBackendFixture(
     }
 
     fun nativeRows(sql: String): List<List<String?>> {
-        return DriverManager.getConnection("jdbc:duckdb:").use { c -> c.createStatement().use { s ->
+        val target = server?.getQuackAttachUri() ?: file.toString()
+        val version = if (!initialized && migrate) "1.0" else formatVersion
+        val attachment = NativeDucklake(
+            "ducklake:$target", data, version = version,
+            options = listOf("METADATA_CATALOG 'meta'", "AUTOMATIC_MIGRATION ${initialized && migrate}"),
+        )
+        return DriverManager.getConnection("jdbc:duckdb:").use { c ->
+            attachment.attach(c) { s ->
             // DuckDB's JDBC metadata reports "1.0"; qualify the published artifact independently.
             requirePinnedJdbc()
-            s.execute("INSTALL ducklake; LOAD ducklake")
             s.executeQuery("PRAGMA version").use { r ->
                 assertThat(r.next()).isTrue()
                 assertThat(r.getString(1)).isEqualTo("v2.0.0")
@@ -64,20 +70,17 @@ internal class Spec11DuckDbBackendFixture(
                 assertThat(r.getString(1)).isEqualTo("417a9117f5")
                 assertThat(r.getBoolean(2)).isFalse()
             }
-            val target = if (server == null) file.toString() else {
-                s.execute("INSTALL quack; LOAD quack; CREATE SECRET(TYPE quack,TOKEN ${q(server.getToken())})")
+            if (server != null) {
+                s.execute("CREATE SECRET(TYPE quack,TOKEN ${q(server.getToken())})")
                 s.executeQuery("SELECT extension_version FROM duckdb_extensions() WHERE extension_name='quack'").use { r ->
                     assertThat(r.next()).isTrue()
                     assertThat(r.getString(1)).isEqualTo("f96420ed46")
                 }
-                server.getQuackAttachUri()
             }
-            val version = if (!initialized && migrate) "1.0" else formatVersion
-            s.execute("ATTACH ${q("ducklake:$target")} AS lake(DATA_PATH ${q(data.toString())},METADATA_CATALOG 'meta'," +
-                "DUCKLAKE_VERSION '$version',AUTOMATIC_MIGRATION ${if (initialized && migrate) "TRUE" else "FALSE"})")
+            }
             initialized = true
-            executeAndDetach(c, s, sql)
-        } }
+            c.createStatement().use { s -> executeAndDetach(c, s, sql) }
+        }
     }
 
     private fun executeAndDetach(c: Connection, s: Statement, sql: String): List<List<String?>> = try {

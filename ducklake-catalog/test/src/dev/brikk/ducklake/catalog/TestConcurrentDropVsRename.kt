@@ -32,13 +32,7 @@ class TestConcurrentDropVsRename {
         fun setUpClass() {
             server = TestingDucklakePostgreSqlCatalogServer()
             val isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "concurrent-drop-rename")
-            catalog = JdbcDucklakeCatalog(DucklakeCatalogConfig().apply {
-                catalogDatabaseUrl = isolated.jdbcUrl
-                catalogDatabaseUser = isolated.user
-                catalogDatabasePassword = isolated.password
-                dataPath = isolated.dataDir.toAbsolutePath().toString()
-                maxCatalogConnections = 5
-            })
+            catalog = JdbcDucklakeCatalog(isolated.config(5))
         }
 
         @JvmStatic

@@ -40,13 +40,7 @@ class TestJdbcDucklakeCatalogConcurrentCommit {
             server = TestingDucklakePostgreSqlCatalogServer()
             val isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server!!, "concurrent-commit")
 
-            val config = DucklakeCatalogConfig().apply {
-                catalogDatabaseUrl = isolated.jdbcUrl
-                catalogDatabaseUser = isolated.user
-                catalogDatabasePassword = isolated.password
-                dataPath = isolated.dataDir.toAbsolutePath().toString()
-                maxCatalogConnections = 5
-            }
+            val config = isolated.config(5)
             catalog = JdbcDucklakeCatalog(config)
         }
 

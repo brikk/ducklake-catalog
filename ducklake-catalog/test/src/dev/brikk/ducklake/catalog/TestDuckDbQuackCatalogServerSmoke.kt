@@ -36,16 +36,11 @@ internal class TestDuckDbQuackCatalogServerSmoke {
     @Test
     fun clientAttachesDucklakeViaQuackAndRoundTripsAQuery() {
         DriverManager.getConnection("jdbc:duckdb:").use { client ->
+            NativeDucklake(
+                server!!.getDucklakeAttachUri(), dataDir!!.toAbsolutePath(), version = "1.0",
+                options = listOf("METADATA_CATALOG 'smoke'"),
+            ).attach(client) { it.execute("CREATE SECRET (TYPE quack, TOKEN '" + server!!.getToken() + "')") }
             client.createStatement().use { s ->
-                s.execute("INSTALL quack")
-                s.execute("LOAD quack")
-                s.execute("INSTALL ducklake")
-                s.execute("LOAD ducklake")
-                s.execute("CREATE SECRET (TYPE quack, TOKEN '" + server!!.getToken() + "')")
-                s.execute(
-                    "ATTACH '" + server!!.getDucklakeAttachUri() + "' AS lake " +
-                        "(DATA_PATH '" + dataDir!!.toAbsolutePath() + "', METADATA_CATALOG 'smoke', DUCKLAKE_VERSION '1.0')"
-                )
                 s.execute("USE lake")
                 s.execute("CREATE TABLE t (x INTEGER, name VARCHAR)")
                 s.execute("INSERT INTO t VALUES (42, 'world'), (7, 'hi')")

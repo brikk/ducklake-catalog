@@ -39,13 +39,7 @@ class TestJdbcDucklakeCatalogExpireSnapshotsDropsInlinedTables {
         fun setUpClass() {
             server = TestingDucklakePostgreSqlCatalogServer()
             isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "expire-inlined")
-            val config = DucklakeCatalogConfig().apply {
-                catalogDatabaseUrl = isolated.jdbcUrl
-                catalogDatabaseUser = isolated.user
-                catalogDatabasePassword = isolated.password
-                dataPath = isolated.dataDir.toAbsolutePath().toString()
-                maxCatalogConnections = 5
-            }
+            val config = isolated.config(5)
             catalog = JdbcDucklakeCatalog(config)
         }
 
@@ -79,16 +73,8 @@ class TestJdbcDucklakeCatalogExpireSnapshotsDropsInlinedTables {
     fun expiringADroppedTableRemovesItsMetadataAndDropsItsPhysicalInlinedTables() {
         // A table with an inlined-data table (small insert) AND an inlined-delete table (a small
         // DELETE against a flushed Parquet file with inlining on), then DROP it — all via DuckDB.
-        DriverManager.getConnection("jdbc:duckdb:").use { c ->
+        NativeDucklake(isolated.duckDbAttachUri, isolated.dataDir.toAbsolutePath()).withConnection { c ->
             c.createStatement().use { st ->
-                st.execute("INSTALL ducklake")
-                st.execute("LOAD ducklake")
-                st.execute("INSTALL postgres")
-                st.execute("LOAD postgres")
-                st.execute(
-                    "ATTACH '" + isolated.duckDbAttachUri.replace("'", "''") + "' AS lake (DATA_PATH '" +
-                        isolated.dataDir.toAbsolutePath().toString().replace("'", "''") + "')",
-                )
                 st.execute("CREATE TABLE lake.test_schema.gone (id INTEGER)")
                 st.execute("INSERT INTO lake.test_schema.gone SELECT range FROM range(50)") // > limit -> parquet
                 st.execute("DELETE FROM lake.test_schema.gone WHERE id = 7") // 1 row -> inlined delete
