@@ -32,15 +32,10 @@ import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_MACRO
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_MACRO_IMPL
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_MACRO_PARAMETERS
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_METADATA
-import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_NAME_MAPPING
-import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_PARTITION_COLUMN
-import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_PARTITION_INFO
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SCHEMA
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SCHEMA_VERSIONS
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SNAPSHOT
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SNAPSHOT_CHANGES
-import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SORT_EXPRESSION
-import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SORT_INFO
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_TABLE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_TABLE_COLUMN_STATS
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_TABLE_STATS
@@ -110,6 +105,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     private val rangePruning: JdbcDucklakeRangePruning
     private val dataFiles: JdbcDucklakeDataFileReads
     private val deletions: JdbcDucklakeDeletionReads
+    private val layout: JdbcDucklakeLayoutReads
     private val readSessionControl: ThreadLocal<DucklakeReadSessionControl?> = ThreadLocal()
 
     /** The context reads use: the thread's read session if one is open, else the pool. */
@@ -221,6 +217,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         this.rangePruning = JdbcDucklakeRangePruning(reads)
         this.dataFiles = JdbcDucklakeDataFileReads(reads)
         this.deletions = JdbcDucklakeDeletionReads(reads, dataFiles)
+        this.layout = JdbcDucklakeLayoutReads(reads)
 
         log.log(
             System.Logger.Level.INFO,
@@ -922,169 +919,19 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         ctx: DSLContext, tableId: Long, snapshotId: Long, after: Pair<Long, Long>? = null,
     ): org.jooq.ResultQuery<*> = statistics.fileColumnStatisticsQuery(ctx, tableId, snapshotId, after)
 
-    override fun getPartitionSpecs(tableId: Long, snapshotId: Long): List<DucklakePartitionSpec> {
-        val fieldsByPartition: MutableMap<Long, MutableList<DucklakePartitionField>> = linkedMapOf()
-        val tableIdByPartition: MutableMap<Long, Long> = mutableMapOf()
+    override fun getPartitionSpecs(tableId: Long, snapshotId: Long): List<DucklakePartitionSpec> =
+        layout.getPartitionSpecs(tableId, snapshotId)
 
-        val partinfo = DUCKLAKE_PARTITION_INFO.`as`("partinfo")
-        val partcol = DUCKLAKE_PARTITION_COLUMN.`as`("partcol")
-        // Multi-table JOIN — routed through `metadata` for Quack compatibility.
-        metadata.fetch(
-            dsl,
-            dsl.select(
-                partinfo.PARTITION_ID,
-                partinfo.TABLE_ID,
-                partcol.PARTITION_KEY_INDEX,
-                partcol.COLUMN_ID,
-                partcol.TRANSFORM,
-            )
-                .from(partinfo)
-                .innerJoin(partcol)
-                .on(partinfo.PARTITION_ID.eq(partcol.PARTITION_ID))
-                .and(partinfo.TABLE_ID.eq(partcol.TABLE_ID))
-                .where(partinfo.TABLE_ID.eq(tableId))
-                .and(activeAt(partinfo, snapshotId))
-                .orderBy(partinfo.PARTITION_ID, partcol.PARTITION_KEY_INDEX),
-        ) { r ->
-            val partitionId = orZero(r.get(partinfo.PARTITION_ID))
-            tableIdByPartition[partitionId] = orZero(r.get(partinfo.TABLE_ID))
-            val parsed = DucklakePartitionTransform.parseCatalogTransform(r.get(partcol.TRANSFORM))
-            fieldsByPartition.getOrPut(partitionId) { mutableListOf() }
-                .add(
-                    DucklakePartitionField(
-                        orZero(r.get(partcol.PARTITION_KEY_INDEX)).toInt(),
-                        orZero(r.get(partcol.COLUMN_ID)),
-                        parsed.transform,
-                        if (parsed.arity.isPresent) parsed.arity.asInt else null,
-                    ),
-                )
-            null // mapper return discarded — using fold-into-maps idiom
-        }
+    override fun getSortKeys(tableId: Long, snapshotId: Long): List<DucklakeSortKey> =
+        layout.getSortKeys(tableId, snapshotId)
 
-        val specs: MutableList<DucklakePartitionSpec> = mutableListOf()
-        for ((partitionId, fields) in fieldsByPartition) {
-            specs.add(DucklakePartitionSpec(partitionId, tableIdByPartition[partitionId]!!, fields))
-        }
-        return specs
-    }
+    override fun getFilePartitionValues(tableId: Long, snapshotId: Long): Map<Long, List<DucklakeFilePartitionValue>> =
+        layout.getFilePartitionValues(tableId, snapshotId)
 
-    override fun getSortKeys(tableId: Long, snapshotId: Long): List<DucklakeSortKey> {
-        val sortinfo = DUCKLAKE_SORT_INFO.`as`("sortinfo")
-        val sortexpr = DUCKLAKE_SORT_EXPRESSION.`as`("sortexpr")
-        // Multi-table JOIN — routed through `metadata` so the Quack RPC
-        // optimizer's multi-streaming-scan check doesn't fire. Pass-through
-        // on PG / local DuckDB.
-        return metadata.fetch(
-            dsl,
-            dsl.select(
-                sortexpr.SORT_KEY_INDEX,
-                sortexpr.EXPRESSION,
-                sortexpr.DIALECT,
-                sortexpr.SORT_DIRECTION,
-                sortexpr.NULL_ORDER,
-            )
-                .from(sortinfo)
-                .innerJoin(sortexpr)
-                .on(sortinfo.SORT_ID.eq(sortexpr.SORT_ID))
-                .and(sortinfo.TABLE_ID.eq(sortexpr.TABLE_ID))
-                .where(sortinfo.TABLE_ID.eq(tableId))
-                .and(activeAt(sortinfo, snapshotId))
-                .orderBy(sortexpr.SORT_KEY_INDEX),
-        ) { r ->
-            DucklakeSortKey(
-                orZero(r.get(sortexpr.SORT_KEY_INDEX)).toInt(),
-                r.get(sortexpr.EXPRESSION),
-                r.get(sortexpr.DIALECT),
-                DucklakeSortDirection.fromCatalog(r.get(sortexpr.SORT_DIRECTION)),
-                DucklakeNullOrder.fromCatalog(r.get(sortexpr.NULL_ORDER)),
-            )
-        }
-    }
+    override fun getNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> = layout.getNameMaps(mappingIds)
 
-    override fun getFilePartitionValues(tableId: Long, snapshotId: Long): Map<Long, List<DucklakeFilePartitionValue>> {
-        val result: MutableMap<Long, MutableList<DucklakeFilePartitionValue>> = mutableMapOf()
-
-        val partval = DUCKLAKE_FILE_PARTITION_VALUE.`as`("partval")
-        val file = DUCKLAKE_DATA_FILE.`as`("file")
-        // Multi-table JOIN — routed through `metadata` for Quack compatibility.
-        metadata.fetch(
-            dsl,
-            dsl.select(
-                partval.DATA_FILE_ID,
-                partval.PARTITION_KEY_INDEX,
-                partval.PARTITION_VALUE,
-            )
-                .from(partval)
-                .innerJoin(file)
-                .on(partval.DATA_FILE_ID.eq(file.DATA_FILE_ID))
-                .and(partval.TABLE_ID.eq(file.TABLE_ID))
-                .where(partval.TABLE_ID.eq(tableId))
-                .and(activeAt(file, snapshotId)),
-        ) { r ->
-            val dataFileId = orZero(r.get(partval.DATA_FILE_ID))
-            result.getOrPut(dataFileId) { mutableListOf() }
-                .add(
-                    DucklakeFilePartitionValue(
-                        dataFileId,
-                        orZero(r.get(partval.PARTITION_KEY_INDEX)).toInt(),
-                        r.get(partval.PARTITION_VALUE),
-                    ),
-                )
-            null
-        }
-
-        return result
-    }
-
-    override fun getNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> {
-        if (mappingIds.isEmpty()) {
-            return emptyMap()
-        }
-        val nm = DUCKLAKE_NAME_MAPPING.`as`("nm")
-        val result: MutableMap<Long, MutableMap<Long, String>> = mutableMapOf()
-        dsl.select(nm.MAPPING_ID, nm.TARGET_FIELD_ID, nm.SOURCE_NAME)
-            .from(nm)
-            .where(nm.MAPPING_ID.`in`(mappingIds))
-            // Every nesting level: upstream reconstructs parent/child entries and maps recursively
-            // by target_field_id. This flattened API preserves the same information because target
-            // field ids are global and callers already have getAllColumnsWithParentage().
-            // Exclude hive partition entries — those have no parquet column to find.
-            .and(nm.IS_PARTITION.isFalse.or(nm.IS_PARTITION.isNull))
-            .forEach { r ->
-                val mappingId = r.get(nm.MAPPING_ID)
-                val fieldId = r.get(nm.TARGET_FIELD_ID)
-                val sourceName = r.get(nm.SOURCE_NAME)
-                if (mappingId != null && fieldId != null && sourceName != null) {
-                    result.getOrPut(mappingId) { mutableMapOf() }[fieldId] = sourceName
-                }
-            }
-        return result
-    }
-
-    override fun getPartitionNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> {
-        if (mappingIds.isEmpty()) {
-            return emptyMap()
-        }
-        val nm = DUCKLAKE_NAME_MAPPING.`as`("nm")
-        val result: MutableMap<Long, MutableMap<Long, String>> = mutableMapOf()
-        dsl.select(nm.MAPPING_ID, nm.TARGET_FIELD_ID, nm.SOURCE_NAME)
-            .from(nm)
-            .where(nm.MAPPING_ID.`in`(mappingIds))
-            // Top-level entries only — a hive partition column is never nested.
-            .and(nm.PARENT_COLUMN.isNull)
-            // Only the hive-partition entries: their value comes from the file path, not a
-            // parquet column (the inverse of getNameMaps, which excludes them).
-            .and(nm.IS_PARTITION.isTrue)
-            .forEach { r ->
-                val mappingId = r.get(nm.MAPPING_ID)
-                val fieldId = r.get(nm.TARGET_FIELD_ID)
-                val sourceName = r.get(nm.SOURCE_NAME)
-                if (mappingId != null && fieldId != null && sourceName != null) {
-                    result.getOrPut(mappingId) { mutableMapOf() }[fieldId] = sourceName
-                }
-            }
-        return result
-    }
+    override fun getPartitionNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> =
+        layout.getPartitionNameMaps(mappingIds)
 
     override fun getInlinedDataInfos(tableId: Long, snapshotId: Long): List<DucklakeInlinedDataInfo> =
         inlinedRows.getInlinedDataInfos(tableId, snapshotId)
