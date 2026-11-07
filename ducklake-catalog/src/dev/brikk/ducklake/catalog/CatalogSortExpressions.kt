@@ -17,7 +17,7 @@ internal object CatalogSortExpressions {
     data class Rewrite(val expression: String, val referenced: Boolean)
 
     fun rename(expression: String, dialect: String, oldName: String, newName: String): Rewrite {
-        requireQualified(expression, dialect)
+        requireSupported(expression, dialect)
         val config = DefaultConfiguration().set(SQLDialect.DUCKDB).set(Settings()
             .withParseDialect(SQLDialect.DUCKDB).withRenderQuotedNames(RenderQuotedNames.ALWAYS))
         val key = Spec11InlineTypes.identifierKey(oldName)
@@ -28,10 +28,12 @@ internal object CatalogSortExpressions {
             config.set(VisitListener.onVisitStart { visit ->
                 if (++nodes > 8192) invalid("Sort expression exceeds the bounded rewrite traversal")
                 when (val part = visit.queryPart()) {
-                    is Select<*> -> invalid("Subqueries are not qualified for sort-expression rewriting")
+                    is Select<*> -> invalid("Subqueries are not supported in stored sort expressions")
                     is Param<*> -> if (!part.isInline) invalid("Bind parameters are not stored sort expressions")
                     is TableField<*, *> -> {
-                        if (part.qualifiedName.name.size != 1) invalid("Qualified sort column references are not supported")
+                        if (part.qualifiedName.name.size != 1) {
+                            invalid("Qualified sort column references are not supported")
+                        }
                         if (Spec11InlineTypes.identifierKey(part.name) == key) {
                             referenced = true
                             visit.queryPart(DSL.field(DSL.quotedName(newName), part.dataType))
@@ -48,7 +50,7 @@ internal object CatalogSortExpressions {
         }
     }
 
-    private fun requireQualified(expression: String, dialect: String) {
+    private fun requireSupported(expression: String, dialect: String) {
         if (!dialect.equals("duckdb", ignoreCase = true)) invalid("Unsupported sort expression dialect: $dialect")
         if (expression.length > MAX_TEXT || expression.count { it in "([{" } > 128) {
             invalid("Sort expression exceeds the bounded rewrite complexity")

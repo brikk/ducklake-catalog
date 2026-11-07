@@ -25,7 +25,8 @@ internal object CatalogCommitOutcomes {
             action()
         }
         catch (e: Exception) {
-            val classified = if (e is DucklakePostCommitException || e is DucklakeCommitOutcomeUnknownException || isDefiniteRejection(e)) e
+            val alreadyClassified = e is DucklakePostCommitException || e is DucklakeCommitOutcomeUnknownException
+            val classified = if (alreadyClassified || isDefiniteRejection(e)) e
             else DucklakeCommitOutcomeUnknownException(operation, snapshotId, e)
             throw classified
         }

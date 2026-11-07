@@ -9,7 +9,7 @@ package dev.brikk.ducklake.corpus
  *  - corpus SQL and golden expectations are not modified; only the oracle session is configured.
  *
  * Null (the default) keeps the native extension default (DuckDB 2.0 creates DuckLake 1.1).
- * Engines that read only DuckLake 1.0, e.g. a connector without final-1.1 planning, pass [DUCKLAKE_1_0].
+ * Engines that read only DuckLake 1.0 catalogs pass [DUCKLAKE_1_0].
  */
 enum class ReplaySetupFormat(
     val version: String,

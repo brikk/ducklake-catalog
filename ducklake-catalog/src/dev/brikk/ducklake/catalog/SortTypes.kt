@@ -61,7 +61,10 @@ enum class DucklakeNullOrder {
     ;
 
     companion object {
-        /** Upstream: `CIEquals(value, "NULLS_FIRST") ? NULLS_FIRST : NULLS_LAST` — anything else (or NULL) is NULLS_LAST. */
+        /**
+         * Upstream: `CIEquals(value, "NULLS_FIRST") ? NULLS_FIRST : NULLS_LAST` — anything else (or NULL)
+         * is NULLS_LAST.
+         */
         fun fromCatalog(value: String?): DucklakeNullOrder =
             if (value != null && value.trim().equals("NULLS_FIRST", ignoreCase = true)) NULLS_FIRST else NULLS_LAST
     }

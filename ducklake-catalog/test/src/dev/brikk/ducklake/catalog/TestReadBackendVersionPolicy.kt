@@ -28,7 +28,7 @@ class TestReadBackendVersionPolicy {
         listOf("0.4", "1.0").forEach { DucklakeReadBackendPolicy.requireMySqlFormat(it) }
         for (version in listOf(null, "", "0.3", "1.0 ", "1.1-dev1", "1.1", "2.0")) {
             assertThatThrownBy { DucklakeReadBackendPolicy.requireMySqlFormat(version) }
-                .isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining("not qualified for this reader")
+                .isInstanceOf(DucklakeInvalidOperationException::class.java).hasMessageContaining("cannot be read: this reader reads MySQL catalogs")
         }
         DucklakeReadBackendPolicy.requireMySqlFormat("1.1", true)
         assertThat(DucklakeSpecVersions.WRITABLE).containsExactlyInAnyOrder("0.4", "1.0")

@@ -78,7 +78,7 @@ internal class JdbcDucklakeColumnReads(private val reads: JdbcDucklakeReadContex
             .orderBy(col.COLUMN_ORDER, col.COLUMN_ID)
         val rows = if (bounded) query.limit(Spec11InlineTypes.MAX_NODES + 1).fetch { row ->
             if (row.intoArray().any { it is String && it.length > maxText }) {
-                invalidRichMetadata("Final-1.1 column text exceeds the qualification budget")
+                invalidRichMetadata("Final-1.1 column text exceeds $maxText characters")
             }
             val record = row.into(col)
             requireSpec11ColumnIdentity(record)

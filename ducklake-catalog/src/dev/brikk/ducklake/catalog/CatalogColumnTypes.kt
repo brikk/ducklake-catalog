@@ -38,7 +38,9 @@ internal object CatalogColumnTypes {
                 val id = row.get(0, Long::class.javaObjectType)
                 val type = row.get(1, String::class.java)
                 if (id == null || id < 0) corrupt("Missing/negative active column identity for table $tableId")
-                if (type.isNullOrEmpty() || type.length > MAX_TYPE_TEXT) corrupt("Invalid active column type for column $id")
+                if (type.isNullOrEmpty() || type.length > MAX_TYPE_TEXT) {
+                    corrupt("Invalid active column type for column $id")
+                }
                 id to type
             }
             // Lookahead catches an ambiguous identity even when it straddles a page boundary.

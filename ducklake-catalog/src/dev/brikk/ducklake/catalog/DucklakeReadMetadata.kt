@@ -16,8 +16,8 @@ package dev.brikk.ducklake.catalog
 import com.fasterxml.jackson.annotation.JsonInclude
 
 /**
- * Optional read-only companion to [DucklakeCatalog]. Qualified for opt-in final-1.1 metadata
- * over DuckDB-backed routes, PostgreSQL and existing MySQL catalogs inside [DucklakeCatalog.readSession].
+ * Optional read-only companion to [DucklakeCatalog]. Supported for opt-in final-1.1 metadata over
+ * DuckDB-backed routes, PostgreSQL and existing MySQL catalogs inside [DucklakeCatalog.readSession].
  * Other routes/formats fail explicitly.
  * Metadata is not permission to prune, aggregate exactly, resolve nested paths or write.
  */
@@ -43,6 +43,11 @@ interface DucklakeReadMetadata {
 @JacksonSerializedInternalJavaCompatibleClass
 data class DucklakeMetadataColumn(val tableName: String, val columnName: String, val dataType: String)
 
+/**
+ * What this client observed about the metadata it reads. The `qualified*` flags state whether this
+ * client supports using the metadata for nested schema resolution, range pruning, exact aggregates or
+ * writes; all are currently false.
+ */
 @JvmRecord
 @JacksonSerializedInternalJavaCompatibleClass
 @JsonInclude(JsonInclude.Include.ALWAYS)
@@ -68,7 +73,7 @@ data class DucklakeReadMetadataCapabilities(
     val qualifiedWrites: Boolean,
 )
 
-/** NULL parent means root only after parent-layout validation in this same qualified read session. */
+/** A NULL parent means root, valid only after parent-layout validation in this same read session. */
 @JvmRecord
 @JacksonSerializedInternalJavaCompatibleClass
 @JsonInclude(JsonInclude.Include.ALWAYS)

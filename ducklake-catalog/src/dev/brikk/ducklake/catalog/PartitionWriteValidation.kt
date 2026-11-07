@@ -6,7 +6,10 @@ import org.jooq.DSLContext
 
 /** Validate caller-supplied partition identities and exact key sets before registering any files. */
 internal class PartitionWriteValidation(
-    private val ctx: DSLContext, private val metadata: MetadataQuery, private val tableId: Long, private val snapshot: Long,
+    private val ctx: DSLContext,
+    private val metadata: MetadataQuery,
+    private val tableId: Long,
+    private val snapshot: Long,
 ) {
     private val keysBySpec = mutableMapOf<Long, Set<Int>>()
 
@@ -18,7 +21,9 @@ internal class PartitionWriteValidation(
         }
         if (id < 0) invalid("Negative partition ID")
         val keys = keysBySpec.getOrPut(id) { keys(id, fragment.partitionValues.size) }
-        if (fragment.partitionValues.keys != keys) invalid("Partition $id requires exactly keys $keys; missing and SQL NULL are distinct")
+        if (fragment.partitionValues.keys != keys) {
+            invalid("Partition $id requires exactly keys $keys; missing and SQL NULL are distinct")
+        }
     }
 
     private fun keys(id: Long, provided: Int): Set<Int> {

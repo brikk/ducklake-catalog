@@ -18,19 +18,13 @@ import com.fasterxml.uuid.impl.TimeBasedEpochGenerator
 import com.zaxxer.hikari.HikariConfig
 import com.zaxxer.hikari.HikariDataSource
 import dev.brikk.ducklake.catalog.SnapshotRange.activeAt
-import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_COLUMN
-import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_COLUMN_MAPPING
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_COLUMN_TAG
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DATA_FILE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DELETE_FILE
-import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILES_SCHEDULED_FOR_DELETION
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILE_COLUMN_STATS
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILE_PARTITION_VALUE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILE_VARIANT_STATS
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_INLINED_DATA_TABLES
-import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_MACRO
-import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_MACRO_IMPL
-import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_MACRO_PARAMETERS
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_METADATA
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SCHEMA
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SCHEMA_VERSIONS
@@ -40,26 +34,18 @@ import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_TABLE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_TABLE_COLUMN_STATS
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_TABLE_STATS
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_TAG
-import dev.brikk.ducklake.catalog.schema.tables.DucklakeTagTable
-import dev.brikk.ducklake.catalog.schema.tables.DucklakeViewTable
-import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_VIEW
 import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeColumnMappingRecord
-import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeColumnRecord
 import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeDataFileRecord
 import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeDeleteFileRecord
 import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeFileColumnStatsRecord
 import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeFilePartitionValueRecord
 import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeNameMappingRecord
-import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeSchemaRecord
-import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeSnapshotChangesRecord
 import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeSnapshotRecord
 import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeTableColumnStatsRecord
-import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeTableRecord
 import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeTableStatsRecord
 import org.jooq.Condition
 import org.jooq.DSLContext
 import org.jooq.Field
-import org.jooq.Record
 import org.jooq.SQLDialect
 import org.jooq.Table
 import org.jooq.conf.RenderQuotedNames
@@ -73,16 +59,13 @@ import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import java.util.Locale
-import java.util.Optional
-import java.util.OptionalInt
-import java.util.OptionalLong
 import java.util.TreeSet
-import java.util.UUID
 import javax.sql.DataSource
 
 /**
- * JDBC implementation of DucklakeCatalog.
- * Queries the Ducklake metadata tables via JDBC.
+ * JDBC implementation of [DucklakeCatalog] over the DuckLake metadata tables. Reads delegate to query
+ * collaborators sharing one [JdbcDucklakeReadContext]; every mutation runs in this class's write
+ * transaction ([executeWriteTransaction]) or maintenance transactions.
  */
 class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
 
@@ -150,7 +133,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                 QuackBackedDuckDbCatalogUrl.parse(configuredUrl, password, config.dataPath)
             }
             hikariConfig.jdbcUrl = QuackBackedDuckDbCatalogUrl.UNDERLYING_JDBC_URL
-            hikariConfig.connectionInitSql = if (strictReads) quack.readConnectionInitSql() else quack.connectionInitSql()
+            hikariConfig.connectionInitSql =
+                if (strictReads) quack.readConnectionInitSql() else quack.connectionInitSql()
             dialectInferenceUrl = QuackBackedDuckDbCatalogUrl.UNDERLYING_JDBC_URL
             // Quack RPC's optimizer rejects shapes the local binder plans against the attached catalog
             // (same-table multi-scan, multi-table JOINs); those queries run server-side through
@@ -273,9 +257,10 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             // HikariCP resets tracked connection state on return.
             if (dialect == SQLDialect.POSTGRES) {
                 conn.isReadOnly = true
-                // Inside the session's own transaction, not pgjdbc's session-level SET SESSION CHARACTERISTICS:
-                // behind a transaction-pooling proxy (PgBouncer) that statement can run on another server
-                // connection, silently leaving the session READ COMMITTED and leaking the setting to other clients.
+                // Inside the session's own transaction, not pgjdbc's session-level SET SESSION
+                // CHARACTERISTICS: behind a transaction-pooling proxy (PgBouncer) that statement can run on
+                // another server connection, leaving the session READ COMMITTED and leaking the setting to
+                // other clients.
                 conn.createStatement().use { it.execute(POSTGRES_READ_SESSION_ISOLATION) }
             } else if (dialect == SQLDialect.MYSQL) {
                 conn.isReadOnly = true
@@ -390,13 +375,14 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             ?.let { toDucklakeSnapshot(it) }
     }
 
-    private fun snapshotTimestampParameter(timestamp: Instant): Field<OffsetDateTime> = if (dialect == SQLDialect.DUCKDB) {
+    private fun snapshotTimestampParameter(timestamp: Instant): Field<OffsetDateTime> {
+        if (dialect != SQLDialect.DUCKDB) return DSL.`val`(timestamp.atOffset(ZoneOffset.UTC))
         // jOOQ 3.19 renders TIMESTAMP(6) WITH TIME ZONE for bound OffsetDateTime values;
         // DuckDB rejects precision on this type (including via direct Java Quack).
         // Bind ISO-8601 text and use DuckDB's supported type spelling, without dropping UTC.
-        DSL.field("CAST({0} AS TIMESTAMPTZ)", DUCKLAKE_SNAPSHOT.SNAPSHOT_TIME.dataType,
+        return DSL.field("CAST({0} AS TIMESTAMPTZ)", DUCKLAKE_SNAPSHOT.SNAPSHOT_TIME.dataType,
             DSL.`val`(timestamp.toString())) // Instant includes seconds, even at an exact minute.
-    } else DSL.`val`(timestamp.atOffset(ZoneOffset.UTC))
+    }
 
     override fun listSnapshots(): List<DucklakeSnapshot> = guardInitialized {
         val snap = DUCKLAKE_SNAPSHOT.`as`("snap")
@@ -412,14 +398,16 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             .fetch { toDucklakeSnapshotChange(it) }
     }
 
-    /** SQL-paged retained snapshot rows in ascending ID order; required counters/time never become default zero. */
+    /** SQL-paged retained snapshot rows in ascending ID order; required counters/time never default to zero. */
     fun listSnapshotsPage(afterSnapshotId: Long?, limit: Int): List<DucklakeSnapshot> {
         reads.requireReadPage(0, currentSnapshotId, limit)
         require(afterSnapshotId == null || afterSnapshotId >= 0) { "Invalid snapshot page cursor" }
         val s = DUCKLAKE_SNAPSHOT.`as`("snapshot_page")
         val rows = dsl.selectFrom(s).where(afterSnapshotId?.let { s.SNAPSHOT_ID.gt(it) } ?: DSL.trueCondition())
             .orderBy(s.SNAPSHOT_ID).limit(limit + 1).fetch { row ->
-                reads.requireReadDescriptor(listOf(row.snapshotId, row.snapshotTime, row.schemaVersion, row.nextCatalogId, row.nextFileId))
+                reads.requireReadDescriptor(
+                    listOf(row.snapshotId, row.snapshotTime, row.schemaVersion, row.nextCatalogId, row.nextFileId),
+                )
                 toDucklakeSnapshot(row)
             }
         if (rows.zipWithNext().any { (left, right) -> left.snapshotId == right.snapshotId }) {
@@ -428,7 +416,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         return rows.take(limit)
     }
 
-    /** Conflict/change history is NOT joined to retained snapshots: expired snapshot change rows remain visible. */
+    /** Not joined to retained snapshots: change rows of expired snapshots remain visible. */
     fun listSnapshotChangesPage(afterSnapshotId: Long?, limit: Int): List<DucklakeSnapshotChange> {
         reads.requireReadPage(0, currentSnapshotId, limit)
         require(afterSnapshotId == null || afterSnapshotId >= 0) { "Invalid snapshot-change page cursor" }
@@ -453,9 +441,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         if (!reads.strictReads) invalidRichMetadata("Rich metadata requires enableFinal11Reads")
         val ctx = reads.session ?: invalidRichMetadata("Rich metadata requires readSession")
         if (reads.globalMetadataValue("version", ctx) != "1.1") {
-            invalidRichMetadata("Rich metadata is currently qualified only for final 1.1")
+            invalidRichMetadata("Rich metadata is available only for final 1.1 catalogs")
         }
-        // Does not mark the legacy hierarchy preflight valid: raw parent IDs do not qualify flat reads.
+        // Leaves the legacy hierarchy check unmarked: raw parent IDs do not make the flat APIs safe.
         return Spec11ReadMetadataQueries(ctx, requireNotNull(reads.spec11ReadRoute))
     }
 
@@ -466,7 +454,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     fun readBackendProfile(): DucklakeReadBackendProfile {
         if (!reads.strictReads) invalidRichMetadata("Backend profile requires enableFinal11Reads")
         val ctx = reads.session ?: invalidRichMetadata("Backend profile requires readSession")
-        if (reads.globalMetadataValue("version", ctx) != "1.1") invalidRichMetadata("Backend profile requires final 1.1")
+        if (reads.globalMetadataValue("version", ctx) != "1.1") {
+            invalidRichMetadata("Backend profile requires final 1.1")
+        }
         return Spec11BackendProfileQueries(ctx, requireNotNull(reads.spec11ReadRoute)).profile()
     }
 
@@ -477,13 +467,17 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     fun readPlanningMetadata(): DucklakePlanningMetadata = Spec11PlanningMetadata(
         {
             val ctx = dsl
-            if (!reads.readsSpec11Catalog(ctx)) invalidRichMetadata("Planning metadata pages require an owned opt-in final-1.1 session")
+            if (!reads.readsSpec11Catalog(ctx)) {
+                invalidRichMetadata("Planning metadata pages require an owned opt-in final-1.1 session")
+            }
             reads.requirePlanningLayout(ctx)
             ctx
         },
         { reads.dynamicTableExists(dsl, "ducklake_inlined_data_tables") },
         ::hasInlinedRows,
-        { ctx -> Spec11ReadMetadataQueries.requireInlineRegistryLayout(ctx, requireNotNull(reads.spec11ReadRoute)) },
+        { ctx ->
+            Spec11ReadMetadataQueries.requireInlineRegistryLayout(ctx, requireNotNull(reads.spec11ReadRoute))
+        },
     )
 
     override fun listSchemas(snapshotId: Long): List<DucklakeSchema> {
@@ -548,21 +542,26 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     /**
      * Decoded initial default for a field genuinely absent from a physical file, addressed by its
      * stable ID in the target snapshot. Never replaces a present field's stored NULL. This is
-     * literal metadata, not executable SQL or proof that a field is physically absent. Qualified
-     * only in an owned opt-in final-1.1 session on DuckDB/Quack/PostgreSQL; MySQL evolution and
-     * non-NULL whole-container defaults remain unqualified. SQL NULL returns null, literal NULL
-     * VARCHAR remains "NULL", and BLOB returns bytes. No caller-supplied defaults/types are trusted.
+     * literal metadata, not executable SQL or proof that a field is physically absent. Supported only
+     * in an owned opt-in final-1.1 session on DuckDB/Quack/PostgreSQL; MySQL catalogs and non-NULL
+     * whole-container defaults are rejected. SQL NULL returns null, literal NULL VARCHAR remains
+     * "NULL", and BLOB returns bytes. No caller-supplied defaults/types are trusted.
      */
     fun getMissingFileColumnDefaultDecoded(tableId: Long, columnId: Long, snapshotId: Long): Any? {
         val ctx = dsl
-        if (!reads.readsSpec11Catalog(ctx)) invalidRichMetadata("File initial defaults require enableFinal11Reads and final 1.1")
-        if (reads.spec11ReadRoute == Spec11ReadRoute.MYSQL) invalidRichMetadata("File initial-default evolution is not qualified on MySQL")
+        if (!reads.readsSpec11Catalog(ctx)) {
+            invalidRichMetadata("File initial defaults require enableFinal11Reads and final 1.1")
+        }
+        if (reads.spec11ReadRoute == Spec11ReadRoute.MYSQL) {
+            invalidRichMetadata("File initial defaults are not supported on MySQL catalogs")
+        }
         reads.requirePlanningLayout(ctx)
         if (getSnapshot(snapshotId) == null || getTableById(tableId, snapshotId) == null) {
             invalidRichMetadata("File initial-default target table/snapshot is not visible in this read session")
         }
         val target = Spec11InlineSchema(columnReads.columnsWithParentage(tableId, snapshotId))
-        val field = target.byId[columnId] ?: invalidRichMetadata("Unknown file initial-default field $columnId at target snapshot")
+        val field = target.byId[columnId]
+            ?: invalidRichMetadata("Unknown file initial-default field $columnId at target snapshot")
         return Spec11PostgresEvolution(ctx, Spec11InlineSchema(emptyList())).plan(null, field).apply(null)
     }
 
@@ -583,8 +582,11 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     ): List<DucklakeAddedFilePageEntry> =
         dataFiles.getDataFilesAddedBetweenPage(tableId, startSnapshot, endSnapshot, after, limit)
 
-    override fun getDataFilesAddedBetween(tableId: Long, startSnapshot: Long, endSnapshot: Long): List<DucklakeDataFile> =
-        dataFiles.getDataFilesAddedBetween(tableId, startSnapshot, endSnapshot)
+    override fun getDataFilesAddedBetween(
+        tableId: Long,
+        startSnapshot: Long,
+        endSnapshot: Long,
+    ): List<DucklakeDataFile> = dataFiles.getDataFilesAddedBetween(tableId, startSnapshot, endSnapshot)
 
     override fun getDeletionsBetween(
         tableId: Long,
@@ -603,14 +605,13 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         return dsl.selectOne().from(delf)
             .where(delf.TABLE_ID.eq(tableId))
             .and(activeAt(delf, snapshotId))
-            // Deliberately NOT gated on partial_max: upstream writes multi-snapshot delete files
-            // with partial_max NULL (flush_inlined_data), so a NULL/low partial_max does not mean
+            // Not filtered on partial_max: upstream writes multi-snapshot delete files with
+            // partial_max NULL (flush_inlined_data), so a NULL/low partial_max does not mean
             // "no deletions newer than S". PARQUET files are snapshot-filtered on read via
             // _ducklake_internal_snapshot_id; PUFFIN deletion vectors carry no per-position
             // snapshot, but Puffin containers can hold snapshot-tagged cumulative blobs; readers
             // must select by the blob's ducklake-snapshot-id. Recognizing a format does not certify
-            // a connector decoder. Anything else is an unknown format that engines already reject —
-            // this stays only as a defensive double-gate.
+            // a connector decoder. Engines already reject any other format; this repeats that check.
             .and(delf.FORMAT.isNotNull)
             .and(DSL.lower(delf.FORMAT).ne("parquet"))
             .and(DSL.lower(delf.FORMAT).ne("puffin"))
@@ -662,7 +663,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                 reads.dynamicTableExists(ctx, inlined.name) &&
                     metadata.fetchOne(ctx, ctx.selectOne().from(inlined.table).limit(1)) != null
             }
-            metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_SNAPSHOT).where(DUCKLAKE_SNAPSHOT.SNAPSHOT_ID.`in`(snapshotIds)))
+            val snapshots = DUCKLAKE_SNAPSHOT
+            metadata.execute(ctx, ctx.deleteFrom(snapshots).where(snapshots.SNAPSHOT_ID.`in`(snapshotIds)))
             // Conflict history outlives snapshot/time-travel retention. A native open writer
             // or our retry loop may still be based on an older snapshot and needs every
             // intervening change, even one whose snapshot was expired. Without a shared
@@ -691,7 +693,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         require(maxFiles >= 0) { "maxFiles must be >= 0" }
         requireNotInReadSession("clean up expired table objects")
         // Only this table's files and, if the table itself is fully expired, its metadata rows.
-        // Catalog-wide view/macro/schema GC is left to the unscoped cleanup.
+        // Catalog-wide view/macro/schema cleanup is left to the unscoped cleanup.
         val gc = expiredObjectCollector(maxFiles, tableId)
         val complete = gc.deadTables() && gc.deadDataFiles() && gc.deadDeleteFiles()
         return ExpireSnapshotsResult(0, gc.scheduled, complete)
@@ -761,7 +763,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                 catch (e: SQLException) {
                     // Lost a race with another caller: PostgreSQL's IF NOT EXISTS absorbs it, MySQL
                     // reports ER_DUP_KEYNAME.
-                    if (e.errorCode == MYSQL_ER_DUP_KEYNAME || indexExists(conn, index)) existing.add(index.name) else throw e
+                    val lostRace = e.errorCode == MYSQL_ER_DUP_KEYNAME || indexExists(conn, index)
+                    if (lostRace) existing.add(index.name) else throw e
                 }
             }
         }
@@ -794,7 +797,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
 
     override fun removeSelectedScheduledFiles(entries: Collection<DucklakeScheduledFileEntry>) {
         requireNotInReadSession("remove selected scheduled files")
-        withMaintenanceWriteContext { ctx -> JdbcDucklakeCleanupQueries(ctx, metadata).removeSelectedScheduledFiles(entries) }
+        withMaintenanceWriteContext { ctx ->
+            JdbcDucklakeCleanupQueries(ctx, metadata).removeSelectedScheduledFiles(entries)
+        }
     }
 
     override fun listFilesScheduledForDeletion(olderThan: Instant): List<DucklakeScheduledFile> =
@@ -805,7 +810,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         if (dataFileIds.isEmpty()) {
             return
         }
-        withMaintenanceWriteContext { ctx -> JdbcDucklakeCleanupQueries(ctx, metadata).removeScheduledFileRows(dataFileIds) }
+        withMaintenanceWriteContext { ctx ->
+            JdbcDucklakeCleanupQueries(ctx, metadata).removeScheduledFileRows(dataFileIds)
+        }
     }
 
     override fun getLatestDataFileFormat(tableId: Long, snapshotId: Long): String? {
@@ -823,8 +830,11 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                 .fetchOne(file.FILE_FORMAT))
     }
 
-    override fun findDataFileIdsInRange(tableId: Long, snapshotId: Long, predicate: ColumnRangePredicate): List<Long> =
-        rangePruning.findDataFileIdsInRange(tableId, snapshotId, predicate)
+    override fun findDataFileIdsInRange(
+        tableId: Long,
+        snapshotId: Long,
+        predicate: ColumnRangePredicate,
+    ): List<Long> = rangePruning.findDataFileIdsInRange(tableId, snapshotId, predicate)
 
     override fun getTableStats(tableId: Long): DucklakeTableStats? = statistics.getTableStats(tableId)
 
@@ -886,29 +896,39 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             .filter { it.hasLiveRows }
             .sumOf { countInlinedRows(tableId, it.schemaVersion, snapshotId) }
         val count = grossParquet - deletedByFiles - inlinedFileDeletes + liveInlined
-        if (strict && count < 0) throw DucklakeCatalogCorruptionException("Negative final-1.1 net row count; cannot fabricate zero")
+        if (strict && count < 0) {
+            throw DucklakeCatalogCorruptionException("Negative final-1.1 net row count; cannot fabricate zero")
+        }
         return count.coerceAtLeast(0L)
     }
 
     private fun requireSpec11CountMetadata(tableId: Long, snapshot: Long) {
         val ctx = dsl
         val head = currentSnapshotId
-        if (snapshot < 0 || snapshot > head) unsupportedSpec11RowCount("Row-count snapshot is outside this owned read view")
+        if (snapshot < 0 || snapshot > head) {
+            unsupportedSpec11RowCount("Row-count snapshot is outside this owned read view")
+        }
         val file = DUCKLAKE_DATA_FILE.`as`("count_file")
         val active = file.TABLE_ID.eq(tableId).and(activeAt(file, snapshot))
         if (snapshot != head && ctx.fetchExists(ctx.selectOne().from(file).where(active).limit(1))) {
-            unsupportedSpec11RowCount("Final-1.1 historical file row counts require a scan of snapshot-tagged rows/deletes")
+            unsupportedSpec11RowCount(
+                "Final-1.1 historical file row counts require a scan of snapshot-tagged rows/deletes",
+            )
         }
         if (ctx.fetchExists(ctx.selectOne().from(file).where(active)
                 .and(file.RECORD_COUNT.isNull.or(file.RECORD_COUNT.lt(0L))).limit(1))) {
             throw DucklakeCatalogCorruptionException("Missing/negative required final-1.1 data-file record count")
         }
         val delete = DUCKLAKE_DELETE_FILE.`as`("count_delete")
+        val activeDeletes = active.and(delete.TABLE_ID.eq(tableId)).and(activeAt(delete, snapshot))
         val unknown = ctx.selectOne().from(delete).join(file).on(delete.DATA_FILE_ID.eq(file.DATA_FILE_ID))
-            .where(active).and(delete.TABLE_ID.eq(tableId)).and(activeAt(delete, snapshot)).and(delete.DELETE_COUNT.isNull).limit(1)
-        if (ctx.fetchExists(unknown)) unsupportedSpec11RowCount("Unknown final-1.1 delete count requires a scan; cannot assume zero")
-        if (ctx.fetchExists(ctx.selectOne().from(delete).join(file).on(delete.DATA_FILE_ID.eq(file.DATA_FILE_ID))
-                .where(active).and(delete.TABLE_ID.eq(tableId)).and(activeAt(delete, snapshot)).and(delete.DELETE_COUNT.lt(0L)).limit(1))) {
+            .where(activeDeletes).and(delete.DELETE_COUNT.isNull).limit(1)
+        if (ctx.fetchExists(unknown)) {
+            unsupportedSpec11RowCount("Unknown final-1.1 delete count requires a scan; cannot assume zero")
+        }
+        val negative = ctx.selectOne().from(delete).join(file).on(delete.DATA_FILE_ID.eq(file.DATA_FILE_ID))
+            .where(activeDeletes).and(delete.DELETE_COUNT.lt(0L)).limit(1)
+        if (ctx.fetchExists(negative)) {
             throw DucklakeCatalogCorruptionException("Negative final-1.1 delete count")
         }
     }
@@ -1001,7 +1021,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
      */
     fun getDataFilesByIdsBatch(tableId: Long, dataFileIds: Collection<Long>): List<DucklakeDataFile> {
         require(dataFileIds.size <= 1024 && dataFileIds.all { it >= 0 }) {
-            "File lookup batch requires at most1024 nonnegative IDs"
+            "File lookup batch requires at most 1024 nonnegative IDs"
         }
         reads.requireReadPage(tableId, currentSnapshotId, dataFileIds.size.coerceAtLeast(1))
         if (dataFileIds.isEmpty()) return emptyList()
@@ -1035,18 +1055,13 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         return JdbcDucklakeSchemaVersionQueries(dsl, metadata).resolve(tableId, schemaVersion, snapshotId)
     }
 
-    // Snapshot-change recording lives on the typed `WriteChange` hierarchy.
-    // Quoting and joining used to be local helpers here; they now live on
-    // `WriteChange` so that the conflict-checking machinery and the
-    // `ducklake_snapshot_changes.changes_made` serializer share one source
-    // of truth.
-
     override fun getDataPath(): String? = reads.globalMetadataValue("data_path")
 
-    /** Diagnostics/lane selection: reads the stored version WITHOUT format admission (session view if open). */
+    /** For diagnostics and choosing a reader: the stored version, read without format admission. */
     override fun getSpecVersion(): String? = reads.globalMetadataValue("version", reads.session ?: pooledDsl)
 
-    override fun isEncrypted(): Boolean = reads.globalMetadataValue("encrypted")?.equals("true", ignoreCase = true) == true
+    override fun isEncrypted(): Boolean =
+        reads.globalMetadataValue("encrypted")?.equals("true", ignoreCase = true) == true
 
     /** Fresh per attempt: another engine can migrate while this instance remains attached. */
     private fun requireCatalogWritesSupported(
@@ -1072,7 +1087,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
 
     /** Snapshot APIs cannot author commit information; never silently bypass the native policy. */
     private fun requireSnapshotCommitInformationSupported(ctx: DSLContext, prefetched: Map<String, String?>? = null) {
-        val required = if (prefetched != null) prefetched["require_commit_message"] else lockedGlobalMetadataValue(ctx, "require_commit_message")
+        val key = "require_commit_message"
+        val required = if (prefetched != null) prefetched[key] else lockedGlobalMetadataValue(ctx, key)
         if (required == "true") {
             throw DucklakeInvalidOperationException(
                 "Snapshot-producing writes are unsupported when require_commit_message=true: " +
@@ -1081,13 +1097,18 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         }
     }
 
-    /** The write-guard keys in ONE bounded locking read (R5); same semantics as per-key [lockedGlobalMetadataValue]. */
+    /** The write-guard keys in one bounded locking read; same semantics as per-key [lockedGlobalMetadataValue]. */
     private fun lockedGlobalMetadataValues(ctx: DSLContext, keys: List<String>): Map<String, String?> {
         val meta = DUCKLAKE_METADATA
-        val query = ctx.select(meta.KEY, meta.VALUE).from(meta).where(meta.KEY.`in`(keys)).and(meta.SCOPE.isNull).limit(keys.size * 2)
-        val rows = if (dialect == SQLDialect.POSTGRES || dialect == SQLDialect.MYSQL) query.forShare().fetch() else query.fetch()
+        val query = ctx.select(meta.KEY, meta.VALUE).from(meta)
+            .where(meta.KEY.`in`(keys)).and(meta.SCOPE.isNull)
+            .limit(keys.size * 2)
+        val locking = dialect == SQLDialect.POSTGRES || dialect == SQLDialect.MYSQL
+        val rows = if (locking) query.forShare().fetch() else query.fetch()
         val byKey = rows.groupBy({ it.value1() }, { it.value2() })
-        byKey.forEach { (key, values) -> if (values.size > 1) throw DucklakeCatalogCorruptionException("Duplicate catalog $key metadata") }
+        byKey.forEach { (key, values) ->
+            if (values.size > 1) throw DucklakeCatalogCorruptionException("Duplicate catalog $key metadata")
+        }
         return keys.associateWith { byKey[it]?.single() }
     }
 
@@ -1128,8 +1149,6 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         return JdbcDucklakeViewReads(dsl, metadata).getView(schema.schemaId, schemaName, viewName, snapshotId)
     }
 
-    // Write transaction infrastructure
-
     internal fun interface WriteTransactionAction {
         @Throws(SQLException::class)
         fun execute(transaction: DucklakeWriteTransaction)
@@ -1151,13 +1170,13 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
      * Test seam: invoked once per attempt after every conflict check has passed and immediately
      * before the `ducklake_snapshot` INSERT. Parking a writer here (while a competitor commits)
      * makes both writers pass their lineage checks and race on the snapshot primary key — the
-     * collision the retry loop must classify as a retryable [TransactionConflictException]
-     * (TODO C-B1/C-B2). No-op in production.
+     * collision the retry loop must classify as a retryable [TransactionConflictException].
+     * No-op in production.
      */
     @Volatile
     internal var beforeSnapshotInsertAction: Runnable = Runnable {}
 
-    /** Parks ANALYZE after reading counts but before mutable statistics publication (tests only). */
+    /** Test seam: parks ANALYZE after it reads the counts and before it writes the statistics. */
     @Volatile
     internal var beforeAnalyzePublicationAction: Runnable = Runnable {}
 
@@ -1205,7 +1224,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             operationDescription,
             WriteTransactionRetry.RANDOM_JITTER,
         ) {
-            attemptWriteTransaction(operationDescription, action, transactionStartSnapshotId, registersFiles, recordEmptyChange)
+            attemptWriteTransaction(
+                operationDescription, action, transactionStartSnapshotId, registersFiles, recordEmptyChange,
+            )
         }
     }
 
@@ -1423,7 +1444,11 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         }
     }
 
-    private fun ensureSnapshotLineageUnchanged(ctx: DSLContext, expectedSnapshotId: Long, operationDescription: String) {
+    private fun ensureSnapshotLineageUnchanged(
+        ctx: DSLContext,
+        expectedSnapshotId: Long,
+        operationDescription: String,
+    ) {
         val currentSnapshotId = readLatestSnapshotId(ctx)
         if (currentSnapshotId != expectedSnapshotId) {
             throw transactionConflictException(ctx, expectedSnapshotId, currentSnapshotId, operationDescription, null)
@@ -1481,7 +1506,11 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         return TransactionConflictException(message, cause)
     }
 
-    private fun getInterveningChangesSummary(ctx: DSLContext, fromSnapshotExclusive: Long, toSnapshotInclusive: Long): String {
+    private fun getInterveningChangesSummary(
+        ctx: DSLContext,
+        fromSnapshotExclusive: Long,
+        toSnapshotInclusive: Long,
+    ): String {
         if (toSnapshotInclusive <= fromSnapshotExclusive) {
             return "none"
         }
@@ -1611,7 +1640,10 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
 
     @Deprecated("Use flushInlinedDataWithSnapshots with the caller's readSnapshotId")
     override fun flushInlinedData(tableId: Long, fragments: List<DucklakeWriteFragment>, preservedRowIdStart: Long) {
-        throw DucklakeInvalidOperationException("flushInlinedData requires a materialization snapshot; use flushInlinedDataWithSnapshots with readSnapshotId")
+        throw DucklakeInvalidOperationException(
+            "flushInlinedData requires a materialization snapshot; " +
+                "use flushInlinedDataWithSnapshots with readSnapshotId",
+        )
     }
 
     override fun flushInlinedDataWithSnapshots(
@@ -1621,26 +1653,13 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         readSnapshotId: Long,
     ) {
         requireFileWritesSupported()
-        validateFlushedRowIdRanges(files)
-        for (f in files) {
-            require(f.deleteFragment == null || f.deleteFragment.hasEmbeddedSnapshots) {
-                "flushInlinedDataWithSnapshots: delete fragment for ${f.fragment.path} must carry embedded snapshot ids"
-            }
-            require(f.beginSnapshot <= f.partialMax) { "flushInlinedDataWithSnapshots: begin > partial_max for ${f.fragment.path}" }
-        }
-        existingFileDeletes.forEach { deletion ->
-            require(deletion.hasEmbeddedSnapshots) {
-                "flushInlinedDataWithSnapshots: existing-file delete ${deletion.path} must carry embedded snapshot ids"
-            }
-            require(deletion.embeddedSnapshotMax!! <= readSnapshotId) {
-                "flushInlinedDataWithSnapshots: delete ${deletion.path} contains a snapshot newer than read snapshot $readSnapshotId"
-            }
-        }
+        validateFlushInputs(files, existingFileDeletes, readSnapshotId)
         val file = DUCKLAKE_DATA_FILE.`as`("file")
         executeWriteTransaction("flush inlined data (with snapshots) for table $tableId", registersFiles = true) { tx ->
             val ctx = tx.dsl()
             require(readSnapshotId <= tx.getCurrentSnapshotId()) {
-                "flushInlinedDataWithSnapshots: read snapshot $readSnapshotId is newer than current snapshot ${tx.getCurrentSnapshotId()}"
+                "flushInlinedDataWithSnapshots: read snapshot $readSnapshotId is newer than " +
+                    "current snapshot ${tx.getCurrentSnapshotId()}"
             }
             val flushChange = WriteChange.FlushedInlinedData(tableId)
             if (tx.getCurrentSnapshotId() > readSnapshotId) {
@@ -1671,7 +1690,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                 // brand new, so there is nothing to supersede; `embeddedSnapshotMax` is the last
                 // ORIGINAL deletion snapshot, not this commit's (no new deletion happens here).
                 flushed.deleteFragment?.let { del ->
-                    insertDeleteFileRows(tx, tableId, listOf(del.copy(dataFileId = dataFileId)), requireCommitSnapshotMatch = false)
+                    val deletion = del.copy(dataFileId = dataFileId)
+                    insertDeleteFileRows(tx, tableId, listOf(deletion), requireCommitSnapshotMatch = false)
                 }
             }
             if (existingFileDeletes.isNotEmpty()) {
@@ -1683,6 +1703,31 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             deleteFlushedInlinedRows(ctx, tableId, readSnapshotId)
             deleteFlushedInlinedFileDeletes(ctx, tableId, readSnapshotId)
             tx.recordChange(flushChange)
+        }
+    }
+
+    private fun validateFlushInputs(
+        files: List<FlushedInlinedFile>,
+        existingFileDeletes: List<DucklakeDeleteFragment>,
+        readSnapshotId: Long,
+    ) {
+        validateFlushedRowIdRanges(files)
+        for (f in files) {
+            require(f.deleteFragment == null || f.deleteFragment.hasEmbeddedSnapshots) {
+                "flushInlinedDataWithSnapshots: delete fragment for ${f.fragment.path} must carry embedded snapshot ids"
+            }
+            require(f.beginSnapshot <= f.partialMax) {
+                "flushInlinedDataWithSnapshots: begin > partial_max for ${f.fragment.path}"
+            }
+        }
+        existingFileDeletes.forEach { deletion ->
+            require(deletion.hasEmbeddedSnapshots) {
+                "flushInlinedDataWithSnapshots: existing-file delete ${deletion.path} must carry embedded snapshot ids"
+            }
+            require(deletion.embeddedSnapshotMax!! <= readSnapshotId) {
+                "flushInlinedDataWithSnapshots: delete ${deletion.path} contains a snapshot newer than " +
+                    "read snapshot $readSnapshotId"
+            }
         }
     }
 
@@ -1724,7 +1769,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         metadata.execute(ctx, ctx.deleteFrom(table).where(begin.le(readSnapshotId)))
     }
 
-    /** Prevent the old one-global-start bug from producing overlapping fallback row-id ranges. */
+    /** Each flushed file's row-id range must be nonnegative, must not overflow and must not overlap another. */
     private fun validateFlushedRowIdRanges(files: List<FlushedInlinedFile>) {
         val ordered = files.sortedBy { it.rowIdStart }
         ordered.forEach { file ->
@@ -1938,7 +1983,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             ctx.selectOne().from(file).where(file.TABLE_ID.eq(tableId)).and(activeAt(file, tx.getCurrentSnapshotId())),
         ) && !hasInlinedTables(ctx, tableId)
 
-        var runningRowId: Long = preservedRowIdStart ?: (if (existingStats == null) 0L else orZero(existingStats.nextRowId))
+        var runningRowId: Long = preservedRowIdStart ?: orZero(existingStats?.nextRowId)
         var totalRecords: Long = 0
         var totalFileSize: Long = 0
         val partitionValueRecords: MutableList<DucklakeFilePartitionValueRecord> = mutableListOf()
@@ -2081,10 +2126,12 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             // also make the row correct under REPEATABLE READ (MySQL) and against an analyzeTable
             // running in parallel. next_row_id is the exception — the allocated row_id_start values
             // above were derived from the read value, so it MUST stay consistent with them.
+            val fileSize = DSL.coalesce(tabstats.FILE_SIZE_BYTES, DSL.inline(0L))
             var upd = ctx.update(tabstats)
-                .set(tabstats.FILE_SIZE_BYTES, DSL.coalesce(tabstats.FILE_SIZE_BYTES, DSL.inline(0L)).plus(totalFileSize))
+                .set(tabstats.FILE_SIZE_BYTES, fileSize.plus(totalFileSize))
             if (countRecords) {
-                upd = upd.set(tabstats.RECORD_COUNT, DSL.coalesce(tabstats.RECORD_COUNT, DSL.inline(0L)).plus(totalRecords))
+                val recordCount = DSL.coalesce(tabstats.RECORD_COUNT, DSL.inline(0L))
+                upd = upd.set(tabstats.RECORD_COUNT, recordCount.plus(totalRecords))
             }
             if (advanceRowIds) {
                 upd = upd.set(tabstats.NEXT_ROW_ID, orZero(existingStats.nextRowId) + totalRecords)
@@ -2208,7 +2255,11 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         throw DucklakeInvalidOperationException("commitDelete requires the caller's readSnapshotId")
     }
 
-    private fun commitDeleteInternal(tableId: Long, deleteFragments: List<DucklakeDeleteFragment>, readSnapshotId: Long) {
+    private fun commitDeleteInternal(
+        tableId: Long,
+        deleteFragments: List<DucklakeDeleteFragment>,
+        readSnapshotId: Long,
+    ) {
         requireFileWritesSupported()
         if (deleteFragments.isEmpty()) {
             return
@@ -2336,7 +2387,11 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     }
 
     /** Partial output replaces all source history, so its sources must be active, non-partial and delete-free. */
-    private fun assertPartialRewriteSourcesEligible(tx: DucklakeWriteTransaction, tableId: Long, sourceDataFileIds: Set<Long>) {
+    private fun assertPartialRewriteSourcesEligible(
+        tx: DucklakeWriteTransaction,
+        tableId: Long,
+        sourceDataFileIds: Set<Long>,
+    ) {
         val ctx = tx.dsl()
         val file = DUCKLAKE_DATA_FILE.`as`("file")
         val sources = ctx.select(file.DATA_FILE_ID, file.PARTIAL_MAX)
@@ -2377,7 +2432,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
 
     /**
      * Schedule the source data files AND their delete files for physical deletion (immediate
-     * reclaim, age-gated cleanup), then delete every catalog row keyed by the source data_file_ids
+     * reclaim, age-limited cleanup), then delete every catalog row keyed by the source data_file_ids
      * (data file, column/variant stats, partition values, delete files). Mirrors WriteMergeAdjacent.
      */
     private fun scheduleAndDeleteRewriteSources(tx: DucklakeWriteTransaction, sourceDataFileIds: Set<Long>) {
@@ -2392,11 +2447,14 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         for (f in dataFiles + delFiles) {
             cleanup.scheduleFile(f, cache)
         }
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_FILE_COLUMN_STATS).where(DUCKLAKE_FILE_COLUMN_STATS.DATA_FILE_ID.`in`(sourceDataFileIds)))
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_FILE_VARIANT_STATS).where(DUCKLAKE_FILE_VARIANT_STATS.DATA_FILE_ID.`in`(sourceDataFileIds)))
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_FILE_PARTITION_VALUE).where(DUCKLAKE_FILE_PARTITION_VALUE.DATA_FILE_ID.`in`(sourceDataFileIds)))
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_DELETE_FILE).where(DUCKLAKE_DELETE_FILE.DATA_FILE_ID.`in`(sourceDataFileIds)))
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_DATA_FILE).where(DUCKLAKE_DATA_FILE.DATA_FILE_ID.`in`(sourceDataFileIds)))
+        fun deleteRows(table: Table<*>, dataFileId: Field<Long?>) {
+            metadata.execute(ctx, ctx.deleteFrom(table).where(dataFileId.`in`(sourceDataFileIds)))
+        }
+        deleteRows(DUCKLAKE_FILE_COLUMN_STATS, DUCKLAKE_FILE_COLUMN_STATS.DATA_FILE_ID)
+        deleteRows(DUCKLAKE_FILE_VARIANT_STATS, DUCKLAKE_FILE_VARIANT_STATS.DATA_FILE_ID)
+        deleteRows(DUCKLAKE_FILE_PARTITION_VALUE, DUCKLAKE_FILE_PARTITION_VALUE.DATA_FILE_ID)
+        deleteRows(DUCKLAKE_DELETE_FILE, DUCKLAKE_DELETE_FILE.DATA_FILE_ID)
+        deleteRows(DUCKLAKE_DATA_FILE, DUCKLAKE_DATA_FILE.DATA_FILE_ID)
     }
 
     private fun findRewriteSourceFiles(
@@ -2413,13 +2471,6 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             .where(keyField.`in`(sourceDataFileIds))
             .fetch { DeadFile(it.value1(), it.value2(), it.value3(), it.value4() ?: false) }
 
-    /**
-     * Stale-read guard for [rewriteDataFiles]: a concurrent DELETE/MERGE attaches a delete file to a
-     * source WITHOUT end-snapshotting the data file, so the `DeletedFromTable` active-file check
-     * would miss it and the pre-built merged file (which didn't apply that delete) would resurrect
-     * the deleted rows. Abort non-retryably if any delete file on a source is newer than the
-     * snapshot the caller read at. Runs inside the action so it re-checks on every retry.
-     */
     /**
      * Aborts (non-retryably) if any of [dataFileIds] has a delete file the caller could not have seen
      * at [readSnapshotId]: `begin_snapshot > readSnapshotId`, or — upstream's consolidated shape,
@@ -2448,6 +2499,13 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         }
     }
 
+    /**
+     * Stale-read guard for [rewriteDataFiles]: a concurrent DELETE/MERGE attaches a delete file to a
+     * source WITHOUT end-snapshotting the data file, so the `DeletedFromTable` active-file check
+     * would miss it and the pre-built merged file (which didn't apply that delete) would resurrect
+     * the deleted rows. Abort non-retryably if any delete file on a source is newer than the
+     * snapshot the caller read at. Runs inside the action so it re-checks on every retry.
+     */
     private fun assertNoNewerDeleteOnRewriteSources(
         tx: DucklakeWriteTransaction,
         sourceDataFileIds: Set<Long>,
@@ -2479,7 +2537,11 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
      */
     private data class RetiredSourceStats(val recordCount: Long, val fileSizeBytes: Long)
 
-    private fun sumActiveSourceStats(tx: DucklakeWriteTransaction, tableId: Long, sourceDataFileIds: Set<Long>): RetiredSourceStats {
+    private fun sumActiveSourceStats(
+        tx: DucklakeWriteTransaction,
+        tableId: Long,
+        sourceDataFileIds: Set<Long>,
+    ): RetiredSourceStats {
         val file = DUCKLAKE_DATA_FILE.`as`("file")
         var records = 0L
         var bytes = 0L
@@ -2608,7 +2670,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                 }
                 metadata.execute(
                     ctx,
-                    ctx.deleteFrom(delfile).where(delfile.DELETE_FILE_ID.`in`(superseded.map { orZero(it.deleteFileId) })),
+                    ctx.deleteFrom(delfile)
+                        .where(delfile.DELETE_FILE_ID.`in`(superseded.map { orZero(it.deleteFileId) })),
                 )
             }
         }
@@ -2645,15 +2708,15 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                 val max = fragment.embeddedSnapshotMax!!
                 if (min > max || max > tx.getNewSnapshotId()) {
                     throw DucklakeInvalidOperationException(
-                        "Delete file ${fragment.path}: embedded snapshot range [$min, $max] is invalid for commit snapshot " +
-                            "${tx.getNewSnapshotId()}",
+                        "Delete file ${fragment.path}: embedded snapshot range [$min, $max] is invalid " +
+                            "for commit snapshot ${tx.getNewSnapshotId()}",
                     )
                 }
                 if (requireCommitSnapshotMatch && max != tx.getNewSnapshotId()) {
                     throw LogicalConflictException(
-                        "Delete file ${fragment.path} tags its new deletions with snapshot $max but this commit lands at " +
-                            "snapshot ${tx.getNewSnapshotId()} (another writer committed in between). The file must be " +
-                            "rewritten from a fresh read; this conflict is not retried.",
+                        "Delete file ${fragment.path} tags its new deletions with snapshot $max but this commit " +
+                            "lands at snapshot ${tx.getNewSnapshotId()} (another writer committed in between). " +
+                            "The file must be rewritten from a fresh read; this conflict is not retried.",
                     )
                 }
             }
@@ -2689,27 +2752,26 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     companion object {
         private val log: System.Logger = System.getLogger(JdbcDucklakeCatalog::class.java.name)
         private const val CONFLICT_CHANGE_SUMMARY_LIMIT = 10
-
-
-        // Optimistic-retry tuning. Defaults match the upstream DuckLake C++ extension
-        // (`ducklake_max_retry_count` / `retry_wait_ms` / `retry_backoff` in
-        // src/storage/ducklake_transaction.cpp), so behavior under contention matches
-        // what callers familiar with upstream expect.
         private const val LEAK_DETECTION_THRESHOLD_MS: Long = 120_000
+
         /** First statement of a PostgreSQL read session's transaction (pgjdbc opens it implicitly). */
         internal const val POSTGRES_READ_SESSION_ISOLATION = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
         private val WRITE_GUARD_KEYS = listOf("version", "encrypted", "require_commit_message")
         private const val MAX_EXPIRED_TABLE_PAGE = 1000
-        /** MySQL "Duplicate key name" — raised by `CREATE INDEX` when the index already exists. */
+
+        /** MySQL "Duplicate key name", raised by `CREATE INDEX` when the index already exists. */
         private const val MYSQL_ER_DUP_KEYNAME = 1061
+
+        // Optimistic-retry tuning. Defaults match the upstream DuckLake C++ extension
+        // (`ducklake_max_retry_count` / `retry_wait_ms` / `retry_backoff` in
+        // src/storage/ducklake_transaction.cpp), so behavior under contention matches upstream.
         private const val MAX_RETRY_COUNT = 10
         private const val INITIAL_RETRY_WAIT_MS: Long = 100
         private const val RETRY_BACKOFF_MULTIPLIER: Double = 1.5
 
         private val V7_UUIDS: TimeBasedEpochGenerator = Generators.timeBasedEpochGenerator()
 
-        // Test seam: callers pin the UUID version via the companion. Kotlin callers use
-        // the unqualified form `JdbcDucklakeCatalog.newCatalogUuid()`.
+        /** A new UUIDv7 (time-ordered) for catalog object identities. */
         fun newCatalogUuid(): String =
             V7_UUIDS.generate().toString()
 
@@ -2804,8 +2866,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
          * re-run: a duplicate-key violation (two writers allocated the same `ducklake_snapshot` /
          * catalog / file id from the same base snapshot) or the backend's own write-write conflict
          * error. Every table touched inside a write transaction is a `ducklake_*` table, so any such
-         * error inside one IS a metadata conflict; no table-name gate (DuckDB's and MySQL's messages
-         * do not name the table the way PostgreSQL's `<table>_pkey` does). Mirrors upstream
+         * error inside one IS a metadata conflict, so the table name is not checked (DuckDB's and MySQL's
+         * messages do not name the table the way PostgreSQL's `<table>_pkey` does). Mirrors upstream
          * `DuckLakeTransaction::RetryOnError`, which retries on "primary key" / "unique" / "conflict"
          * / "concurrent".
          */
@@ -2828,7 +2890,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                 return true // MySQL ER_LOCK_DEADLOCK / ER_LOCK_WAIT_TIMEOUT
             }
             val message = exception.message?.lowercase(Locale.ENGLISH) ?: return false
-            return message.contains("conflict on update") || // DuckDB: TransactionContext Error: Conflict on update!
+            // DuckDB: "TransactionContext Error: Conflict on update!"
+            return message.contains("conflict on update") ||
                 message.contains("write-write conflict") || // DuckDB
                 message.contains("transaction conflict") ||
                 (message.contains("failed to commit") && message.contains("conflict"))
@@ -2840,7 +2903,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
          * created. Requires the backend's relation-not-found diagnostic naming a `ducklake_`
          * table; contradictory SQLStates, column errors and echoed SQL cannot establish absence.
          */
-        internal fun isMissingCatalogSchema(exception: SQLException): Boolean = MissingCatalogTable.matches(exception)
+        internal fun isMissingCatalogSchema(exception: SQLException): Boolean =
+            MissingCatalogTable.matches(exception)
 
         private fun isDuplicateKeyViolation(exception: SQLException): Boolean {
             val sqlState = exception.sqlState
@@ -2856,14 +2920,15 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
 
             // MySQL/MariaDB duplicate entry. SQLState 23000 is the generic integrity-constraint
             // class (too broad on its own), so pair it with vendor error code 1062 (ER_DUP_ENTRY).
-            // This gates the optimistic-concurrency retry: a PK collision on ducklake_snapshot
+            // The optimistic-concurrency retry depends on it: a PK collision on ducklake_snapshot
             // must be recognized as a retryable conflict, not a raw failure.
             if ("23000" == sqlState && exception.errorCode == 1062) {
                 return true
             }
 
             // DuckDB JDBC reports SQLState null / errorCode 0, so only the message identifies it:
-            //   same connection:   Constraint Error: Duplicate key "snapshot_id: 7" violates primary key constraint.
+            //   same connection:   Constraint Error: Duplicate key "snapshot_id: 7" violates primary key
+            //                      constraint.
             //   concurrent commit: TransactionContext Error: Failed to commit: PRIMARY KEY or UNIQUE
             //                      constraint violation: duplicate key "7"
             val message = exception.message?.lowercase(Locale.ENGLISH) ?: return false

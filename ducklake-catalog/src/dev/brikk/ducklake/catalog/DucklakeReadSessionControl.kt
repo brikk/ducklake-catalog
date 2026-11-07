@@ -60,7 +60,9 @@ class DucklakeReadSessionControl(val timeoutSeconds: Int) {
 
     internal fun checkActive() {
         if (cancelled.get()) throw CancellationException("DuckLake read session was cancelled")
-        if (System.nanoTime() - deadlineNanos >= 0) throw SQLTimeoutException("DuckLake read session statement deadline expired")
+        if (System.nanoTime() - deadlineNanos >= 0) {
+            throw SQLTimeoutException("DuckLake read session statement deadline expired")
+        }
     }
 
     private fun publish(statement: Statement) {
@@ -76,7 +78,9 @@ class DucklakeReadSessionControl(val timeoutSeconds: Int) {
 
     internal fun listener(): DefaultExecuteListener = object : DefaultExecuteListener() {
         override fun executeStart(ctx: ExecuteContext) {
-            publish(ctx.statement() ?: throw DucklakeInvalidOperationException("Read cancellation requires an executing JDBC statement"))
+            val statement = ctx.statement()
+                ?: throw DucklakeInvalidOperationException("Read cancellation requires an executing JDBC statement")
+            publish(statement)
         }
 
         override fun end(ctx: ExecuteContext) {

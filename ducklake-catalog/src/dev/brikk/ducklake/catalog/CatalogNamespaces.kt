@@ -4,7 +4,7 @@ import org.jooq.Condition
 import org.jooq.DSLContext
 import org.jooq.impl.DSL
 
-/** Name admission in the owning write transaction; tables and views share a namespace. */
+/** Name-availability checks in the owning write transaction; tables and views share a namespace. */
 internal class CatalogNamespaces(private val ctx: DSLContext, private val snapshot: Long) {
     fun requireSchemaAvailable(name: String) {
         if (exists("ducklake_schema", "schema_name", name, DSL.trueCondition())) {
@@ -14,12 +14,20 @@ internal class CatalogNamespaces(private val ctx: DSLContext, private val snapsh
 
     fun requireRelationAvailable(schemaId: Long, name: String) {
         val scope = number("schema_id").eq(schemaId)
-        if (exists("ducklake_table", "table_name", name, scope) || exists("ducklake_view", "view_name", name, scope)) {
+        val taken = exists("ducklake_table", "table_name", name, scope) ||
+            exists("ducklake_view", "view_name", name, scope)
+        if (taken) {
             throw DucklakeEntityAlreadyExistsException("relation", name)
         }
     }
 
-    fun requireColumnAvailable(tableId: Long, parent: Long?, name: String, except: Long? = null, displayName: String = name) {
+    fun requireColumnAvailable(
+        tableId: Long,
+        parent: Long?,
+        name: String,
+        except: Long? = null,
+        displayName: String = name,
+    ) {
         val scope = number("table_id").eq(tableId)
             .and(parent?.let { number("parent_column").eq(it) } ?: number("parent_column").isNull)
             .and(except?.let { number("column_id").ne(it) } ?: DSL.trueCondition())
@@ -40,7 +48,9 @@ internal class CatalogNamespaces(private val ctx: DSLContext, private val snapsh
     companion object {
         fun findColumn(columns: List<DucklakeColumn>, parent: Long?, name: String): DucklakeColumn? {
             val key = Spec11InlineTypes.identifierKey(name)
-            val matches = columns.filter { it.parentColumn == parent && Spec11InlineTypes.identifierKey(it.columnName) == key }
+            val matches = columns.filter {
+                it.parentColumn == parent && Spec11InlineTypes.identifierKey(it.columnName) == key
+            }
             if (matches.size > 1) throw DucklakeCatalogCorruptionException("Ambiguous field name $name")
             return matches.singleOrNull()
         }

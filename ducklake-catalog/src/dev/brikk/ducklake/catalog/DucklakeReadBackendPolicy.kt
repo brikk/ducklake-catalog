@@ -19,7 +19,9 @@ internal object DucklakeReadBackendPolicy {
         if (version in setOf("0.4", "1.0")) return
         if (version == "1.1" && spec11Reads) return
         throw DucklakeInvalidOperationException(
-            "MySQL catalog format ${version ?: "<missing>"} is not qualified for this reader; " +
-                "existing final 1.1 catalogs require enableFinal11Reads and readSession. No creation, writes or migration are enabled.")
+            "MySQL catalog format ${version ?: "<missing>"} cannot be read: this reader reads MySQL catalogs " +
+                "of format 0.4 and 1.0, and existing final 1.1 catalogs with enableFinal11Reads and readSession. " +
+                "No creation, writes or migration are enabled.",
+        )
     }
 }

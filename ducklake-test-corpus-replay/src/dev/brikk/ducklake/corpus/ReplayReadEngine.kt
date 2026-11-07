@@ -19,13 +19,13 @@ package dev.brikk.ducklake.corpus
  *    Equality is order-insensitive and text-based, with only typed geometry normalization and no
  *    numeric tolerance (see `ReplayDriver.mirrorOutcome`). The engine is never
  *    compared against sqllogictest golden text; only the oracle is held to it.
- *  - [accepts] is the dialect gate: return false for SQL the engine cannot or
+ *  - [accepts] filters by dialect: return false for SQL the engine cannot or
  *    should not attempt (engine-specific syntax, non-SELECT, unsupported
  *    functions). Rejected queries count in measured mirror skips with reasons, never
- *    as verified engine passes. Legacy record Pass can still mean oracle-only validation;
+ *    as verified engine passes. A record Pass can still mean only the oracle validated it;
  *    use FileResult.queryCoverage / CorpusReport totals and requireMirrorPasses for conformance.
- *    Identity-control runs intentionally have zero mirror passes. A thrown acceptance-gate
- *    error is a failure, not a dialect skip.
+ *    Identity-control runs intentionally have zero mirror passes. An exception thrown by
+ *    [accepts] is a failure, not a dialect skip.
  *  - The engine reads the SAME catalog + data path the oracle writes. How it
  *    attaches (JDBC URL, Trino catalog config, Doris FE catalog) is the
  *    adapter's business; [connect] receives the oracle's catalog handle so the
@@ -44,7 +44,7 @@ interface ReplayReadEngine : AutoCloseable {
      */
     fun connect(attachment: OracleAttachment)
 
-    /** Dialect gate — see contract above. */
+    /** Whether the engine should attempt [sql]; see the contract above. */
     fun accepts(sql: String): Boolean = true
 
     /** Execute a read; rows of cells, null cell = SQL NULL. */

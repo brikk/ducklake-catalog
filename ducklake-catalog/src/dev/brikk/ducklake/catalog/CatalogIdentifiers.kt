@@ -25,9 +25,14 @@ internal object CatalogIdentifiers {
     fun matches(ctx: DSLContext, field: Field<String>, name: String): Condition {
         var folded = field
         if (ctx.dialect().family() == SQLDialect.MYSQL) {
-            for (letter in 'A'..'Z') folded = DSL.replace(folded, DSL.`val`(letter.toString()), DSL.`val`(letter.lowercaseChar().toString()))
+            for (letter in 'A'..'Z') {
+                val upper = DSL.`val`(letter.toString())
+                val lower = DSL.`val`(letter.lowercaseChar().toString())
+                folded = DSL.replace(folded, upper, lower)
+            }
         } else folded = DSL.function("translate", SQLDataType.VARCHAR, folded,
             DSL.`val`("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), DSL.`val`("abcdefghijklmnopqrstuvwxyz"))
-        return Spec11SqlBackend.bytes(ctx, folded).eq(Spec11SqlBackend.bytes(ctx, DSL.`val`(Spec11InlineTypes.identifierKey(name))))
+        val foldedBytes = Spec11SqlBackend.bytes(ctx, folded)
+        return foldedBytes.eq(Spec11SqlBackend.bytes(ctx, DSL.`val`(Spec11InlineTypes.identifierKey(name))))
     }
 }

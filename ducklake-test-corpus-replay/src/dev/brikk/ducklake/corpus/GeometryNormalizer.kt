@@ -27,11 +27,11 @@ internal object GeometryNormalizer {
     }
 
     private fun normalizeColumn(connection: Connection, type: ValueType, rows: List<MutableList<String?>>, index: Int) {
-        // Both WKT adapters and the existing BLOB-text adapters are supported. Bind values; the
-        // type expressions come only from the oracle ResultSetMetaData, not engine cell text.
+        // Adapters may return WKT or WKB rendered as BLOB text. Bind values; the type expressions
+        // come only from the oracle ResultSetMetaData, not engine cell text.
+        val fromWkbSql = "SELECT CAST(${type.fromWkb("v", 0)} AS VARCHAR) FROM (SELECT CAST(? AS ${type.storage}) AS v)"
         connection.prepareStatement("SELECT CAST(CAST(? AS ${type.sql}) AS VARCHAR)").use { wkt ->
-            val expression = type.fromWkb("v", 0)
-            connection.prepareStatement("SELECT CAST($expression AS VARCHAR) FROM (SELECT CAST(? AS ${type.storage}) AS v)").use { wkb ->
+            connection.prepareStatement(fromWkbSql).use { wkb ->
                 for (row in rows) {
                     val value = row[index] ?: continue
                     row[index] = try {
@@ -79,7 +79,9 @@ internal object GeometryNormalizer {
     }
 
     private data class StructType(override val sql: String, val fields: List<Pair<String, ValueType>>) : ValueType {
-        override val storage = fields.joinToString(", ", "STRUCT(", ")") { (name, type) -> "${identifier(name)} ${type.storage}" }
+        override val storage = fields.joinToString(", ", "STRUCT(", ")") { (name, type) ->
+            "${identifier(name)} ${type.storage}"
+        }
         override val hasGeometry = fields.any { it.second.hasGeometry }
         override val hasTuple = fields.any { it.second.hasTuple }
         override fun fromWkb(value: String, depth: Int): String {
@@ -95,9 +97,12 @@ internal object GeometryNormalizer {
         override val storage = "MAP(${key.storage}, ${value.storage})"
         override val hasGeometry = key.hasGeometry || value.hasGeometry
         override val hasTuple = key.hasTuple || value.hasTuple
-        override fun fromWkb(value: String, depth: Int): String =
-            "map(list_transform(map_keys($value), lambda geo_k$depth: ${key.fromWkb("geo_k$depth", depth + 1)}), " +
-                "list_transform(map_values($value), lambda geo_v$depth: ${this.value.fromWkb("geo_v$depth", depth + 1)}))"
+        override fun fromWkb(value: String, depth: Int): String {
+            val keys = key.fromWkb("geo_k$depth", depth + 1)
+            val values = this.value.fromWkb("geo_v$depth", depth + 1)
+            return "map(list_transform(map_keys($value), lambda geo_k$depth: $keys), " +
+                "list_transform(map_values($value), lambda geo_v$depth: $values))"
+        }
     }
 
     private val ARRAY = Regex("^(.*)(\\[\\d*])$", RegexOption.DOT_MATCHES_ALL)
@@ -110,7 +115,7 @@ internal object GeometryNormalizer {
         return when {
             upper == "GEOMETRY" || upper.startsWith("GEOMETRY(") -> Scalar(sql, true)
             upper.startsWith("STRUCT(") -> StructType(sql, fields(sql, 7))
-            // Keep mirror geometry handling opaque as before; only detect a tuple payload here.
+            // Geometry inside a UNION is not normalized; only detect a tuple payload here.
             upper.startsWith("UNION(") -> Scalar(sql, hasTuple = fields(sql, 6).any { it.second.hasTuple })
             upper.startsWith("MAP(") -> {
                 val children = splitChildren(sql.substring(4, sql.length - 1))

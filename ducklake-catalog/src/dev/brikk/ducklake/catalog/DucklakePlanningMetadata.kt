@@ -14,35 +14,63 @@
 package dev.brikk.ducklake.catalog
 
 /**
- * SQL-paged root-schema metadata companion. Every call requires its owner's opt-in final-1.1
- * readSession. Drain each scope in that SAME view with total caller work/node/path/byte budgets.
- * Empty page means end; partial column/name/spec pages do not attest a complete validated tree.
- * Legacy list methods are unchanged. No writes, cleanup, lease or scan capability follows.
+ * Root-schema metadata for query planning, read in pages bounded in SQL. Every call must run inside
+ * the owning catalog's readSession with final-1.1 reads enabled. Drain each scope within that same
+ * session, with the caller enforcing total budgets on work, nodes, paths and bytes. An empty page
+ * means the end; a partial column, name-mapping or partition-spec page does not prove that the tree
+ * is complete or valid. This interface provides no writes, cleanup, file lease or scan capability.
  */
 interface DucklakePlanningMetadata {
     fun listSchemasPage(snapshotId: Long, afterSchemaId: Long?, limit: Int): List<DucklakeSchema>
     fun listTablesPage(schemaId: Long, snapshotId: Long, afterTableId: Long?, limit: Int): List<DucklakeTable>
     fun getColumnsPage(tableId: Long, snapshotId: Long, afterColumnId: Long?, limit: Int): List<DucklakeColumn>
-    fun getPartitionFieldsPage(tableId: Long, snapshotId: Long, after: DucklakePartitionFieldCursor?, limit: Int): List<DucklakePartitionFieldPageEntry>
-    fun getFilePartitionValuesPage(tableId: Long, snapshotId: Long, after: DucklakeFilePartitionCursor?, limit: Int): List<DucklakeFilePartitionValue>
+    fun getPartitionFieldsPage(
+        tableId: Long,
+        snapshotId: Long,
+        after: DucklakePartitionFieldCursor?,
+        limit: Int,
+    ): List<DucklakePartitionFieldPageEntry>
+
+    fun getFilePartitionValuesPage(
+        tableId: Long,
+        snapshotId: Long,
+        after: DucklakeFilePartitionCursor?,
+        limit: Int,
+    ): List<DucklakeFilePartitionValue>
 
     /** Immutable mapping rows by registry column_id, not target field ID; preserve unknown flags. */
     fun getNameMappingPage(mappingId: Long, afterMappingColumnId: Long?, limit: Int): List<DucklakeNameMappingRow>
 
-    /** Registry versions including absent physical tables (hasLiveRows=false), so a page never hides its seek position. */
-    fun getInlineVersionsPage(tableId: Long, snapshotId: Long, afterSchemaVersion: Long?, limit: Int): List<DucklakeInlinedDataInfo>
+    /**
+     * Registry versions including absent physical tables (hasLiveRows=false), so a page never hides
+     * its seek position.
+     */
+    fun getInlineVersionsPage(
+        tableId: Long,
+        snapshotId: Long,
+        afterSchemaVersion: Long?,
+        limit: Int,
+    ): List<DucklakeInlinedDataInfo>
 }
 
 @JvmRecord
 data class DucklakePartitionFieldCursor(val partitionId: Long, val partitionKeyIndex: Int)
 
 @JvmRecord
-data class DucklakePartitionFieldPageEntry(val cursor: DucklakePartitionFieldCursor, val tableId: Long, val field: DucklakePartitionField)
+data class DucklakePartitionFieldPageEntry(
+    val cursor: DucklakePartitionFieldCursor,
+    val tableId: Long,
+    val field: DucklakePartitionField,
+)
 
 @JvmRecord
 data class DucklakeFilePartitionCursor(val dataFileId: Long, val partitionKeyIndex: Int)
 
 @JvmRecord
 data class DucklakeNameMappingRow(
-    val mappingColumnId: Long, val sourceName: String, val targetFieldId: Long, val parentMappingColumnId: Long?, val isPartition: Boolean?,
+    val mappingColumnId: Long,
+    val sourceName: String,
+    val targetFieldId: Long,
+    val parentMappingColumnId: Long?,
+    val isPartition: Boolean?,
 )

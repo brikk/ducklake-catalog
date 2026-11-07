@@ -132,7 +132,7 @@ internal class InlinedReadProjections(
             else -> {
                 val backend = if (dialect == SQLDialect.MYSQL) "MySQL" else dialect.name
                 throw DucklakeInvalidOperationException(
-                    "Legacy missing-column defaults have no qualified $backend read path",
+                    "Legacy missing-column defaults are not supported on $backend catalogs",
                 )
             }
         }

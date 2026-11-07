@@ -46,7 +46,7 @@ import com.fasterxml.jackson.annotation.JsonInclude
  * **Plain (2-column, legacy)** — both null: the catalog end-snapshots the superseded row and
  * inserts the new one at the commit snapshot. Spec-valid and readable by upstream, but the
  * per-data-file history grows one row per DELETE and upstream's `table_deletions` can
- * double-report deletions across such rows (see TODO R-D2).
+ * double-report deletions across such rows.
  */
 @JvmRecord
 @JacksonSerializedInternalJavaCompatibleClass

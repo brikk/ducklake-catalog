@@ -80,10 +80,11 @@ class DucklakeCatalogConfig {
     var catalogConnectionTimeout: java.time.Duration = java.time.Duration.ofSeconds(30)
 
     /**
-     * Opt in to qualified final-1.1 reads over DuckDB, PostgreSQL or the narrower existing-MySQL scalar tier:
-     * legacy APIs require root-schema catalogs; the explicit hierarchy companion handles parent-aware names/paths. No legacy MIN/MAX
-     * bounds or range pruning. All reads must run inside readSession on an owned snapshot. Does not enable any 1.1 writes
-     * or migration; existing record/wire shapes omit advisory 1.1 metadata. MySQL's narrower scalar/layout contract is validated separately.
+     * Opt in to reading final-1.1 catalogs over DuckDB, PostgreSQL or, for existing catalogs with scalar
+     * columns only, MySQL. Legacy APIs require root-schema catalogs; the explicit hierarchy companion handles
+     * parent-aware names/paths. No legacy MIN/MAX bounds or range pruning. All reads must run inside
+     * readSession on an owned snapshot. Does not enable any 1.1 writes or migration; existing record/wire
+     * shapes omit advisory 1.1 metadata. MySQL's narrower scalar/layout contract is validated separately.
      */
     var enableFinal11Reads: Boolean = false
 
@@ -92,14 +93,16 @@ class DucklakeCatalogConfig {
      * owned [DucklakeCatalog.readSession], or per pooled read outside one) and before writes. A mismatch throws
      * [DucklakeCatalogFormatNotAdmittedException]; nothing is migrated and no version string is changed.
      *  - [DucklakeCatalogFormat.V1_0]: admits stored 1.0 (and its layout-identical predecessor 0.4) only.
-     *  - [DucklakeCatalogFormat.V1_1]: admits stored final 1.1 only; requires [enableFinal11Reads]. 1.1 writes stay disabled.
+     *  - [DucklakeCatalogFormat.V1_1]: admits stored final 1.1 only; requires [enableFinal11Reads]. 1.1 writes
+     *    stay disabled.
      * Null (default): with [enableFinal11Reads] off, final 1.1 and unknown formats are refused up front; with it on,
-     * the qualified 1.0/1.1 reader rules apply. Use [DucklakeCatalog.getSpecVersion] to inspect a catalog's format.
+     * the opt-in reader's 1.0/1.1 rules apply. Use [DucklakeCatalog.getSpecVersion] to inspect a catalog's
+     * format.
      */
     var requiredCatalogFormat: DucklakeCatalogFormat? = null
 }
 
-/** DuckLake catalog format families a caller can lock a catalog to; see [DucklakeCatalogConfig.requiredCatalogFormat]. */
+/** Catalog format families a caller can lock a catalog to; see [DucklakeCatalogConfig.requiredCatalogFormat]. */
 enum class DucklakeCatalogFormat(
     /** Stored `ducklake_metadata.version` values admitted under this lock. */
     val admittedSpecVersions: Set<String>,

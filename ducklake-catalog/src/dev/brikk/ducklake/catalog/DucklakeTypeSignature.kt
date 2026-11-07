@@ -6,7 +6,7 @@ import java.util.Locale
  * Parser for the catalog's composite `columnType` strings, not SQL or stored DuckLake type syntax.
  * Type keywords are canonicalized; STRUCT field names retain their exact case and characters.
  * Quoted names use [DucklakeQuotedList]'s double-quote/doubled-quote encoding. Unquoted names are
- * ASCII identifiers. Parsing a type does not qualify its values, conversions or backend support.
+ * ASCII identifiers. Parsing a type says nothing about whether its values, conversions or backend are supported.
  */
 object DucklakeTypeSignature {
     const val MAX_LENGTH = 16384
@@ -24,7 +24,8 @@ object DucklakeTypeSignature {
         return Parser(signature).parse()
     }
 
-    internal fun fieldName(name: String): String = if (SIMPLE_FIELD.matches(name)) name else DucklakeQuotedList.encodeValue(name)
+    internal fun fieldName(name: String): String =
+        if (SIMPLE_FIELD.matches(name)) name else DucklakeQuotedList.encodeValue(name)
 
     private class Parser(private val text: String) {
         private var position = 0

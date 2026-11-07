@@ -20,7 +20,10 @@ import org.jooq.SQLDialect
 import org.jooq.impl.DSL
 import java.util.Locale
 
-/** Conservative legacy-DTO reader, not an implementation of parent-aware 1.1 envelopes. */
+/**
+ * Reads 1.1 catalogs through the legacy DTOs, rejecting what they cannot represent exactly; not an
+ * implementation of parent-aware 1.1 envelopes.
+ */
 internal object Spec11ReadCompatibility {
     private val INLINE_METADATA_COLUMNS = InlinedDataTables.PREFIXED_COLUMNS.names
 

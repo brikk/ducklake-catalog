@@ -100,7 +100,9 @@ object DucklakeQuotedList {
                 break
             }
             if (input[pos] != separator) {
-                throw IllegalArgumentException("Failed to parse list - expected a '$separator' at position $pos in: $input")
+                throw IllegalArgumentException(
+                    "Failed to parse list - expected a '$separator' at position $pos in: $input",
+                )
             }
             pos++
         }

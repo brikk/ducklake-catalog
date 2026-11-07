@@ -1,14 +1,17 @@
 package dev.brikk.ducklake.slt
 
 /** Explicit resource refusal, never a partial expansion or a fabricated SQL result. */
-class SltLimitExceeded(val line: Int, detail: String) : IllegalArgumentException(
-    if (detail.startsWith("SLT resource limit:")) detail else "SLT resource limit: $detail at line $line",
-)
+class SltLimitExceeded(val line: Int, detail: String) : IllegalArgumentException(limitMessage(line, detail))
+
+private const val LIMIT_MESSAGE_PREFIX = "SLT resource limit:"
+
+private fun limitMessage(line: Int, detail: String): String =
+    if (detail.startsWith(LIMIT_MESSAGE_PREFIX)) detail else "$LIMIT_MESSAGE_PREFIX $detail at line $line"
 
 /**
  * Fixed per-file safety ceilings, not dialect limits or a sandbox for SQL execution. No limit
  * silently truncates input. The parser reports a single resource-limit [SltUnsupported]; direct
- * AST/expansion callers get [SltLimitExceeded]. Existing parser/expander JVM descriptors remain.
+ * AST/expansion callers get [SltLimitExceeded].
  */
 object SltLimits {
     const val MAX_SOURCE_CHARS: Int = 1_048_576
@@ -69,9 +72,12 @@ object SltLimits {
                     text(record.engine, line)
                     1 + records(listOf(record.record), depth + 1)
                 }
-                is SltStatement -> { text(record.sql, line); text(record.expectedError, line); text(record.connection, line); 1 }
+                is SltStatement -> {
+                    listOf(record.sql, record.expectedError, record.connection).forEach { text(it, line) }
+                    1
+                }
                 is SltQuery -> {
-                    text(record.sql, line); text(record.types, line); text(record.connection, line); text(record.label, line)
+                    listOf(record.sql, record.types, record.connection, record.label).forEach { text(it, line) }
                     check(record.expected.size.toLong(), MAX_LINES.toLong(), "expected lines", line)
                     record.expected.forEach { text(it, line) }
                     text(record.goldenFile?.path, line)
@@ -80,7 +86,7 @@ object SltLimits {
                 is SltTestEnv -> { text(record.name, line); text(record.value, line); 1 }
                 is SltRequire -> { text(record.requirement, line); 1 }
                 is SltUnsupported -> {
-                    if (record.directive == "resource-limit" && record.raw.startsWith("SLT resource limit:")) {
+                    if (record.directive == "resource-limit" && record.raw.startsWith(LIMIT_MESSAGE_PREFIX)) {
                         throw SltLimitExceeded(line, record.raw)
                     }
                     text(record.directive, line); text(record.raw, line); 1

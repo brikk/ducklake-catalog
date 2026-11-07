@@ -131,9 +131,13 @@ object SltParser {
                 "loop", "foreach" -> parseLoop(start, tokens, out)
                 "concurrentloop", "concurrentforeach" -> {
                     // Not executed, but it OWNS a body up to its endloop: consume that body so the
-                    // records after the loop are still parsed (S-B1), then report the directive.
+                    // records after the loop are still parsed, then report the directive.
                     val end = parseLoopBody(start, mutableListOf())
-                    out += if (end.closed) SltUnsupported(lineNo, tokens[0], line) else missingEndloop(lineNo, tokens[0])
+                    out += if (end.closed) {
+                        SltUnsupported(lineNo, tokens[0], line)
+                    } else {
+                        missingEndloop(lineNo, tokens[0])
+                    }
                     end.next
                 }
                 "endloop" -> {

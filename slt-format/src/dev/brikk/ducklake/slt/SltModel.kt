@@ -113,7 +113,7 @@ data class SltConditional(
     val record: SltRecord,
 ) : SltRecord
 
-/** A construct v1 does not execute (or a record upstream would reject); the driver skips the file. */
+/** A construct the replay driver does not execute (or a record upstream would reject); the driver skips the file. */
 data class SltUnsupported(override val line: Int, val directive: String, val raw: String) : SltRecord
 
 data class SltFile(

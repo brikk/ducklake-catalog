@@ -35,10 +35,10 @@ internal object RewriteInlinedDeleteGuard {
             val id = row.get(0, Long::class.javaObjectType)
             val snapshot = row.get(1, Long::class.javaObjectType)
             if (id == null || id < 0) {
-                corrupt("Invalid inlined file-delete owner in $tableName; cannot qualify rewrite output")
+                corrupt("Invalid inlined file-delete owner in $tableName; cannot verify the rewrite output")
             }
             if (snapshot == null || snapshot < 0) {
-                corrupt("Invalid inlined file-delete identity/snapshot in $tableName; cannot qualify rewrite output")
+                corrupt("Invalid inlined file-delete identity/snapshot in $tableName; cannot verify the rewrite output")
             }
             throw LogicalConflictException(
                 "Failed to rewrite data files: a newer inlined deletion affects source data_file_id $id " +

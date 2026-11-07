@@ -26,9 +26,9 @@ import java.util.stream.Collectors
  * `CALL system.main.quack_query_by_name('<metadata_catalog>', '<inner_sql>')`.
  *
  * The inner SQL executes server-side as plain DuckDB SQL against base tables.
- * This originally avoided the 1.5 client's multi-scan restriction. Quack 2.0
- * also supports direct multi-scans, but retaining the wrapper keeps joins,
- * mutations and literal parameters on the same predictable server-side path.
+ * The Quack 1.5 client cannot run multi-scans directly; Quack 2.0 can, but the
+ * wrapper keeps joins, mutations and literal parameters on one predictable
+ * server-side path.
  *
  * Mirrors the wrapper shape used by upstream's C++
  * `QuackMetadataManager::Query`
@@ -97,7 +97,8 @@ internal class QuackWrappedMetadataQuery(val metadataCatalogName: String) : Meta
      * JDBC commit/rollback then finish it exactly once, including direct appends.
      */
     override fun begin(dsl: DSLContext) {
-        dsl.fetch("CALL system.main.quack_query_by_name(${sqlLiteral(metadataCatalogName)}, 'SELECT 1', use_transaction := true)")
+        val catalog = sqlLiteral(metadataCatalogName)
+        dsl.fetch("CALL system.main.quack_query_by_name($catalog, 'SELECT 1', use_transaction := true)")
     }
 
     override fun commit(dsl: DSLContext, connection: java.sql.Connection) {
@@ -130,7 +131,8 @@ internal class QuackWrappedMetadataQuery(val metadataCatalogName: String) : Meta
             }
             val fields = query.fields()
             val names = fields.map { it.name }
-            val inner = if (fields.isNotEmpty() && names.toSet().size != names.size) aliasColumnsPositionally(sql, fields.size) else sql
+            val duplicateNames = fields.isNotEmpty() && names.toSet().size != names.size
+            val inner = if (duplicateNames) aliasColumnsPositionally(sql, fields.size) else sql
             ctx.sql(wrap(metadataCatalogName, inner))
         }
     }

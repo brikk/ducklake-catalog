@@ -52,7 +52,7 @@ internal object ReadPageText {
 
     fun requirePageText(row: Record, maximum: Int = Spec11ReadMetadataQueries.MAX_TEXT) {
         if (row.intoArray().any { it is String && it.length > maximum }) {
-            invalidRichMetadata("Read-page text exceeds the qualification budget")
+            invalidRichMetadata("Read-page text exceeds $maximum characters")
         }
     }
 }

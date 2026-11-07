@@ -24,7 +24,7 @@ class CorpusRunner @Suppress("LongParameterList") constructor(
     private val corpusRoot: Path,
     private val skipList: Map<String, String> = emptyMap(),
     private val engine: ReplayReadEngine? = null,
-    /** See [ReplayDriver]'s `metadataRewriter` — the backend axis. */
+    /** See [ReplayDriver]'s `metadataRewriter`. */
     private val metadataRewriter: ((String) -> String)? = null,
     /**
      * Per-file watchdog covers source reading, parsing and replay: timeout freezes completed
@@ -44,11 +44,13 @@ class CorpusRunner @Suppress("LongParameterList") constructor(
     private val metadataRewriteScope: MetadataRewriteScope = MetadataRewriteScope.ALL_ATTACHES,
     /** See [ReplayOracleSqlBinder]. */
     private val oracleSqlBinder: ReplayOracleSqlBinder? = null,
-    /** See [ReplayDriver]'s `executionFormatScope`: halt files once they attach an out-of-scope stored format. */
+    /**
+     * See [ReplayDriver]'s `executionFormatScope`: halt a file once it attaches a lake whose stored format is
+     * outside this set.
+     */
     private val executionFormatScope: Set<ReplaySetupFormat>? = null,
 ) {
 
-    /** 0.13.1/0.13.2 binary signature (including its default-argument bridge). */
     @Deprecated("Retained for binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(
         corpusRoot: Path,
@@ -59,7 +61,6 @@ class CorpusRunner @Suppress("LongParameterList") constructor(
         setupFormat: ReplaySetupFormat? = null,
     ) : this(corpusRoot, skipList, engine, metadataRewriter, fileTimeoutSeconds, setupFormat, null)
 
-    /** 0.13.0 binary signature (including its default-argument bridge). */
     @Deprecated("Retained for binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(
         corpusRoot: Path,
@@ -130,8 +131,13 @@ class CorpusRunner @Suppress("LongParameterList") constructor(
         // engine/rewriter are still shared; quarantine prevents their reuse after cancellation.
         // corpusRoot = <repo>/test/sql → repo root two levels up (for `data/` refs).
         val driver = ReplayDriver(
-            engine, repoRoot = corpusRoot.parent?.parent, metadataRewriter = metadataRewriter, setupFormat = setupFormat,
-            mirrorFormatScope = mirrorFormatScope, metadataRewriteScope = metadataRewriteScope, oracleSqlBinder = oracleSqlBinder,
+            engine,
+            repoRoot = corpusRoot.parent?.parent,
+            metadataRewriter = metadataRewriter,
+            setupFormat = setupFormat,
+            mirrorFormatScope = mirrorFormatScope,
+            metadataRewriteScope = metadataRewriteScope,
+            oracleSqlBinder = oracleSqlBinder,
             executionFormatScope = executionFormatScope,
         )
         val progress = ReplayProgress(engine?.name)
@@ -214,7 +220,9 @@ class CorpusReport(val files: List<FileResult>) {
     /** Conformance callers choose a meaningful positive threshold; oracle/record passes never satisfy it. */
     fun requireMirrorPasses(minimum: Int) {
         require(minimum > 0) { "Mirror coverage requires a positive threshold" }
-        check(totalMirrorPasses >= minimum) { "Insufficient verified mirror coverage: need $minimum, got $totalMirrorPasses\n${summary()}" }
+        check(totalMirrorPasses >= minimum) {
+            "Insufficient verified mirror coverage: need $minimum, got $totalMirrorPasses\n${summary()}"
+        }
     }
 
     fun summary(maxFailures: Int = 20): String {
@@ -223,10 +231,18 @@ class CorpusReport(val files: List<FileResult>) {
         sb.appendLine(
             "  ran ${ranFiles.size} (records: $totalPassed passed, ${failures.size} failed, $totalRecordSkips skipped)",
         )
-        sb.appendLine("  queries: $totalOracleQueryPasses oracle/golden passes ($totalIdentityControlPasses identity-control)")
-        sb.appendLine("  mirrors: $totalMirrorAttempts attempted, $totalMirrorPasses passed, $totalMirrorFailures failed, $totalMirrorSkips skipped")
+        sb.appendLine(
+            "  queries: $totalOracleQueryPasses oracle/golden passes ($totalIdentityControlPasses identity-control)",
+        )
+        sb.appendLine(
+            "  mirrors: $totalMirrorAttempts attempted, $totalMirrorPasses passed, " +
+                "$totalMirrorFailures failed, $totalMirrorSkips skipped",
+        )
         if (totalMirrorGateFailures > 0 || totalPendingMirrors > 0 || unmeasuredFiles > 0) {
-            sb.appendLine("    $totalMirrorGateFailures gate failures, $totalPendingMirrors pending, $unmeasuredFiles files unmeasured")
+            sb.appendLine(
+                "    $totalMirrorGateFailures acceptance-check errors, $totalPendingMirrors pending, " +
+                    "$unmeasuredFiles files unmeasured",
+            )
         }
         measured.flatMap { it.mirrorSkipReasons.entries }.groupBy({ it.key }, { it.value })
             .toSortedMap().forEach { (reason, counts) -> sb.appendLine("    ${counts.sum()}\t$reason") }
@@ -235,9 +251,13 @@ class CorpusReport(val files: List<FileResult>) {
             sb.appendLine("  halted mid-file by an unmet require $requireHalts (records above include theirs)")
         }
         val resourceHalts = haltedFiles.count { it.fileSkipReason!!.startsWith("RESOURCE LIMIT:") }
-        if (resourceHalts > 0) sb.appendLine("  halted mid-file by resource limit $resourceHalts (records above include theirs)")
+        if (resourceHalts > 0) {
+            sb.appendLine("  halted mid-file by resource limit $resourceHalts (records above include theirs)")
+        }
         val formatHalts = haltedFiles.count { it.fileSkipReason!!.startsWith("format-") }
-        if (formatHalts > 0) sb.appendLine("  halted mid-file by format scope $formatHalts (records above include theirs)")
+        if (formatHalts > 0) {
+            sb.appendLine("  halted mid-file by format scope $formatHalts (records above include theirs)")
+        }
         val otherHalts = haltedFiles.size - requireHalts - resourceHalts - formatHalts
         if (otherHalts > 0) {
             sb.appendLine("  halted mid-file by crash/timeout $otherHalts (records above include theirs)")

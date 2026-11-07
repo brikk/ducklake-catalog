@@ -21,7 +21,8 @@ open class JooqCustomNaming : DefaultGeneratorStrategy() {
             TableDefinition::class.java.isAssignableFrom(objectType) -> "Tables"
             else -> super.getGlobalReferencesJavaClassName(container, objectType)
         }
-        val prefix = StringUtils.toCamelCase(container.outputName.replace(' ', '_').replace('-', '_').replace('.', '_'))
+        val identifier = container.outputName.replace(' ', '_').replace('-', '_').replace('.', '_')
+        val prefix = StringUtils.toCamelCase(identifier)
         val middle = if (prefix.endsWith("db", ignoreCase = true)) "" else "Db"
         val result = "${prefix}${middle}${typeName}"
 
@@ -49,14 +50,13 @@ open class JooqCustomNaming : DefaultGeneratorStrategy() {
         }
 
         val result = when {
-            definition is CatalogDefinition && definition.isDefaultCatalog -> fixCase(definition.outputName) + "DefaultCatalog"
-            definition is SchemaDefinition && definition.isDefaultSchema -> fixCase(definition.outputName) + "DefaultSchema"
-            definition is TableDefinition && mode == GeneratorStrategy.Mode.DEFAULT -> fixCase(definition.outputName) + "Table"
+            definition is CatalogDefinition && definition.isDefaultCatalog ->
+                fixCase(definition.outputName) + "DefaultCatalog"
+            definition is SchemaDefinition && definition.isDefaultSchema ->
+                fixCase(definition.outputName) + "DefaultSchema"
+            definition is TableDefinition && mode == GeneratorStrategy.Mode.DEFAULT ->
+                fixCase(definition.outputName) + "Table"
             else -> super.getJavaClassName(definition, mode)
-//            when (mode) {
-//                GeneratorStrategy.Mode.POJO -> fixCase(definition.outputName) + "Pojo"
-//                else -> super.getJavaClassName(definition, mode)
-//            }
         }
 
         return result
@@ -67,24 +67,27 @@ open class JooqCustomNaming : DefaultGeneratorStrategy() {
     }
 
     override fun getJavaPackageName(definition: Definition, mode: GeneratorStrategy.Mode): String{
-        // put POJOs at the top level, since we only generate them for JPA
-        return if (mode == GeneratorStrategy.Mode.POJO && definition !is CatalogDefinition && definition !is SchemaDefinition) {
-            return targetPackage
+        // POJOs go in the top-level package because they are only generated for JPA.
+        return if (isNonContainerPojo(definition, mode)) {
+            targetPackage
         } else {
             super.getJavaPackageName(definition, mode)
         }
     }
-
 }
 
 open class JpaCustomNaming : JooqCustomNaming() {
     override fun getJavaPackageName(definition: Definition, mode: GeneratorStrategy.Mode): String{
-        // put POJOs at the top level, since we only generate them for JPA
-        return if (mode == GeneratorStrategy.Mode.POJO && definition !is CatalogDefinition && definition !is SchemaDefinition) {
-            return targetPackage
+        return if (isNonContainerPojo(definition, mode)) {
+            targetPackage
         } else {
             super.getJavaPackageName(definition, mode)
         }
     }
 
 }
+
+private fun isNonContainerPojo(definition: Definition, mode: GeneratorStrategy.Mode): Boolean =
+    mode == GeneratorStrategy.Mode.POJO &&
+        definition !is CatalogDefinition &&
+        definition !is SchemaDefinition

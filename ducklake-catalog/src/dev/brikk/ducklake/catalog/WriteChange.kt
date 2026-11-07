@@ -14,9 +14,8 @@
 package dev.brikk.ducklake.catalog
 
 /**
- * Typed record of a mutation a write transaction performed. Captured during
- * [DucklakeWriteTransaction] alongside (and replacing the role of) the
- * older string-based `addChange` channel. Two consumers:
+ * Typed record of a mutation a [DucklakeWriteTransaction] performed. Two
+ * consumers:
  *
  *  1. **`ducklake_snapshot_changes.changes_made` serializer.**
  *     [formatChangesMade] renders the list as the comma-separated text
@@ -131,7 +130,10 @@ sealed interface WriteChange {
             "inserted_into_table:$tableId"
 
         override fun equals(other: Any?): Boolean =
-            this === other || (other is InsertedIntoTable && tableId == other.tableId && referencedColumnIds == other.referencedColumnIds)
+            this === other ||
+                (other is InsertedIntoTable &&
+                    tableId == other.tableId &&
+                    referencedColumnIds == other.referencedColumnIds)
 
         override fun hashCode(): Int = 31 * tableId.hashCode() + referencedColumnIds.hashCode()
 
@@ -152,7 +154,9 @@ sealed interface WriteChange {
 
         override fun equals(other: Any?): Boolean =
             this === other ||
-                (other is DeletedFromTable && tableId == other.tableId && referencedDataFileIds == other.referencedDataFileIds)
+                (other is DeletedFromTable &&
+                    tableId == other.tableId &&
+                    referencedDataFileIds == other.referencedDataFileIds)
 
         override fun hashCode(): Int = 31 * tableId.hashCode() + referencedDataFileIds.hashCode()
 

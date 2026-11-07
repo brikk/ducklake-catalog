@@ -28,15 +28,15 @@ import java.sql.SQLException
  * Skip policy (never fail on the un-runnable):
  *  - unsatisfiable `require` → the rest of the file is skipped with a reason; records already
  *    executed keep their outcomes (see [FileResult])
- *  - [SltUnsupported] anywhere → whole-file skip (v1 keeps semantics honest
- *    rather than running around unknown constructs)
+ *  - [SltUnsupported] anywhere → whole-file skip (running around an unknown construct could
+ *    change what the rest of the file tests)
  *  - guarded-out conditional records, and a `<FILE>:` golden that is not on disk → record skip
  */
 class ReplayDriver @Suppress("LongParameterList") constructor(
     private val engine: ReplayReadEngine? = null,
     private val repoRoot: java.nio.file.Path? = null,
     /**
-     * Metadata-backend axis: maps the DuckLake connection remainder of an
+     * Moves lake metadata to another backend: maps the DuckLake connection remainder of an
      * ATTACH (the part after `ducklake:`, post template-substitution) to a
      * replacement remainder — e.g. a local `.db` path to
      * `postgres:dbname=corpus_1 host=...` so an external engine can reach the
@@ -67,7 +67,6 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
     private val executionFormatScope: Set<ReplaySetupFormat>? = null,
 ) {
 
-    /** 0.13.1/0.13.2 binary signature (including its default-argument bridge). */
     @Deprecated("Retained for binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(
         engine: ReplayReadEngine? = null,
@@ -77,7 +76,6 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
         setupFormat: ReplaySetupFormat? = null,
     ) : this(engine, repoRoot, metadataRewriter, mirrorCapPerFile, setupFormat, null)
 
-    /** 0.13.0 binary signature (including its default-argument bridge). */
     @Deprecated("Retained for binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(
         engine: ReplayReadEngine? = null,
@@ -108,12 +106,15 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
         catch (e: SltLimitExceeded) { return progress.fileResult(file.path, "RESOURCE LIMIT: ${e.message}") }
         val unsupported = findUnsupported(file.records)
         if (unsupported != null) {
-            return progress.fileResult(file.path, "unsupported construct '${unsupported.directive}' at line ${unsupported.line}")
+            val reason = "unsupported construct '${unsupported.directive}' at line ${unsupported.line}"
+            return progress.fileResult(file.path, reason)
         }
         return try {
             DuckDbOracle(repoRoot = repoRoot, setupFormat = setupFormat).use { oracle ->
                 labelResults.clear()
-                attachments = ReplayAttachmentState(metadataRewriter, metadataRewriteScope) { oracle.envValue("DUCKLAKE_CONNECTION") }
+                attachments = ReplayAttachmentState(metadataRewriter, metadataRewriteScope) {
+                    oracle.envValue("DUCKLAKE_CONNECTION")
+                }
                 openTransactions.clear()
                 mirrorsThisFile = 0
                 formatHalt = null
@@ -137,8 +138,8 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
     /**
      * Connections (by label, null = root) with an open oracle transaction.
      * Queries inside one see the oracle's UNCOMMITTED state; the engine reads
-     * committed state — divergence there is correct isolation, so the mirror
-     * is gated off until COMMIT/ROLLBACK.
+     * committed state — divergence there is correct isolation, so no query
+     * is mirrored until COMMIT/ROLLBACK.
      */
     private val openTransactions = mutableSetOf<String?>()
 
@@ -274,8 +275,11 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
         progress.checkActive()
         trackTransaction(sql, record.connection)
         executionScopeHalt(record, prepared, conn)?.let { return it }
+        val formatSkipReason = mirrorFormatScope?.let { scope ->
+            { attach: ReplayAttachmentState.Attach -> mirrorFormatSkipReason(scope, attach, conn) }
+        }
         val pendingAttachment = try {
-            attachments.succeeded(prepared, mirrorFormatScope?.let { scope -> { attach: ReplayAttachmentState.Attach -> formatGate(scope, attach, conn) } })
+            attachments.succeeded(prepared, formatSkipReason)
         } catch (e: ReplayFormatInspectionFailed) {
             return RecordOutcome.Fail(record, "mirror format inspection failed: ${e.message}")
         }
@@ -310,7 +314,8 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
             storedVersion(attach, conn)
         } catch (e: ReplayFormatInspectionFailed) {
             formatHalt = "format-inspection-failed at line ${record.line}: ${e.message}"
-            return outcome as? RecordOutcome.Fail ?: RecordOutcome.Fail(record, "execution format inspection failed: ${e.message}")
+            return outcome as? RecordOutcome.Fail
+                ?: RecordOutcome.Fail(record, "execution format inspection failed: ${e.message}")
         }
         if (scope.any { version in it.storedVersions }) return null
         formatHalt = "format-out-of-scope: stored DuckLake $version outside execution scope " +
@@ -319,7 +324,11 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
     }
 
     /** Mirror scope: a measured skip reason only for a positively observed out-of-scope stored format. */
-    private fun formatGate(scope: Set<ReplaySetupFormat>, attach: ReplayAttachmentState.Attach, conn: java.sql.Connection): String? {
+    private fun mirrorFormatSkipReason(
+        scope: Set<ReplaySetupFormat>,
+        attach: ReplayAttachmentState.Attach,
+        conn: java.sql.Connection,
+    ): String? {
         val version = storedVersion(attach, conn)
         return if (scope.any { version in it.storedVersions }) null else "format-out-of-scope:$version"
     }
@@ -330,15 +339,17 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
      */
     private fun storedVersion(attach: ReplayAttachmentState.Attach, conn: java.sql.Connection): String {
         fun quote(name: String) = "\"" + name.replace("\"", "\"\"") + "\""
-        val table = listOfNotNull(attach.metadataCatalog, attach.metadataSchema).joinToString(".") { quote(it) } + ".ducklake_metadata"
+        val alias = attach.attachment.catalogAlias
+        val namespace = listOfNotNull(attach.metadataCatalog, attach.metadataSchema).joinToString(".") { quote(it) }
+        val sql = "SELECT value FROM $namespace.ducklake_metadata WHERE key = 'version' AND scope IS NULL LIMIT 2"
         val values = try {
             conn.createStatement().use { st ->
-                st.executeQuery("SELECT value FROM $table WHERE key = 'version' AND scope IS NULL LIMIT 2").use { rs ->
+                st.executeQuery(sql).use { rs ->
                     buildList<String?> { while (rs.next()) add(rs.getString(1)) }
                 }
             }
         } catch (e: SQLException) {
-            throw ReplayFormatInspectionFailed("cannot read the stored format of '${attach.attachment.catalogAlias}': ${firstLine(e)}")
+            throw ReplayFormatInspectionFailed("cannot read the stored format of '$alias': ${firstLine(e)}")
         }
         val problem = when {
             values.isEmpty() -> "missing"
@@ -346,7 +357,7 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
             values[0] == null -> "NULL"
             else -> null
         }
-        if (problem != null) throw ReplayFormatInspectionFailed("stored format of '${attach.attachment.catalogAlias}' is $problem")
+        if (problem != null) throw ReplayFormatInspectionFailed("stored format of '$alias' is $problem")
         return requireNotNull(values[0])
     }
 
@@ -371,7 +382,10 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
             isInternalError(message) ->
                 RecordOutcome.Fail(record, "internal error is never an expected error: ${firstLine(e)}")
             errorMatches(record.expectedError, message, oracle) -> RecordOutcome.Pass(record)
-            else -> RecordOutcome.Fail(record, "error mismatch: expected '${record.expectedError}', got: ${firstLine(e)}")
+            else -> RecordOutcome.Fail(
+                record,
+                "error mismatch: expected '${record.expectedError}', got: ${firstLine(e)}",
+            )
         }
     }
 
@@ -410,10 +424,15 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
                 .getOrElse { e -> return RecordOutcome.Fail(record, "query errored: ${firstLine(e)}") }
         if (actual.noResult) {
             if (record.label == null && record.types.length != 1) {
-                return RecordOutcome.Fail(record, "non-result column count: a command requires one placeholder type letter")
+                return RecordOutcome.Fail(
+                    record,
+                    "non-result column count: a command requires one placeholder type letter",
+                )
             }
         } else {
-            GoldenComparator.shapeMismatch(record, actual.rows, actual.types)?.let { return RecordOutcome.Fail(record, it.detail) }
+            GoldenComparator.shapeMismatch(record, actual.rows, actual.types)?.let {
+                return RecordOutcome.Fail(record, it.detail)
+            }
         }
         progress.checkActive()
         val label = record.label
@@ -434,15 +453,20 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
         }
         if (reason != null) {
             progress.mirrorSkipped(reason)
-            return outcome // Legacy Pass is oracle/golden evidence, not engine verification.
+            return outcome // This Pass reflects the oracle/golden check only; the engine was not run.
         }
         mirrorsThisFile++
         progress.checkActive()
         progress.mirrorAttempted()
-        return mirrorOutcome(mirror, record, sql, actual, oracle.connection(record.connection)).also(progress::mirrorCompleted)
+        return mirrorOutcome(mirror, record, sql, actual, oracle.connection(record.connection))
+            .also(progress::mirrorCompleted)
     }
 
-    private data class QueryResult(val rows: List<List<String?>>, val types: List<String>, val noResult: Boolean = false)
+    private data class QueryResult(
+        val rows: List<List<String?>>,
+        val types: List<String>,
+        val noResult: Boolean = false,
+    )
 
     private fun executeQuerySql(conn: java.sql.Connection, sql: String): QueryResult {
         return conn.createStatement().use { st ->
@@ -474,12 +498,19 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
         } catch (e: IllegalArgumentException) {
             return RecordOutcome.Fail(record, "could not hash labeled result '$label': ${firstLine(e)}")
         }
-        val stored = labelResults.putIfAbsent(label, LabeledResult(hash, actual.types.size))
-        if (stored != null && stored.columns != actual.types.size) {
-            return RecordOutcome.Fail(record, "labeled result '$label' column count changed: ${stored.columns} vs ${actual.types.size}")
+        val columns = actual.types.size
+        val stored = labelResults.putIfAbsent(label, LabeledResult(hash, columns))
+        if (stored != null && stored.columns != columns) {
+            return RecordOutcome.Fail(
+                record,
+                "labeled result '$label' column count changed: ${stored.columns} vs $columns",
+            )
         }
         if (stored != null && stored.hash != hash) {
-            return RecordOutcome.Fail(record, "labeled result '$label' diverged from first occurrence: ${stored.hash} vs $hash")
+            return RecordOutcome.Fail(
+                record,
+                "labeled result '$label' diverged from first occurrence: ${stored.hash} vs $hash",
+            )
         }
         if (!GoldenComparator.isHashGolden(record)) return RecordOutcome.Pass(record)
         return when (val cmp = GoldenComparator.compare(record, actual.rows, actual.types)) {
@@ -536,7 +567,7 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
     }
 
     /**
-     * Mirror gate: attachment state is per-file — never mirror against a
+     * Why a query is not mirrored: attachment state is per-file — never mirror against a
      * previous file's catalog, a pinned attach, an un-rewritten lake, inside
      * an open oracle transaction (uncommitted state is invisible to the
      * engine by design), past the per-file cap, or SQL the engine rejects.

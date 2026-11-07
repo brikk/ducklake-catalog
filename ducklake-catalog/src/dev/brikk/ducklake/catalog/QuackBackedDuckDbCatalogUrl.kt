@@ -50,7 +50,7 @@ internal class QuackBackedDuckDbCatalogUrl private constructor(
 
     fun metadataCatalog(): String = metadataCatalog
 
-    /** Metadata-only attachment: never invoke DuckLake bootstrap, version selection or migration while opening a reader. */
+    /** Metadata-only attachment: opening a reader never runs DuckLake bootstrap, version selection or migration. */
     fun readConnectionInitSql(): String = "INSTALL quack; LOAD quack; CREATE OR REPLACE SECRET (TYPE quack, TOKEN '" +
         escapeSqlString(token) + "'); ATTACH 'quack:" + escapeSqlString(host) + ":" + port + "' AS \"" +
         metadataCatalog + "\" (READ_ONLY); USE \"" + metadataCatalog + "\".main;"
@@ -115,11 +115,17 @@ internal class QuackBackedDuckDbCatalogUrl private constructor(
          * @param dataPath where DuckLake parquet data files live (must be a path
          *                 the JVM can read/write — DuckLake resolves it on the client)
          */
-        fun parse(url: String, token: String?, dataPath: String?): QuackBackedDuckDbCatalogUrl = parse(url, token, dataPath, true)
+        fun parse(url: String, token: String?, dataPath: String?): QuackBackedDuckDbCatalogUrl =
+            parse(url, token, dataPath, true)
 
         fun parseRead(url: String, token: String?): QuackBackedDuckDbCatalogUrl = parse(url, token, null, false)
 
-        private fun parse(url: String, token: String?, dataPath: String?, requireDataPath: Boolean): QuackBackedDuckDbCatalogUrl {
+        private fun parse(
+            url: String,
+            token: String?,
+            dataPath: String?,
+            requireDataPath: Boolean,
+        ): QuackBackedDuckDbCatalogUrl {
             require(matches(url)) { "not a Quack-backed DuckDB catalog URL: $url" }
             // Strip the JDBC prefix to leave a parseable scheme://authority?query URI.
             val uriPart = url.substring("jdbc:duckdb:".length)
@@ -164,10 +170,9 @@ internal class QuackBackedDuckDbCatalogUrl private constructor(
 
         private fun validateIdentifier(value: String, fieldName: String) {
             require(value.isNotEmpty()) { "$fieldName must not be empty" }
-            // Conservative — the value is interpolated unquoted into the ATTACH and
-            // USE statements, so anything that would let an attacker break out of
-            // the identifier slot must be rejected. Standard SQL identifier chars
-            // only.
+            // Standard SQL identifier characters only: the value is interpolated unquoted into the
+            // ATTACH and USE statements, so anything that could break out of the identifier slot is
+            // rejected.
             val ok = value.all { c ->
                 c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '_'
             }

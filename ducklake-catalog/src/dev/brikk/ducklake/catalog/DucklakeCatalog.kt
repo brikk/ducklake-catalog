@@ -138,11 +138,11 @@ interface DucklakeCatalog : AutoCloseable {
      * Puffin may be a bare single vector OR a container of snapshot-tagged cumulative vectors, which
      * requires selecting the applicable blob by `ducklake-snapshot-id`. Format recognition alone
      * does not certify a connector's implementation. Such a file may hold
-     * deletions recorded after [snapshotId] that the reader would wrongly apply. This is NOT gated on
-     * `partial_max` — upstream leaves it NULL on multi-snapshot delete files written by
+     * deletions recorded after [snapshotId] that the reader would wrongly apply. This does not consult
+     * `partial_max`: upstream leaves it NULL on multi-snapshot delete files written by
      * `flush_inlined_data`, so its absence proves nothing (see
      * [DucklakeDataFile.deleteFilePartialMax]). Engines already reject unknown delete-file formats
-     * up front, so this is a defensive double-gate; [DucklakeChangeFeedDeletion] defines the reader contract.
+     * up front, so this repeats that check; [DucklakeChangeFeedDeletion] defines the reader contract.
      */
     fun hasPartialDeleteFilesRequiringSnapshotFilter(tableId: Long, snapshotId: Long): Boolean
 
@@ -157,7 +157,10 @@ interface DucklakeCatalog : AutoCloseable {
      * Bounded maintenance uses [listRetainedFileReferencePage] and [listScheduledFileBatch]. The
      * latter lists age-eligible cleanup candidates, not all scheduled ownership for orphan sweeps.
      */
-    @Deprecated("Mixed path namespaces; unsafe for orphan detection. Use bounded retained-reference pages and scheduled cleanup batches for maintenance")
+    @Deprecated(
+        "Mixed path namespaces; unsafe for orphan detection. " +
+            "Use bounded retained-reference pages and scheduled cleanup batches for maintenance",
+    )
     fun listReferencedFilePaths(tableId: Long): List<DucklakeFilePathRef>
 
     /**
@@ -190,7 +193,7 @@ interface DucklakeCatalog : AutoCloseable {
      * reject expiry instead of guessing a column tree.
      * Then cascade-deletes the now-dead data/delete files (+ their column
      * stats, variant stats, and partition values), **scheduling** those files into
-     * `ducklake_files_scheduled_for_deletion` (stored as absolute paths) for a later age-gated
+     * `ducklake_files_scheduled_for_deletion` (stored as absolute paths) for a later age-limited
      * [physical cleanup][listFilesScheduledForDeletion]. Liveness uses the half-open
      * `[begin_snapshot, end_snapshot)` survivor test against the snapshots that REMAIN; files of a
      * fully-expired dropped table are caught via that table's id too, so no data file leaks.
@@ -203,7 +206,7 @@ interface DucklakeCatalog : AutoCloseable {
      * that cleanup — a full catalog sweep so a long-lived warehouse doesn't accumulate dead
      * metadata.
      *
-     * **Since 0.15, not one transaction.** The snapshot rows are removed in one short transaction;
+     * **Not one transaction.** The snapshot rows are removed in one short transaction;
      * cleanup then runs in bounded pages, each committed on its own, until done (see
      * [cleanUpExpiredObjects]). Readers may briefly see the snapshots gone while some of their
      * already-unreachable files are not yet scheduled; no live file is ever scheduled. A failure
@@ -319,7 +322,8 @@ interface DucklakeCatalog : AutoCloseable {
     /**
      * Find data file IDs whose column statistics overlap with the given range.
      * Used for predicate pushdown; unknown bounds retain candidates, so this is not an exact
-     * matching-row set. The opt-in conservative final-1.1 reader returns all active file IDs.
+     * matching-row set. The opt-in reader on a final-1.1 catalog prunes nothing and returns all active
+     * file IDs.
      */
     fun findDataFileIdsInRange(tableId: Long, snapshotId: Long, predicate: ColumnRangePredicate): List<Long>
 
@@ -486,8 +490,8 @@ interface DucklakeCatalog : AutoCloseable {
      * doesn't exist (the common case — DuckDB only creates it the first
      * time `DATA_INLINING_ROW_LIMIT` causes a deletion to be inlined).
      *
-     * Used by readers to decide whether to invalidate file-level
-     * statistics conservatively and to short-circuit the more expensive
+     * Used by readers to decide whether file-level statistics still describe exactly the live rows
+     * (they also count rows deleted inline) and to short-circuit the more expensive
      * [getInlinedDeletes] when no inlined deletions are present.
      */
     fun hasInlinedDeletes(tableId: Long, snapshotId: Long): Boolean
@@ -515,7 +519,7 @@ interface DucklakeCatalog : AutoCloseable {
      * (`end_snapshot ∈ [start,end]`) — for the change feed. [columnIds] are the feed's requested
      * columns (by id) as of the end snapshot; each row's [DucklakeInlinedChangeRow.values] are
      * projected to them in order. Legacy feeds remain null-filled where a column didn't exist in
-     * the row's schema version; opt-in final-1.1 feeds use their qualified initial-default projection.
+     * the row's schema version; opt-in final-1.1 feeds substitute the column's validated initial default.
      * Empty when the inlined table doesn't exist. Empty payload projections retain row/snapshot identity.
      * Candidate API: a version with equal begin/end snapshots never existed in a committed
      * state and must not produce either CDC image. Consumers filter it before pairing images.
@@ -543,7 +547,11 @@ interface DucklakeCatalog : AutoCloseable {
      * `begin_snapshot ∈ [start,end]` — the change-feed delete side for small DELETEs DuckDB records
      * inline instead of as positional delete files. Empty when the inlined-delete table is absent.
      */
-    fun getInlinedFileDeletesBetween(tableId: Long, startSnapshot: Long, endSnapshot: Long): List<DucklakeInlinedFileDelete>
+    fun getInlinedFileDeletesBetween(
+        tableId: Long,
+        startSnapshot: Long,
+        endSnapshot: Long,
+    ): List<DucklakeInlinedFileDelete>
 
     /**
      * Data files by id (regardless of snapshot liveness) — used to read rows at inline-deleted
@@ -559,19 +567,25 @@ interface DucklakeCatalog : AutoCloseable {
      * nested values as DuckDB text, `time` as `java.sql.Time`, …; see [InlinedValues]). Prefer
      * [readInlinedDataDecoded], which normalises them; this form is kept for consumers that carry
      * their own converter.
-     * Ordinary legacy reads supply qualified scalar initial defaults for requested root IDs absent
-     * from the physical schema, using metadata at [snapshotId], not caller-supplied defaults/types.
-     * Existing stored NULLs remain NULL. Missing-column defaults on MySQL and unqualified default
-     * types/history reject explicitly. Synthesized defaults use the shared typed projection's
+     * Ordinary legacy reads supply scalar initial defaults for requested root IDs absent from the
+     * physical schema, using metadata at [snapshotId], not caller-supplied defaults/types.
+     * Existing stored NULLs remain NULL. Missing-column defaults on MySQL and default types/history
+     * that cannot be decoded reject explicitly. Synthesized defaults use the shared typed projection's
      * text/byte representations; present columns retain their original raw JDBC representation.
      * Without final-1.1 opt-in, an empty projection returns one empty list per live row.
      * With [DucklakeCatalogConfig.enableFinal11Reads], reads require an owned [readSession] and
-     * unqualified default/type-evolution or payload projections are rejected, not guessed as NULL.
+     * default, type-evolution or payload projections that cannot be decoded exactly are rejected, not
+     * guessed as NULL.
      * In that opt-in tier, each root containing temporal leaves (including a whole nested root)
      * is returned as validated native VARCHAR text, not a JDBC temporal/container object. Raw CDC
      * uses the same contract; unsupported infinities/TIME 24:00 still fail. Legacy raw paths are unchanged.
      */
-    fun readInlinedData(tableId: Long, schemaVersion: Long, snapshotId: Long, columns: List<DucklakeColumn>): List<List<Any?>>
+    fun readInlinedData(
+        tableId: Long,
+        schemaVersion: Long,
+        snapshotId: Long,
+        columns: List<DucklakeColumn>,
+    ): List<List<Any?>>
 
     /**
      * [readInlinedData] with every value decoded to its canonical Java representation per DuckLake
@@ -580,7 +594,12 @@ interface DucklakeCatalog : AutoCloseable {
      * microseconds and zone offsets survive. Nested values are fully structured
      * (`LinkedHashMap` / `List`) using the column tree of the row's schema version.
      */
-    fun readInlinedDataDecoded(tableId: Long, schemaVersion: Long, snapshotId: Long, columns: List<DucklakeColumn>): List<List<Any?>>
+    fun readInlinedDataDecoded(
+        tableId: Long,
+        schemaVersion: Long,
+        snapshotId: Long,
+        columns: List<DucklakeColumn>,
+    ): List<List<Any?>>
 
     /**
      * Per-row `begin_snapshot` for the inlined rows live at [snapshotId], ordered by `row_id`
@@ -691,8 +710,8 @@ interface DucklakeCatalog : AutoCloseable {
     fun truncateTable(schemaName: String, tableName: String)
 
     /**
-     * Legacy live-row flush, retained for linking compatibility. Unsupported since 0.13:
-     * without the caller's read snapshot it can retire rows inserted after materialization.
+     * Legacy live-row flush, kept so compiled callers still link; it always rejects: without the
+     * caller's read snapshot it could retire rows inserted after materialization.
      * [JdbcDucklakeCatalog] rejects before mutation, including empty payloads.
      * Use the four-argument [flushInlinedDataWithSnapshots] with original row/snapshot tags,
      * per-file origins, complete delete coverage and the snapshot captured BEFORE materialization.
@@ -734,21 +753,28 @@ interface DucklakeCatalog : AutoCloseable {
         readSnapshotId: Long,
     )
 
-    /** Linking-only 0.8 overload; since 0.13 it rejects rather than inventing a materialization snapshot. */
+    /**
+     * Older overload kept so compiled callers still link; it always rejects rather than inventing a
+     * materialization snapshot.
+     */
     @Deprecated("Pass existingFileDeletes and the caller's readSnapshotId")
     fun flushInlinedDataWithSnapshots(tableId: Long, files: List<FlushedInlinedFile>): Unit =
-        throw DucklakeInvalidOperationException("flushInlinedDataWithSnapshots requires the caller's readSnapshotId and existingFileDeletes")
+        throw DucklakeInvalidOperationException(
+            "flushInlinedDataWithSnapshots requires the caller's readSnapshotId and existingFileDeletes",
+        )
 
     /**
-     * Linking-only 0.7.1 overload; since 0.13 it rejects rather than inventing a materialization
-     * snapshot. Use the four-argument overload and each [FlushedInlinedFile.rowIdStart].
+     * Older overload kept so compiled callers still link; it always rejects rather than inventing a
+     * materialization snapshot. Use the four-argument overload and each [FlushedInlinedFile.rowIdStart].
      */
     @Deprecated("Use per-file FlushedInlinedFile.rowIdStart")
     fun flushInlinedDataWithSnapshots(
         tableId: Long,
         files: List<FlushedInlinedFile>,
         preservedRowIdStart: Long,
-    ): Unit = throw DucklakeInvalidOperationException("flushInlinedDataWithSnapshots requires the caller's readSnapshotId and per-file rowIdStart")
+    ): Unit = throw DucklakeInvalidOperationException(
+        "flushInlinedDataWithSnapshots requires the caller's readSnapshotId and per-file rowIdStart",
+    )
 
     /**
      * Rename a table within its schema. End-snapshots the current `ducklake_table` row and
@@ -918,7 +944,7 @@ interface DucklakeCatalog : AutoCloseable {
     fun commitDelete(tableId: Long, deleteFragments: List<DucklakeDeleteFragment>, readSnapshotId: Long)
 
     /**
-     * Linking-only legacy form. Since 0.13, [JdbcDucklakeCatalog] rejects before mutation because
+     * Legacy form kept so compiled callers still link. [JdbcDucklakeCatalog] rejects it before mutation because
      * a commit-time snapshot cannot detect deletes committed after the caller materialized its files.
      * Supply the actual planning snapshot to the three-argument [commitDelete].
      */
@@ -938,7 +964,7 @@ interface DucklakeCatalog : AutoCloseable {
     )
 
     /**
-     * Linking-only legacy form; since 0.13 it rejects in [JdbcDucklakeCatalog], as does the
+     * Legacy form kept so compiled callers still link; [JdbcDucklakeCatalog] rejects it, as it does the
      * snapshotless [commitDelete]. Supply the actual planning snapshot to the four-argument overload.
      */
     @Deprecated("Pass the planning read snapshot so concurrent deletes on the same data file are detected")
@@ -964,7 +990,8 @@ interface DucklakeCatalog : AutoCloseable {
      * retired sources' deleted rows leave the gross count here — and the per-column global bounds
      * are rebuilt from the surviving files' per-file stats (upstream `RecomputeGlobalStatsAfterRewrite`).
      * If live inlined rows remain, all global column-stat rows are removed instead of publishing
-     * incomplete bounds or retaining stale extrema that DuckDB might now treat as exact. The retired source/delete files are NOT physically
+     * incomplete bounds or retaining stale extrema that DuckDB might now treat as exact. The retired
+     * source/delete files are NOT physically
      * removed here; time-travel still resolves them via `[begin,end)` liveness until
      * `expire_snapshots` → `cleanup_old_files` reclaims them.
      *

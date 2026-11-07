@@ -118,9 +118,13 @@ object SltExpander {
         }
 
         /** `skipif`/`onlyif` resolution — see [SltConditions] for the two dialects. */
-        private fun shouldRun(conditional: SltConditional, engine: String, bindings: List<Pair<String, String>>): Boolean {
+        private fun shouldRun(
+            conditional: SltConditional,
+            engine: String,
+            bindings: List<Pair<String, String>>,
+        ): Boolean {
             budget.inspect(conditional.engine)
-            // Native CheckLoopCondition scans every matching frame, leaving the inner value.
+            // Upstream CheckLoopCondition scans every frame with a matching name, so the innermost value wins.
             return SltConditions.shouldRun(conditional.engine, engine, bindings.toMap(), conditional.skipIf)
         }
 

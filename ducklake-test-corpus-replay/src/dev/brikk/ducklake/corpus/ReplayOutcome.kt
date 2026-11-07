@@ -36,9 +36,9 @@ data class FileResult(
     private var measuredQueryCoverage: ReplayQueryCoverage? = null
 
     /**
-     * Supplementary runtime evidence, not a constructor/data-component field. Null means unmeasured
-     * (including manually constructed/copied results), never zero verified mirrors. Legacy constructor,
-     * copy, equality and outcome descriptors are retained; consumers must explicitly enforce coverage.
+     * Supplementary runtime evidence, not a constructor/data-component field, so `copy` and equality
+     * ignore it. Null means unmeasured (including manually constructed/copied results), never zero
+     * verified mirrors; consumers must check coverage explicitly.
      */
     val queryCoverage: ReplayQueryCoverage? get() = measuredQueryCoverage
 

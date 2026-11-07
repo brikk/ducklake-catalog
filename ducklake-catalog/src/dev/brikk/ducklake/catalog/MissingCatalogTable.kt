@@ -28,7 +28,8 @@ internal object MissingCatalogTable {
         val state = exception.sqlState
         if (!state.isNullOrEmpty() && state !in setOf("HY000", "42P01", "42S02")) return false
         val firstLine = exception.message?.lineSequence()?.firstOrNull()?.trim() ?: return false
-        val relation = diagnostics.firstNotNullOfOrNull { it.matchEntire(firstLine)?.groupValues?.get(1) } ?: return false
+        val relation = diagnostics.firstNotNullOfOrNull { it.matchEntire(firstLine)?.groupValues?.get(1) }
+            ?: return false
         val name = relation.substringAfterLast('.').trim('"', '`')
         return if (expectedTable == null) name.startsWith("ducklake_") else name == expectedTable
     }

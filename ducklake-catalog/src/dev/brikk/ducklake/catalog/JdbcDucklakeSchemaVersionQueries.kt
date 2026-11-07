@@ -59,7 +59,8 @@ internal class JdbcDucklakeSchemaVersionQueries(private val ctx: DSLContext, pri
 
     private fun globalVersion(snapshotId: Long): Long? {
         val snap = DUCKLAKE_SNAPSHOT
-        return metadata.fetchOne(ctx, ctx.select(snap.SCHEMA_VERSION).from(snap).where(snap.SNAPSHOT_ID.eq(snapshotId)).limit(1))?.value1()
+        val query = ctx.select(snap.SCHEMA_VERSION).from(snap).where(snap.SNAPSHOT_ID.eq(snapshotId)).limit(1)
+        return metadata.fetchOne(ctx, query)?.value1()
     }
 
     private fun globalSnapshot(version: Long, snapshotId: Long): Long? {
@@ -79,9 +80,14 @@ internal class JdbcDucklakeSchemaVersionQueries(private val ctx: DSLContext, pri
         }
         val columns = DSL.table(DSL.sql("information_schema.columns"))
         val schema = DSL.field(DSL.sql("table_schema"), String::class.java)
-        val namespace = if (ctx.dialect() == SQLDialect.MYSQL) schema.eq(DSL.field("DATABASE()", String::class.java))
-        else schema.eq(DSL.field("CURRENT_SCHEMA()", String::class.java))
-            .and(DSL.field(DSL.sql("table_catalog"), String::class.java).eq(DSL.field("CURRENT_CATALOG()", String::class.java)))
+        val namespace = if (ctx.dialect() == SQLDialect.MYSQL) {
+            schema.eq(DSL.field("DATABASE()", String::class.java))
+        }
+        else {
+            val currentSchema = schema.eq(DSL.field("CURRENT_SCHEMA()", String::class.java))
+            val catalog = DSL.field(DSL.sql("table_catalog"), String::class.java)
+            currentSchema.and(catalog.eq(DSL.field("CURRENT_CATALOG()", String::class.java)))
+        }
         return metadata.fetchOne(ctx, ctx.selectOne().from(columns)
             .where(DSL.field(DSL.sql("table_name"), String::class.java).eq("ducklake_schema_versions"))
             .and(DSL.field(DSL.sql("column_name"), String::class.java).eq("table_id"))
@@ -98,21 +104,26 @@ internal class JdbcDucklakeSchemaVersionQueries(private val ctx: DSLContext, pri
         val aliases = mutableListOf<Pair<InlineVersion, Long>>()
         while (true) {
             val cursor = after?.let {
-                registry.TABLE_ID.gt(it.table).or(registry.TABLE_ID.eq(it.table).and(registry.SCHEMA_VERSION.gt(it.version)))
+                registry.TABLE_ID.gt(it.table)
+                    .or(registry.TABLE_ID.eq(it.table).and(registry.SCHEMA_VERSION.gt(it.version)))
             } ?: DSL.noCondition()
-            val page = metadata.fetch(ctx, ctx.selectDistinct(registry.TABLE_ID, registry.SCHEMA_VERSION).from(registry)
+            val pageQuery = ctx.selectDistinct(registry.TABLE_ID, registry.SCHEMA_VERSION).from(registry)
                 .where(cursor).and(registry.SCHEMA_VERSION.le(bound))
-                .orderBy(registry.TABLE_ID, registry.SCHEMA_VERSION).limit(PAGE_SIZE))
+                .orderBy(registry.TABLE_ID, registry.SCHEMA_VERSION).limit(PAGE_SIZE)
+            val page = metadata.fetch(ctx, pageQuery)
             if (page.isEmpty()) break
             inspected += page.size
-            require(inspected <= MAX_INLINE_VERSIONS) { "Snapshot expiry exceeded the inline-schema traversal budget ($MAX_INLINE_VERSIONS)" }
+            require(inspected <= MAX_INLINE_VERSIONS) {
+                "Snapshot expiry exceeded the inline-schema traversal budget ($MAX_INLINE_VERSIONS)"
+            }
             for (row in page) {
                 val inline = InlineVersion(requireNotNull(row.value1()), requireNotNull(row.value2()))
                 val last = change(inline.table, inline.version, snapshotId, next = false)
                 if (last?.version == inline.version || !hasRows(inline.table, inline.version)) continue
                 val resolved = resolveScoped(inline.table, inline.version, snapshotId)
                     ?: throw DucklakeCatalogCorruptionException(
-                        "Cannot preserve ambiguous inline schema ${inline.version} for table ${inline.table} before expiry",
+                        "Cannot preserve ambiguous inline schema ${inline.version} for table ${inline.table} " +
+                            "before expiry",
                     )
                 aliases.add(inline to resolved)
             }
@@ -121,9 +132,11 @@ internal class JdbcDucklakeSchemaVersionQueries(private val ctx: DSLContext, pri
         // No metadata mutation until the bounded preflight has resolved every nonempty table.
         for ((inline, begin) in aliases) {
             val sv = DUCKLAKE_SCHEMA_VERSIONS
-            metadata.execute(ctx, ctx.insertInto(sv, sv.TABLE_ID, sv.SCHEMA_VERSION, sv.BEGIN_SNAPSHOT)
-                .select(ctx.select(DSL.`val`(inline.table), DSL.`val`(inline.version), DSL.`val`(begin))
-                    .whereNotExists(ctx.selectOne().from(sv).where(sv.TABLE_ID.eq(inline.table)).and(sv.SCHEMA_VERSION.eq(inline.version)))))
+            val existing = ctx.selectOne().from(sv)
+                .where(sv.TABLE_ID.eq(inline.table)).and(sv.SCHEMA_VERSION.eq(inline.version))
+            val alias = ctx.select(DSL.`val`(inline.table), DSL.`val`(inline.version), DSL.`val`(begin))
+                .whereNotExists(existing)
+            metadata.execute(ctx, ctx.insertInto(sv, sv.TABLE_ID, sv.SCHEMA_VERSION, sv.BEGIN_SNAPSHOT).select(alias))
         }
     }
 

@@ -54,7 +54,7 @@ internal object ConflictMatrix {
     /**
      * An intervening commit recorded a change kind this library does not know (newer DuckLake, or a
      * non-conformant writer). We cannot tell which table it touched or how, so any DATA change of
-     * ours might conflict with it — abort those conservatively. Pure catalog DDL (schemas, tables,
+     * ours might conflict with it, and those abort. Pure catalog DDL (schemas, tables,
      * views, columns, comments) is unaffected: every data-vs-DDL row of the matrix is keyed on the
      * altered/dropped side, which known kinds already cover.
      */
@@ -64,7 +64,8 @@ internal object ConflictMatrix {
         }
         val dataChange = myChanges.firstOrNull {
             it is WriteChange.InsertedIntoTable || it is WriteChange.DeletedFromTable ||
-                it is WriteChange.FlushedInlinedData || it is WriteChange.RewriteDelete || it is WriteChange.MergeAdjacent
+                it is WriteChange.FlushedInlinedData || it is WriteChange.RewriteDelete ||
+                it is WriteChange.MergeAdjacent
         } ?: return
         throw conflict(
             "commit data change $dataChange",

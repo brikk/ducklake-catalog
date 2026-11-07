@@ -31,9 +31,17 @@ data class DucklakeAddedFilePageEntry(val cursor: DucklakeAddedFileCursor, val d
 @JvmRecord
 data class DucklakeInlineCursor(val rowId: Long, val beginSnapshot: Long)
 
-/** Incremental phase first, then full-file retirements; snapshot coordinates are candidate facts, not final CDC event order. */
+/**
+ * Incremental phase first, then full-file retirements; snapshot coordinates are candidate facts, not
+ * final CDC event order.
+ */
 @JvmRecord
-data class DucklakeDeletionCursor(val fullFileDelete: Boolean, val snapshotId: Long, val dataFileId: Long, val deleteFileId: Long?)
+data class DucklakeDeletionCursor(
+    val fullFileDelete: Boolean,
+    val snapshotId: Long,
+    val dataFileId: Long,
+    val deleteFileId: Long?,
+)
 
 @JvmRecord
 data class DucklakeDeletionPageEntry(val cursor: DucklakeDeletionCursor, val deletion: DucklakeChangeFeedDeletion)

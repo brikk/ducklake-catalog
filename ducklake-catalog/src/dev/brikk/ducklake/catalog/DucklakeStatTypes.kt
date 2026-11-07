@@ -172,7 +172,7 @@ object DucklakeStatTypes {
                 return BigDecimal(a).compareTo(BigDecimal(b))
             }
             catch (ignored: NumberFormatException) {
-                // Non-finite or malformed (e.g. "Infinity", "NaN"): conservative fallback.
+                // Non-finite or malformed (e.g. "Infinity", "NaN"): fall back to code-point order.
             }
         }
         return CodePointString(a).compareTo(CodePointString(b))

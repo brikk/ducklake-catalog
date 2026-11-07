@@ -61,7 +61,7 @@ data class DucklakeDataFile(
      * `_ducklake_internal_snapshot_id` upstream recorded for a consolidated delete file. NULL for
      * ordinary delete files (or none).
      *
-     * **Advisory only — do NOT gate the read-side snapshot filter on it.** Upstream applies
+     * **Advisory only: do NOT decide the read-side snapshot filter from it.** Upstream applies
      * `_ducklake_internal_snapshot_id <= S` to every delete file that physically carries that
      * column, unconditionally (`ducklake_multi_file_reader.cpp` `SetSnapshotFilter(read snapshot)`,
      * `ducklake_delete_filter.cpp` `check_snapshots`), and never consults `partial_max` for delete
@@ -73,7 +73,7 @@ data class DucklakeDataFile(
      * rows. The correct rule: when the delete file has the column, keep only positions with
      * `_ducklake_internal_snapshot_id <= S`; when it doesn't (2-column file), apply all positions.
      * `begin_snapshot <= S` (already guaranteed by [DucklakeCatalog.getDataFiles]) is the only
-     * catalog-level gate. These column rules describe Parquet. Puffin may be a bare single
+     * catalog-level filter. These column rules describe Parquet. Puffin may be a bare single
      * vector or a container of cumulative vectors tagged with `ducklake-snapshot-id`; select
      * the applicable blob for S. NULL partial_max never proves that a Puffin file is single-snapshot.
      */
@@ -175,7 +175,8 @@ data class ExpireSnapshotsResult(
     val cleanupComplete: Boolean,
 ) {
     /** 0.14 signature: a completed cleanup. */
-    constructor(expiredSnapshotCount: Int, scheduledFileCount: Int) : this(expiredSnapshotCount, scheduledFileCount, true)
+    constructor(expiredSnapshotCount: Int, scheduledFileCount: Int) :
+        this(expiredSnapshotCount, scheduledFileCount, true)
 
     /** 0.14 binary signature of the data-class `copy`; keeps [cleanupComplete]. */
     @Deprecated("Retained for binary compatibility", level = DeprecationLevel.HIDDEN)
@@ -188,7 +189,13 @@ data class ExpireSnapshotsResult(
         @JvmStatic
         @JvmName("copy\$default")
         @Deprecated("Retained for binary compatibility", level = DeprecationLevel.HIDDEN)
-        fun copyDefault014(self: ExpireSnapshotsResult, expired: Int, scheduled: Int, mask: Int, marker: Any?): ExpireSnapshotsResult =
+        fun copyDefault014(
+            self: ExpireSnapshotsResult,
+            expired: Int,
+            scheduled: Int,
+            mask: Int,
+            marker: Any?,
+        ): ExpireSnapshotsResult =
             ExpireSnapshotsResult(
                 if (mask and 1 != 0) self.expiredSnapshotCount else expired,
                 if (mask and 2 != 0) self.scheduledFileCount else scheduled,

@@ -56,10 +56,22 @@ internal object LogicalConflictCheck {
                     checkInsertedIntoTable(ctx, snapshotId, change, operationDescription)
                 is WriteChange.DeletedFromTable ->
                     checkDataFilesActive(
-                        ctx, snapshotId, change.tableId, change.referencedDataFileIds, "deleted from", operationDescription,
+                        ctx,
+                        snapshotId,
+                        change.tableId,
+                        change.referencedDataFileIds,
+                        "deleted from",
+                        operationDescription,
                     )
                 is WriteChange.RewriteDelete ->
-                    checkDataFilesActive(ctx, snapshotId, change.tableId, change.sourceDataFileIds, "compacted", operationDescription)
+                    checkDataFilesActive(
+                        ctx,
+                        snapshotId,
+                        change.tableId,
+                        change.sourceDataFileIds,
+                        "compacted",
+                        operationDescription,
+                    )
                 // merge_adjacent DELETES its source rows inside the transaction (upstream's shape), so
                 // an active-row check here would always fail; rewriteDataFilesPartial validates the
                 // sources itself up front (assertRewriteSourcesStillPresent), re-run on every attempt.
@@ -77,13 +89,10 @@ internal object LogicalConflictCheck {
                     checkViewActive(ctx, snapshotId, change.viewId, "altered", operationDescription)
                 is WriteChange.DroppedView ->
                     checkViewActive(ctx, snapshotId, change.viewId, "dropped", operationDescription)
-                // CreatedSchema / CreatedTable / CreatedView: no logical-conflict check
-                // (duplicate-name races are PK-protected by the catalog row INSERTs).
+                // Duplicate-name races are PK-protected by the catalog row INSERTs.
                 is WriteChange.CreatedSchema,
                 is WriteChange.CreatedTable,
-                is WriteChange.CreatedView -> {
-                    // intentionally skipped
-                }
+                is WriteChange.CreatedView -> Unit
             }
         }
     }

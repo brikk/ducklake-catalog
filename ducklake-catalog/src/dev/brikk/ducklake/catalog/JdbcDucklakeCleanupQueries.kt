@@ -40,7 +40,9 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
         val path = DSL.substring(meta.VALUE, 1, DucklakeCleanupLimits.MAX_PATH_LENGTH + 1)
         val query = dsl.select(path).from(meta).where(meta.KEY.eq("data_path")).and(meta.SCOPE.isNull).limit(2)
         val paths = metadata.fetch(dsl, query) { row -> boundedPath(row.get(path)) }
-        if (paths.size > 1) throw DucklakeCatalogCorruptionException("Duplicate catalog data_path roots in cleanup metadata")
+        if (paths.size > 1) {
+            throw DucklakeCatalogCorruptionException("Duplicate catalog data_path roots in cleanup metadata")
+        }
         return paths.singleOrNull()
     }
 
@@ -51,12 +53,14 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
         // DuckLake stores schedule_start at no finer than microsecond precision. Ceiling a finer Instant keeps
         // the strict comparison exact; letting the backend round the bind can omit an older row.
         val remainder = olderThan.nano % NANOS_PER_MICROSECOND
-        val cutoff = if (remainder == 0) olderThan else olderThan.plusNanos((NANOS_PER_MICROSECOND - remainder).toLong())
-        // Bind the unqualified timezone type: DuckDB rejects the generated PostgreSQL (6) type
-        // modifier. This does not cast the stored value or change its timestamp precision.
+        val cutoff =
+            if (remainder == 0) olderThan else olderThan.plusNanos((NANOS_PER_MICROSECOND - remainder).toLong())
+        // Bind the timezone type without a precision modifier: DuckDB rejects the generated PostgreSQL (6)
+        // type modifier. This does not cast the stored value or change its timestamp precision.
+        val cutoffBind = DSL.`val`(cutoff.atOffset(ZoneOffset.UTC), SQLDataType.TIMESTAMPWITHTIMEZONE)
         val query = dsl.select(sched.DATA_FILE_ID, path, sched.PATH_IS_RELATIVE, sched.SCHEDULE_START)
             .from(sched)
-            .where(sched.SCHEDULE_START.lt(DSL.`val`(cutoff.atOffset(ZoneOffset.UTC), SQLDataType.TIMESTAMPWITHTIMEZONE)))
+            .where(sched.SCHEDULE_START.lt(cutoffBind))
             .orderBy(sched.SCHEDULE_START, sched.DATA_FILE_ID, exactPathBytes(sched.PATH), sched.PATH_IS_RELATIVE)
             .limit(limit)
         return metadata.fetch(dsl, query) { row ->
@@ -114,7 +118,8 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
         // Limit the projection as well as each latest-version lookup. Do not materialize history,
         // and do not join files to parents: missing/duplicate parents must fail, not drop files.
         val query = if (dsl.dialect() == SQLDialect.POSTGRES) {
-            latestPostgresPaths(ids, tab, tab.TABLE_ID, tab.BEGIN_SNAPSHOT, listOf(tab.TABLE_ID, tab.SCHEMA_ID, path, tab.PATH_IS_RELATIVE))
+            val projection: List<Field<*>> = listOf(tab.TABLE_ID, tab.SCHEMA_ID, path, tab.PATH_IS_RELATIVE)
+            latestPostgresPaths(ids, tab, tab.TABLE_ID, tab.BEGIN_SNAPSHOT, projection)
         } else dsl.select(tab.TABLE_ID, tab.SCHEMA_ID, path, tab.PATH_IS_RELATIVE).from(tab)
             .where(tab.TABLE_ID.`in`(ids))
             .and(tab.BEGIN_SNAPSHOT.eq(dsl.select(version.BEGIN_SNAPSHOT).from(version)
@@ -129,14 +134,19 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
 
     /** One PG latest-version lookup per page owner, not one for each of its historical rows. */
     private fun latestPostgresPaths(
-        ids: Set<Long>, table: org.jooq.Table<*>, id: Field<Long>, begin: Field<Long>, projection: List<Field<*>>,
+        ids: Set<Long>,
+        table: org.jooq.Table<*>,
+        id: Field<Long>,
+        begin: Field<Long>,
+        projection: List<Field<*>>,
     ): ResultQuery<*> {
-        val requested = DSL.values(*ids.map { DSL.row(DSL.`val`(it).cast(SQLDataType.BIGINT)) }.toTypedArray()).`as`("ids", "id")
+        val idRows = ids.map { DSL.row(DSL.`val`(it).cast(SQLDataType.BIGINT)) }.toTypedArray()
+        val requested = DSL.values(*idRows).`as`("ids", "id")
         val requestedId = DSL.field(DSL.name("ids", "id"), Long::class.javaObjectType)
         val latest = dsl.select(projection.map { it.`as`(it.name) } + begin).from(table)
             .where(id.eq(requestedId)).orderBy(begin.desc()).limit(1).withTies().asTable("latest")
         // WITH TIES exposes duplicate newest rows to uniqueParents; LIMIT 1 alone would hide corruption.
-        // A NULL newest begin still gives no valid parent, matching the old equality-to-subquery rule.
+        // A NULL newest begin still gives no valid parent, as with the other dialects' equality-to-subquery.
         val fields = projection.map { DSL.field(DSL.name("latest", it.name), it.dataType).`as`(it.name) }
         return dsl.select(fields).from(requested).crossJoin(DSL.lateral(latest))
             .where(DSL.field(DSL.name("latest", begin.name), Long::class.javaObjectType).isNotNull)
@@ -153,7 +163,11 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
                 .where(version.SCHEMA_ID.eq(sch.SCHEMA_ID)).orderBy(version.BEGIN_SNAPSHOT.desc()).limit(1)))
             .limit(ids.size + 1)
         val rows = metadata.fetch(dsl, query) { row ->
-            SchemaPath(validId(row.get(sch.SCHEMA_ID), "schema_id"), boundedPath(row.get(path)), row.get(sch.PATH_IS_RELATIVE))
+            SchemaPath(
+                validId(row.get(sch.SCHEMA_ID), "schema_id"),
+                boundedPath(row.get(path)),
+                row.get(sch.PATH_IS_RELATIVE),
+            )
         }
         return uniqueParents(rows, ids) { it.id }
     }
@@ -346,7 +360,9 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
             SQLDialect.MYSQL -> "cast({0} as binary)"
             SQLDialect.POSTGRES -> "convert_to({0}, 'UTF8')"
             SQLDialect.DUCKDB -> "encode({0})"
-            else -> throw DucklakeInvalidOperationException("Exact cleanup path comparison is unsupported for ${dsl.dialect()}")
+            else -> throw DucklakeInvalidOperationException(
+                "Exact cleanup path comparison is unsupported for ${dsl.dialect()}",
+            )
         }
         return DSL.field(expression, SQLDataType.VARBINARY, path)
     }
@@ -366,7 +382,9 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
 
     private fun boundedPath(path: String?): String? {
         if (path != null && path.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {
-            throw DucklakeCatalogCorruptionException("Cleanup path exceeds ${DucklakeCleanupLimits.MAX_PATH_LENGTH} characters")
+            throw DucklakeCatalogCorruptionException(
+                "Cleanup path exceeds ${DucklakeCleanupLimits.MAX_PATH_LENGTH} characters",
+            )
         }
         return path
     }

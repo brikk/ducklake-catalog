@@ -11,7 +11,9 @@ internal class CatalogColumnTree(private val columns: List<DucklakeColumn>) {
 
     fun requireRoot(id: Long) {
         if (column(id).parentColumn != null) {
-            throw DucklakeInvalidOperationException("dropColumn requires a top-level column; use dropField for a nested STRUCT field")
+            throw DucklakeInvalidOperationException(
+                "dropColumn requires a top-level column; use dropField for a nested STRUCT field",
+            )
         }
     }
 

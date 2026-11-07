@@ -41,7 +41,7 @@ internal object DuckDbGrisu {
         val generated = generate(Fp(upper, scaled.exponent), upper - lower, upper - scaled.significand)
         if (generated.failed) {
             val estimate = generated.exponent + generated.digits.length - cached.decimalExponent - 1
-            // Native fmt's fallback operates on the promoted DOUBLE even for FLOAT (its explicit TODO).
+            // Upstream fmt's fallback operates on the promoted DOUBLE even for FLOAT (fmt marks this as a TODO).
             return fallback(binary, estimate)
         }
         return Decimal(generated.digits, generated.exponent - cached.decimalExponent)
@@ -116,7 +116,14 @@ internal object DuckDbGrisu {
         private val buffer = StringBuilder()
         fun text(): String = buffer.toString()
 
-        fun digit(digit: Int, divisor: ULong, initialRemainder: ULong, error: ULong, exponent: Int, integral: Boolean): Status {
+        fun digit(
+            digit: Int,
+            divisor: ULong,
+            initialRemainder: ULong,
+            error: ULong,
+            exponent: Int,
+            integral: Boolean,
+        ): Status {
             check(digit in 0..9 && buffer.length < 20)
             buffer.append(('0'.code + digit).toChar())
             if (initialRemainder >= error) return Status.MORE
@@ -135,7 +142,13 @@ internal object DuckDbGrisu {
             return remainder
         }
 
-        private fun canMove(distance: ULong, divisor: ULong, remainder: ULong, error: ULong, includeTie: Boolean): Boolean {
+        private fun canMove(
+            distance: ULong,
+            divisor: ULong,
+            remainder: ULong,
+            error: ULong,
+            includeTie: Boolean,
+        ): Boolean {
             if (remainder >= distance || error - remainder < divisor) return false
             val next = remainder + divisor
             if (next < distance) return true
@@ -145,7 +158,12 @@ internal object DuckDbGrisu {
         }
     }
 
-    private data class Fraction(val numerator: BigInteger, val denominator: BigInteger, val lower: BigInteger, val upper: BigInteger)
+    private data class Fraction(
+        val numerator: BigInteger,
+        val denominator: BigInteger,
+        val lower: BigInteger,
+        val upper: BigInteger,
+    )
 
     private fun fraction(binary: Binary, exponent: Int): Fraction {
         val (f, e) = binary.value
@@ -182,7 +200,9 @@ internal object DuckDbGrisu {
             val low = numerator.compareTo(lower) <= if (even) 0 else -1
             val high = (numerator + upper).compareTo(fraction.denominator) >= if (even) 0 else 1
             if (low || high) {
-                if (roundUp(low, high, numerator, fraction.denominator, digit)) buffer.setCharAt(buffer.lastIndex, buffer.last() + 1)
+                if (roundUp(low, high, numerator, fraction.denominator, digit)) {
+                    buffer.setCharAt(buffer.lastIndex, buffer.last() + 1)
+                }
                 return Decimal(buffer.toString(), exponent - buffer.length + 1, true)
             }
             numerator *= BigInteger.TEN
@@ -191,7 +211,13 @@ internal object DuckDbGrisu {
         }
     }
 
-    private fun roundUp(low: Boolean, high: Boolean, remainder: BigInteger, denominator: BigInteger, digit: Int): Boolean {
+    private fun roundUp(
+        low: Boolean,
+        high: Boolean,
+        remainder: BigInteger,
+        denominator: BigInteger,
+        digit: Int,
+    ): Boolean {
         if (!low) return true
         if (!high) return false
         val comparison = remainder.shiftLeft(1).compareTo(denominator)

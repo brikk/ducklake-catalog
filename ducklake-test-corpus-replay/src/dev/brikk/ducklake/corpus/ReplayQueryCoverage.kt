@@ -1,6 +1,6 @@
 package dev.brikk.ducklake.corpus
 
-/** Measured query stages, separate from legacy record outcomes (which include setup statements). */
+/** Measured query stages, separate from the per-record outcomes (which include setup statements). */
 data class ReplayQueryCoverage(
     val engineName: String?,
     val oraclePasses: Int = 0,
@@ -8,6 +8,7 @@ data class ReplayQueryCoverage(
     val mirrorPasses: Int = 0,
     val mirrorFailures: Int = 0,
     val mirrorAttemptSkips: Int = 0,
+    /** Queries whose [ReplayReadEngine.accepts] call threw; each is also a record failure. */
     val mirrorGateFailures: Int = 0,
     val mirrorSkipReasons: Map<String, Int> = emptyMap(),
 ) {

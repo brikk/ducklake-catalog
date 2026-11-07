@@ -17,7 +17,10 @@ object SltConditions {
 
     private val OPERATORS = listOf("<>", ">=", ">", "<=", "<", "=") // longest first, as upstream
 
-    /** Positive predicate/conjunction, retained for existing callers; guard policy is [shouldRun]. */
+    /**
+     * True when [expr] holds: it names [engine], or every loop term holds. Whether a guarded record
+     * runs is decided by [shouldRun], which for `skipif` is not the negation of this result.
+     */
     fun evaluate(expr: String, engine: String, bindings: Map<String, String>): Boolean {
         if (!isLoopCondition(expr)) {
             return expr.equals(engine, ignoreCase = true)
@@ -25,7 +28,10 @@ object SltConditions {
         return expr.splitToSequence("&&").all { term -> evaluateTerm(parseTerm(term.trim()), bindings) }
     }
 
-    /** Upstream's per-term skip/only policy, not negation of the aggregate conjunction. */
+    /**
+     * Whether a record guarded by `skipif` ([skipIf]) or `onlyif` runs. `onlyif` needs every loop term to
+     * hold; as upstream, `skipif` tests each term on its own, so any single matching term skips the record.
+     */
     fun shouldRun(expr: String, engine: String, bindings: Map<String, String>, skipIf: Boolean): Boolean {
         if (!isLoopCondition(expr)) return expr.equals(engine, ignoreCase = true) != skipIf
         val terms = expr.splitToSequence("&&")
@@ -41,15 +47,19 @@ object SltConditions {
 
     private fun parseTerm(term: String): Term {
         val op = OPERATORS.firstOrNull { term.contains(it) }
-            ?: throw IllegalArgumentException("skipif/onlyif must be in the form of x=y or x>y, potentially separated by &&: $term")
+            ?: throw IllegalArgumentException(malformedTermMessage(term))
         val parts = term.split(op, limit = 3)
-        require(parts.size == 2) { "skipif/onlyif must be in the form of x=y or x>y, potentially separated by &&: $term" }
+        require(parts.size == 2) { malformedTermMessage(term) }
         return Term(parts[0].trim(), op, parts[1].trim())
     }
 
+    private fun malformedTermMessage(term: String): String =
+        "skipif/onlyif must be in the form of x=y or x>y, potentially separated by &&: $term"
+
     private fun evaluateTerm(term: Term, bindings: Map<String, String>): Boolean {
-        val bound = bindings[term.variable]
-            ?: throw IllegalArgumentException("Condition in onlyif/skipif not found: ${term.variable} must be a loop iterator name")
+        val bound = bindings[term.variable] ?: throw IllegalArgumentException(
+            "Condition in onlyif/skipif not found: ${term.variable} must be a loop iterator name",
+        )
         return when (term.operator) {
             "=" -> bound == term.value
             "<>" -> bound != term.value

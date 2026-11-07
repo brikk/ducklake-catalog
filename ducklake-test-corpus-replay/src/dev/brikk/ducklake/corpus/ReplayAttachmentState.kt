@@ -64,12 +64,12 @@ internal class ReplayAttachmentState(
 
     /**
      * Apply the actual SQL effect even if the SLT incorrectly expected an error; adapter setup stays separate.
-     * [formatGate] returns a measured skip reason when the attached lake's stored format is out of the mirror's
+     * [formatSkipReason] returns a measured skip reason when the attached lake's stored format is out of the mirror's
      * scope (null = in scope); such a lake is never connected and replacing the mirrored alias disconnects it.
      * An inspection failure propagates after marking the lake unavailable. Earlier outcomes stand, and a later
      * in-scope lake can still connect.
      */
-    fun succeeded(statement: PreparedSql, formatGate: ((Attach) -> String?)? = null): OracleAttachment? {
+    fun succeeded(statement: PreparedSql, formatSkipReason: ((Attach) -> String?)? = null): OracleAttachment? {
         statement.detachAlias?.let(::detached)
         val attach = statement.attach ?: return null
         val alias = key(attach.attachment.catalogAlias)
@@ -78,7 +78,7 @@ internal class ReplayAttachmentState(
         activeLakes[alias] = attach
         attach.providedDataPath?.let { successfulDataPaths[attach.original] = it }
         applyAttachRules(alias, attach, replaced)
-        if (formatBlocked(attach, replaced, formatGate)) return null
+        if (formatBlocked(attach, replaced, formatSkipReason)) return null
         if (attach.backendLocal && permanentReason == null && !connected) unavailableReason = "backend-local-fixture"
         return attach.attachment.takeIf { permanentReason == null && !connected && attach.mirrorable }
     }
@@ -91,11 +91,11 @@ internal class ReplayAttachmentState(
         }
     }
 
-    private fun formatBlocked(attach: Attach, replaced: String?, formatGate: ((Attach) -> String?)?): Boolean {
-        if (formatGate == null || permanentReason != null) return false
+    private fun formatBlocked(attach: Attach, replaced: String?, formatSkipReason: ((Attach) -> String?)?): Boolean {
+        if (formatSkipReason == null || permanentReason != null) return false
         if (!attach.mirrorable && replaced == null) return false
         val reason = try {
-            formatGate(attach)
+            formatSkipReason(attach)
         } catch (e: ReplayFormatInspectionFailed) {
             // The ATTACH itself succeeded; never connect a lake whose format is not positively known.
             if (!connected) unavailableReason = "format-inspection-failed"
@@ -113,7 +113,13 @@ internal class ReplayAttachmentState(
 
     /** Active lakes for [ReplayOracleSqlBinder]; attachments are database-wide, not per named connection. */
     fun lakes(): List<ReplayAttachedLake> = activeLakes.values.map {
-        ReplayAttachedLake(it.attachment.catalogAlias, it.original, it.attachment, it.metadataCatalog, it.metadataSchema)
+        ReplayAttachedLake(
+            alias = it.attachment.catalogAlias,
+            originalMetadataUri = it.original,
+            attachment = it.attachment,
+            metadataCatalog = it.metadataCatalog,
+            explicitMetadataSchema = it.metadataSchema,
+        )
     }
 
     fun connectionSucceeded(attachment: OracleAttachment) {

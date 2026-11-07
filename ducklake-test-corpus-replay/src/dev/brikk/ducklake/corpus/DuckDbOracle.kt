@@ -35,7 +35,6 @@ class DuckDbOracle(
     private val setupFormat: ReplaySetupFormat? = null,
 ) : AutoCloseable {
 
-    /** 0.13.0 binary signature (including its default-argument bridge). */
     @Deprecated("Retained for binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(testDirRoot: Path? = null, repoRoot: Path? = null) : this(testDirRoot, repoRoot, null)
 
@@ -67,7 +66,8 @@ class DuckDbOracle(
                 }
             } catch (e: SQLException) {
                 close()
-                throw IllegalStateException("cannot apply DuckLake setup format ${setupFormat.version}: ${e.message}", e)
+                val message = "cannot apply DuckLake setup format ${setupFormat.version}: ${e.message}"
+                throw IllegalStateException(message, e)
             }
             loaded += "ducklake"
         }
@@ -78,7 +78,9 @@ class DuckDbOracle(
             root
         } else {
             connections.getOrPut(name) {
-                connectionTemplate.duplicate().also { c -> c.createStatement().use { it.execute("SET timezone='UTC'") } }
+                connectionTemplate.duplicate().also { c ->
+                    c.createStatement().use { it.execute("SET timezone='UTC'") }
+                }
             }
         }
 
@@ -136,7 +138,10 @@ class DuckDbOracle(
         }
     }
 
-    /** A `<FILE>:` golden that is not on disk — an environment gap (e.g. the `duckdb` submodule), not a result mismatch. */
+    /**
+     * A `<FILE>:` golden that is not on disk — an environment gap (e.g. the `duckdb` submodule), not a
+     * result mismatch.
+     */
     class GoldenFileMissing(message: String) : RuntimeException(message)
 
     private fun installAndLoad(extension: String): String? {
@@ -167,7 +172,8 @@ class DuckDbOracle(
         // from the repo root; we resolve against the pinned submodule.
         if (repoRoot != null) {
             s = textBudget.replace(s, "'data/", "'${repoRoot.resolve("data")}/")
-            val duckdbRoot = System.getProperty("ducklake.corpus.duckdb.root")?.let(Path::of) ?: repoRoot.resolve("duckdb")
+            val duckdbRoot = System.getProperty("ducklake.corpus.duckdb.root")?.let(Path::of)
+                ?: repoRoot.resolve("duckdb")
             s = textBudget.replace(s, "'duckdb/data/", "'${duckdbRoot.resolve("data")}/")
         }
         // ${NAME} and {NAME} forms; UUID is fresh per occurrence.

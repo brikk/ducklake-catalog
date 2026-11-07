@@ -34,7 +34,7 @@ interface DucklakeHierarchyReader {
     /** All scheduled path references, including future/not-yet-eligible entries; no age filter or acknowledgements. */
     fun listScheduledReferences(after: DucklakeScheduledPathCursor?, limit: Int): List<DucklakeScheduledPathReference>
 
-    /** Age-gated bounded queue batch; relative queue paths use the catalog root, never a table directory. */
+    /** Age-limited bounded queue batch; relative queue paths use the catalog root, never a table directory. */
     fun listScheduledFiles(olderThan: Instant, limit: Int): List<DucklakeResolvedScheduledFile>
 }
 
@@ -53,7 +53,7 @@ data class DucklakeQualifiedSchema(
 @JsonInclude(JsonInclude.Include.ALWAYS)
 data class DucklakeQualifiedTable(val table: DucklakeTable, val schema: DucklakeQualifiedSchema, val dataPath: String?)
 
-/** Owner qualification uses the file's original begin snapshot, even when that snapshot has expired. */
+/** The owner's names are resolved at the file's original begin snapshot, even when that snapshot has expired. */
 @JvmRecord
 @JacksonSerializedInternalJavaCompatibleClass
 @JsonInclude(JsonInclude.Include.ALWAYS)

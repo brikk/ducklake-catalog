@@ -1,10 +1,10 @@
 package dev.brikk.ducklake.corpus
 
 /**
- * Which DuckLake ATTACH targets a `metadataRewriter` (the backend axis) moves to the external backend.
+ * Which DuckLake ATTACH targets a `metadataRewriter` moves to the external backend.
  */
 enum class MetadataRewriteScope {
-    /** Every attach with a data path (0.13 behavior). */
+    /** Every attach with a data path. */
     ALL_ATTACHES,
 
     /**

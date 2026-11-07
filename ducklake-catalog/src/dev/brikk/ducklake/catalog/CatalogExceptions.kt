@@ -40,7 +40,11 @@ open class DucklakeCommitOutcomeUnknownException(
 open class DucklakePostCommitException(
     val operationDescription: String,
     cause: Throwable,
-) : DucklakeException("COMMIT succeeded for $operationDescription, but connection finalization failed; do not retry or delete output files.", cause)
+) : DucklakeException(
+    "COMMIT succeeded for $operationDescription, but connection finalization failed; " +
+        "do not retry or delete output files.",
+    cause,
+)
 
 /**
  * Thrown when the catalog database is reachable but its DuckLake metadata schema
@@ -142,7 +146,8 @@ open class DucklakeSchemaNotEmptyException(
 open class DucklakeEncryptedCatalogUnsupportedException(
     catalogDatabaseUrl: String,
 ) : DucklakeException(
-    "DuckLake catalog at \"${JdbcUrlDiagnostics.redact(catalogDatabaseUrl)}\" is encrypted (ducklake_metadata.encrypted = 'true'). " +
+    "DuckLake catalog at \"${JdbcUrlDiagnostics.redact(catalogDatabaseUrl)}\" is encrypted " +
+        "(ducklake_metadata.encrypted = 'true'). " +
         "This client cannot write encrypted data or delete files; the operation was refused so no " +
         "unreadable file registration is committed.",
 ) {
@@ -163,9 +168,11 @@ open class DucklakeUnsupportedCatalogVersionException : DucklakeException {
     val catalogDatabaseUrl: String
 
     constructor(catalogDatabaseUrl: String, version: String?) : super(
-        "DuckLake catalog at \"${JdbcUrlDiagnostics.redact(catalogDatabaseUrl)}\" has spec version " + (version ?: "<missing>") +
+        "DuckLake catalog at \"${JdbcUrlDiagnostics.redact(catalogDatabaseUrl)}\" has spec version " +
+            (version ?: "<missing>") +
             "; this client writes spec versions ${DucklakeSpecVersions.WRITABLE.joinToString(", ")} only. " +
-            "Use a compatible catalog version; do not migrate to a newer development format until this client supports it.",
+            "Use a compatible catalog version; do not migrate to a newer development format " +
+            "until this client supports it.",
     ) {
         this.version = version
         this.catalogDatabaseUrl = JdbcUrlDiagnostics.redact(catalogDatabaseUrl)
@@ -179,13 +186,13 @@ open class DucklakeUnsupportedCatalogVersionException : DucklakeException {
 }
 
 /**
- * The catalog's stored DuckLake format is not admitted by this client's configuration, checked before any
+ * The catalog's stored DuckLake format is not accepted by this client's configuration, checked before any
  * layout-dependent read or write. Raised for a [DucklakeCatalogConfig.requiredCatalogFormat] mismatch, and for
  * final 1.1 or unknown formats when final-1.1 reads are not enabled. Nothing was read, migrated or rewritten.
  *
  * A [DucklakeUnsupportedCatalogVersionException], so existing version-refusal handling applies.
  *
- * @property requiredFormat the configured lock, or null when refused by the default admission rules.
+ * @property requiredFormat the configured required format, or null when refused by the default format rules.
  */
 open class DucklakeCatalogFormatNotAdmittedException(
     catalogDatabaseUrl: String,
@@ -194,7 +201,8 @@ open class DucklakeCatalogFormatNotAdmittedException(
     detail: String,
 ) : DucklakeUnsupportedCatalogVersionException(
     catalogDatabaseUrl, version,
-    "DuckLake catalog at \"${JdbcUrlDiagnostics.redact(catalogDatabaseUrl)}\" has stored format " + (version ?: "<missing>") +
+    "DuckLake catalog at \"${JdbcUrlDiagnostics.redact(catalogDatabaseUrl)}\" has stored format " +
+        (version ?: "<missing>") +
         "; $detail No data was read and the catalog was not migrated.",
 )
 

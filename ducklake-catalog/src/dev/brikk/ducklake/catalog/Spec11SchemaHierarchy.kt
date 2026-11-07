@@ -52,7 +52,9 @@ internal class Spec11SchemaHierarchy(rows: List<DucklakeSchemaMetadata>, private
     private fun resolve(id: Long): DucklakeQualifiedSchema {
         resolved[id]?.let { return it }
         val ordered = ancestry(id).asReversed()
-        if (ordered.sumOf { it.schema.schemaName.length } > MAX_TEXT) invalid("qualified name budget exceeded")
+        if (ordered.sumOf { it.schema.schemaName.length } > MAX_TEXT) {
+            invalid("qualified schema name exceeds $MAX_TEXT characters")
+        }
         val row = byId.getValue(id)
         val path = path(row.schema.path, row.schema.pathIsRelative, root)
         val ids = ordered.map { it.schema.schemaId }
