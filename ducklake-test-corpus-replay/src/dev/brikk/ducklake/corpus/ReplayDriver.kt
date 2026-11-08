@@ -181,31 +181,37 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
     ): String? {
         for (record in records) {
             progress.checkActive()
-            when (record) {
-                is SltRequire -> {
-                    val miss = oracle.require(record.requirement)
-                    if (miss != null) return "require ${record.requirement}: $miss"
-                }
-                is SltTestEnv -> oracle.defineEnv(record.name, bindLoops(record.value, bindings, oracle))
-                is SltStatement -> {
-                    outcomes += runStatement(record, oracle, bindings)
-                    formatHalt?.let { return it }
-                }
-                is SltQuery -> outcomes += runQuery(record, oracle, bindings)
-                is SltLoop -> {
-                    for (v in record.values) {
-                        val halted = executeAll(record.body, oracle, bindings + (record.variable to v), outcomes)
-                        if (halted != null) return halted
-                    }
-                }
-                is SltConditional -> {
-                    val halted = executeConditional(record, oracle, bindings, outcomes)
-                    if (halted != null) return halted
-                }
-                is SltUnsupported -> error("unsupported records are filtered before execution")
-            }
+            val halted = execute(record, oracle, bindings, outcomes)
+            if (halted != null) return halted
         }
         return null
+    }
+
+    /** Executes one record; returns the reason the rest of the file is skipped, or null to continue. */
+    private fun execute(
+        record: SltRecord,
+        oracle: DuckDbOracle,
+        bindings: List<Pair<String, String>>,
+        outcomes: ReplayProgress,
+    ): String? = when (record) {
+        is SltRequire -> oracle.require(record.requirement)?.let { miss -> "require ${record.requirement}: $miss" }
+        is SltTestEnv -> {
+            oracle.defineEnv(record.name, bindLoops(record.value, bindings, oracle))
+            null
+        }
+        is SltStatement -> {
+            outcomes += runStatement(record, oracle, bindings)
+            formatHalt
+        }
+        is SltQuery -> {
+            outcomes += runQuery(record, oracle, bindings)
+            null
+        }
+        is SltLoop -> record.values.firstNotNullOfOrNull { v ->
+            executeAll(record.body, oracle, bindings + (record.variable to v), outcomes)
+        }
+        is SltConditional -> executeConditional(record, oracle, bindings, outcomes)
+        is SltUnsupported -> error("unsupported records are filtered before execution")
     }
 
     /**
@@ -274,7 +280,13 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
         }
         progress.checkActive()
         trackTransaction(sql, record.connection)
-        executionScopeHalt(record, prepared, conn)?.let { return it }
+        return executionScopeHalt(record, prepared, conn) ?: recordAttachment(record, prepared, conn)
+    }
+
+    /** After a successful statement: registers an ATTACH and connects the mirror engine to it. */
+    private fun recordAttachment(
+        record: SltStatement, prepared: ReplayAttachmentState.PreparedSql, conn: java.sql.Connection,
+    ): RecordOutcome {
         val formatSkipReason = mirrorFormatScope?.let { scope ->
             { attach: ReplayAttachmentState.Attach -> mirrorFormatSkipReason(scope, attach, conn) }
         }
@@ -286,6 +298,15 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
         val outcome = statementSucceeded(record)
         if (outcome !is RecordOutcome.Pass || pendingAttachment == null) return outcome
         val mirror = engine ?: return outcome
+        return connectMirror(record, mirror, pendingAttachment, outcome)
+    }
+
+    private fun connectMirror(
+        record: SltStatement,
+        mirror: ReplayReadEngine,
+        pendingAttachment: OracleAttachment,
+        outcome: RecordOutcome.Pass,
+    ): RecordOutcome {
         // The oracle already succeeded. Adapter exceptions cannot satisfy its SQL error expectation.
         runCatching { mirror.connect(pendingAttachment) }.getOrElse { failure ->
             progress.checkActive()
@@ -422,29 +443,46 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
         val actual =
             runCatching { executeQuerySql(oracle.connection(record.connection), bindOracleSql(sql, record.connection)) }
                 .getOrElse { e -> return RecordOutcome.Fail(record, "query errored: ${firstLine(e)}") }
-        if (actual.noResult) {
-            if (record.label == null && record.types.length != 1) {
-                return RecordOutcome.Fail(
-                    record,
-                    "non-result column count: a command requires one placeholder type letter",
-                )
-            }
-        } else {
-            GoldenComparator.shapeMismatch(record, actual.rows, actual.types)?.let {
-                return RecordOutcome.Fail(record, it.detail)
-            }
-        }
-        progress.checkActive()
-        val label = record.label
-        val outcome =
-            if (label != null) {
-                labeledOutcome(record, label, actual)
-            } else {
-                goldenOutcome(record, oracle, bindings, actual)
-            }
+        val outcome = shapeFailure(record, actual) ?: oracleOutcome(record, oracle, bindings, actual)
         if (outcome !is RecordOutcome.Pass) return outcome
         progress.oraclePassed()
         val mirror = engine ?: return outcome
+        return mirrorQuery(record, sql, actual, oracle, mirror, outcome)
+    }
+
+    private fun shapeFailure(record: SltQuery, actual: QueryResult): RecordOutcome? = when {
+        !actual.noResult -> GoldenComparator.shapeMismatch(record, actual.rows, actual.types)
+            ?.let { RecordOutcome.Fail(record, it.detail) }
+        record.label == null && record.types.length != 1 ->
+            RecordOutcome.Fail(record, "non-result column count: a command requires one placeholder type letter")
+        else -> null
+    }
+
+    /** The outcome of checking the oracle's result against the label's first result or the golden rows. */
+    private fun oracleOutcome(
+        record: SltQuery,
+        oracle: DuckDbOracle,
+        bindings: List<Pair<String, String>>,
+        actual: QueryResult,
+    ): RecordOutcome {
+        progress.checkActive()
+        val label = record.label
+        return if (label != null) {
+            labeledOutcome(record, label, actual)
+        } else {
+            goldenOutcome(record, oracle, bindings, actual)
+        }
+    }
+
+    /** Runs the query on the mirror engine unless its acceptance gate skips it. */
+    private fun mirrorQuery(
+        record: SltQuery,
+        sql: String,
+        actual: QueryResult,
+        oracle: DuckDbOracle,
+        mirror: ReplayReadEngine,
+        oraclePass: RecordOutcome.Pass,
+    ): RecordOutcome {
         progress.checkActive()
         val reason = runCatching { mirrorSkipReason(record, sql, mirror) }.getOrElse { e ->
             progress.checkActive()
@@ -453,7 +491,7 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
         }
         if (reason != null) {
             progress.mirrorSkipped(reason)
-            return outcome // This Pass reflects the oracle/golden check only; the engine was not run.
+            return oraclePass // This Pass reflects the oracle/golden check only; the engine was not run.
         }
         mirrorsThisFile++
         progress.checkActive()
@@ -500,25 +538,26 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
         }
         val columns = actual.types.size
         val stored = labelResults.putIfAbsent(label, LabeledResult(hash, columns))
-        if (stored != null && stored.columns != columns) {
-            return RecordOutcome.Fail(
+        return when {
+            stored != null && stored.columns != columns -> RecordOutcome.Fail(
                 record,
                 "labeled result '$label' column count changed: ${stored.columns} vs $columns",
             )
-        }
-        if (stored != null && stored.hash != hash) {
-            return RecordOutcome.Fail(
+            stored != null && stored.hash != hash -> RecordOutcome.Fail(
                 record,
                 "labeled result '$label' diverged from first occurrence: ${stored.hash} vs $hash",
             )
-        }
-        if (!GoldenComparator.isHashGolden(record)) return RecordOutcome.Pass(record)
-        return when (val cmp = GoldenComparator.compare(record, actual.rows, actual.types)) {
-            is GoldenComparator.Comparison.Match -> RecordOutcome.Pass(record)
-            is GoldenComparator.Comparison.Mismatch -> RecordOutcome.Fail(record, cmp.detail)
-            is GoldenComparator.Comparison.Unsupported -> RecordOutcome.Skip(record, cmp.reason)
+            !GoldenComparator.isHashGolden(record) -> RecordOutcome.Pass(record)
+            else -> comparisonOutcome(record, GoldenComparator.compare(record, actual.rows, actual.types))
         }
     }
+
+    private fun comparisonOutcome(record: SltQuery, comparison: GoldenComparator.Comparison): RecordOutcome =
+        when (comparison) {
+            is GoldenComparator.Comparison.Match -> RecordOutcome.Pass(record)
+            is GoldenComparator.Comparison.Mismatch -> RecordOutcome.Fail(record, comparison.detail)
+            is GoldenComparator.Comparison.Unsupported -> RecordOutcome.Skip(record, comparison.reason)
+        }
 
     private fun goldenOutcome(
         record: SltQuery,
@@ -539,11 +578,10 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
         // No native schema is invented for JDBC's NOTHING return. Only an empty expectation
         // (or its zero-value hash) may accept it; empty SELECTs always take typed comparison.
         val comparable = if (actual.noResult) effective.copy(types = "") else effective
-        return when (val cmp = GoldenComparator.compare(comparable, actual.rows, actual.types, oracle::substitute)) {
-            is GoldenComparator.Comparison.Match -> RecordOutcome.Pass(record)
-            is GoldenComparator.Comparison.Mismatch -> RecordOutcome.Fail(record, cmp.detail)
-            is GoldenComparator.Comparison.Unsupported -> RecordOutcome.Skip(record, cmp.reason)
-        }
+        return comparisonOutcome(
+            record,
+            GoldenComparator.compare(comparable, actual.rows, actual.types, oracle::substitute),
+        )
     }
 
     /**

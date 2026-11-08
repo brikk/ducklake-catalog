@@ -345,21 +345,23 @@ object GoldenComparator {
         sqlTypes: List<String>?,
         expandExpected: ((String) -> String)?,
     ): Comparison {
-        shapeMismatch(query, actual, sqlTypes)?.let { return it }
-        if (isHashGolden(query)) return compareHash(query, actual, sqlTypes)
+        val shape = shapeMismatch(query, actual, sqlTypes)
+        return when {
+            shape != null -> shape
+            isHashGolden(query) -> compareHash(query, actual, sqlTypes)
+            else -> compareCells(query, actual, sqlTypes, expandExpected)
+        }
+    }
+
+    private fun compareCells(
+        query: SltQuery,
+        actual: List<List<String?>>,
+        sqlTypes: List<String>?,
+        expandExpected: ((String) -> String)?,
+    ): Comparison {
         val colCount = sqlTypes?.size ?: query.types.length
         val actualRows = actual.map { row -> row.map(::toGoldenCell) }
-
-        // Cells verbatim, as upstream (`StringUtil::Split(values[i], "\t")`, `result_helper.cpp:198`).
-        var expectedRows = query.expected.map { it.split('\t') }
-        // Classic sqllogictest value-per-line layout: regroup when tabs are absent and counts line up.
-        if (colCount > 1 &&
-            expectedRows.all { it.size == 1 } &&
-            query.expected.size == actualRows.size * colCount
-        ) {
-            expectedRows = query.expected.chunked(colCount)
-        }
-
+        val expectedRows = expectedRows(query, colCount, actualRows.size)
         if (expectedRows.any { it.size != colCount }) {
             return Comparison.Mismatch("expected column count does not match declaration ($colCount)")
         }
@@ -372,20 +374,45 @@ object GoldenComparator {
         }
         // Keep each cell's SQL type attached while VALUESORT moves it across column positions.
         val sorted = typedCells(query, actualRows, sqlTypes)
-        // Upstream compares the sorted actual cells against the expected cells in written order first.
-        // Otherwise fall back to sorting the raw expected cells; sorting already-expanded expectations
-        // would lose literal tokens or move valid expanded cells.
-        if (expandExpected != null && expectedRows != e &&
+        return if (matchesInWrittenOrder(expectedRows, e, sorted, expandExpected)) Comparison.Match
+        else firstCellMismatch(e, a, sorted, colCount, expandExpected) ?: Comparison.Match
+    }
+
+    private fun expectedRows(query: SltQuery, colCount: Int, actualRowCount: Int): List<List<String>> {
+        // Cells verbatim, as upstream (`StringUtil::Split(values[i], "\t")`, `result_helper.cpp:198`).
+        val tabSeparated = query.expected.map { it.split('\t') }
+        // Classic sqllogictest value-per-line layout: regroup when tabs are absent and counts line up.
+        val valuePerLine = colCount > 1 &&
+            tabSeparated.all { it.size == 1 } &&
+            query.expected.size == actualRowCount * colCount
+        return if (valuePerLine) query.expected.chunked(colCount) else tabSeparated
+    }
+
+    /**
+     * Upstream compares the sorted actual cells against the expected cells in written order first.
+     * Otherwise fall back to sorting the raw expected cells; sorting already-expanded expectations
+     * would lose literal tokens or move valid expanded cells.
+     */
+    private fun matchesInWrittenOrder(
+        expectedRows: List<List<String>>,
+        sortedExpected: List<List<String>>,
+        sorted: List<Cell>,
+        expandExpected: ((String) -> String)?,
+    ): Boolean =
+        expandExpected != null && expectedRows != sortedExpected &&
             expectedRows.flatten().withIndex().all { (index, value) -> cellEqual(value, sorted[index], expandExpected) }
-        ) return Comparison.Match
-        val expected = e.flatten()
-        for (i in sorted.indices) {
-            if (!cellEqual(expected[i], sorted[i], expandExpected)) {
-                val row = i / colCount
-                return Comparison.Mismatch("row ${row + 1}: expected ${e[row]}, got ${a[row]}")
-            }
-        }
-        return Comparison.Match
+
+    private fun firstCellMismatch(
+        sortedExpected: List<List<String>>,
+        sortedActual: List<List<String>>,
+        sorted: List<Cell>,
+        colCount: Int,
+        expandExpected: ((String) -> String)?,
+    ): Comparison.Mismatch? {
+        val expected = sortedExpected.flatten()
+        val i = sorted.indices.firstOrNull { !cellEqual(expected[it], sorted[it], expandExpected) } ?: return null
+        val row = i / colCount
+        return Comparison.Mismatch("row ${row + 1}: expected ${sortedExpected[row]}, got ${sortedActual[row]}")
     }
 
     private fun compareHash(query: SltQuery, actual: List<List<String?>>, sqlTypes: List<String>?): Comparison {

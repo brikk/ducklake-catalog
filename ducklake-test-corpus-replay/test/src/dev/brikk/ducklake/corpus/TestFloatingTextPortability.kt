@@ -4,6 +4,7 @@ import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import java.sql.Connection
 import java.sql.DriverManager
+import java.sql.PreparedStatement
 import java.util.Random
 
 /** Native 2.0 text is the oracle; expected values must not depend on the test JVM's formatter. */
@@ -36,75 +37,93 @@ internal class TestFloatingTextPortability {
     }
 
     @Test
-    fun nativeScalarBoundariesSubnormalsAndDeterministicRawBitsAgreeExactly() {
+    fun nativeScalarBoundariesAgreeExactly() {
+        withNativeScalarCheck { verify ->
+            for (d in
+                listOf(
+                    1e23,
+                    Math.nextDown(1e23),
+                    Math.nextUp(1e23),
+                    0.0,
+                    -0.0,
+                    1e-4,
+                    1e16,
+                    Math.nextDown(1e-4),
+                    Math.nextUp(1e-4),
+                    Math.nextDown(1e16),
+                    Math.nextUp(1e16),
+                    java.lang.Double.MIN_NORMAL,
+                    Double.MAX_VALUE,
+                    Double.NaN,
+                    Double.POSITIVE_INFINITY,
+                    Double.NEGATIVE_INFINITY,
+                )) {
+                verify(d, java.lang.Float.MIN_NORMAL)
+            }
+            for (f in
+                listOf(
+                    0.0f,
+                    -0.0f,
+                    java.lang.Float.MIN_NORMAL,
+                    Math.nextDown(java.lang.Float.MIN_NORMAL),
+                    Math.nextUp(java.lang.Float.MIN_NORMAL),
+                    Float.MAX_VALUE,
+                    -Float.MAX_VALUE,
+                    1e-4f,
+                    1e16f,
+                    Float.NaN,
+                    Float.POSITIVE_INFINITY,
+                    Float.NEGATIVE_INFINITY,
+                    Float.fromBits(0xca762bff.toInt()),
+                )) verify(1e23, f)
+        }
+    }
+
+    @Test
+    fun nativeSubnormalRawBitsAgreeExactly() {
+        withNativeScalarCheck { verify ->
+            for (bits in 1L..256L) {
+                verify(Double.fromBits(bits), Float.fromBits(bits.toInt()))
+                verify(-Double.fromBits(bits), -Float.fromBits(bits.toInt()))
+            }
+        }
+    }
+
+    @Test
+    fun nativeDeterministicRandomRawBitsAgreeExactly() {
+        withNativeScalarCheck { verify ->
+            val random = Random(0x15f10a7L)
+            repeat(2048) { verify(Double.fromBits(random.nextLong()), Float.fromBits(random.nextInt())) }
+        }
+    }
+
+    /** Gives [block] a check that native DOUBLE/FLOAT values and their VARCHAR casts match ours exactly. */
+    private fun withNativeScalarCheck(block: (verify: (Double, Float) -> Unit) -> Unit) {
         DriverManager.getConnection("jdbc:duckdb:").use { c ->
             requirePinnedCore(c)
-            c.prepareStatement(("SELECT ?::DOUBLE,?::FLOAT,CAST(?::DOUBLE AS VARCHAR),CAST(?::FLOAT AS " + "VARCHAR)"))
-                .use { p ->
-                    fun verify(d: Double, f: Float) {
-                        p.setDouble(1, d)
-                        p.setFloat(2, f)
-                        p.setDouble(3, d)
-                        p.setFloat(4, f)
-                        p.executeQuery().use { rows ->
-                            assertThat(rows.next()).isTrue()
-                            if (d.isNaN()) assertThat(rows.getDouble(1)).isNaN()
-                            else assertThat(rows.getDouble(1).toRawBits()).isEqualTo(d.toRawBits())
-                            if (f.isNaN()) assertThat(rows.getFloat(2)).isNaN()
-                            else assertThat(rows.getFloat(2).toRawBits()).isEqualTo(f.toRawBits())
-                            assertThat(DuckDbText.double(d))
-                                .`as`("DOUBLE bits=${d.toRawBits().toString(16)}")
-                                .isEqualTo(rows.getString(3))
-                            assertThat(DuckDbText.float(f))
-                                .`as`("FLOAT bits=${f.toRawBits().toString(16)}")
-                                .isEqualTo(rows.getString(4))
-                            assertThat(rows.next()).isFalse()
-                        }
-                    }
-                    for (d in
-                        listOf(
-                            1e23,
-                            Math.nextDown(1e23),
-                            Math.nextUp(1e23),
-                            0.0,
-                            -0.0,
-                            1e-4,
-                            1e16,
-                            Math.nextDown(1e-4),
-                            Math.nextUp(1e-4),
-                            Math.nextDown(1e16),
-                            Math.nextUp(1e16),
-                            java.lang.Double.MIN_NORMAL,
-                            Double.MAX_VALUE,
-                            Double.NaN,
-                            Double.POSITIVE_INFINITY,
-                            Double.NEGATIVE_INFINITY,
-                        )) {
-                        verify(d, java.lang.Float.MIN_NORMAL)
-                    }
-                    for (f in
-                        listOf(
-                            0.0f,
-                            -0.0f,
-                            java.lang.Float.MIN_NORMAL,
-                            Math.nextDown(java.lang.Float.MIN_NORMAL),
-                            Math.nextUp(java.lang.Float.MIN_NORMAL),
-                            Float.MAX_VALUE,
-                            -Float.MAX_VALUE,
-                            1e-4f,
-                            1e16f,
-                            Float.NaN,
-                            Float.POSITIVE_INFINITY,
-                            Float.NEGATIVE_INFINITY,
-                            Float.fromBits(0xca762bff.toInt()),
-                        )) verify(1e23, f)
-                    for (bits in 1L..256L) {
-                        verify(Double.fromBits(bits), Float.fromBits(bits.toInt()))
-                        verify(-Double.fromBits(bits), -Float.fromBits(bits.toInt()))
-                    }
-                    val random = Random(0x15f10a7L)
-                    repeat(2048) { verify(Double.fromBits(random.nextLong()), Float.fromBits(random.nextInt())) }
-                }
+            c.prepareStatement("SELECT ?::DOUBLE,?::FLOAT,CAST(?::DOUBLE AS VARCHAR),CAST(?::FLOAT AS VARCHAR)")
+                .use { p -> block { d, f -> verifyNativeScalars(p, d, f) } }
+        }
+    }
+
+    private fun verifyNativeScalars(p: PreparedStatement, d: Double, f: Float) {
+        p.setDouble(1, d)
+        p.setFloat(2, f)
+        p.setDouble(3, d)
+        p.setFloat(4, f)
+        p.executeQuery().use { rows ->
+            assertThat(rows.next()).isTrue()
+            if (d.isNaN()) assertThat(rows.getDouble(1)).isNaN()
+            else assertThat(rows.getDouble(1).toRawBits()).isEqualTo(d.toRawBits())
+            if (f.isNaN()) assertThat(rows.getFloat(2)).isNaN()
+            else assertThat(rows.getFloat(2).toRawBits()).isEqualTo(f.toRawBits())
+            assertThat(DuckDbText.double(d))
+                .`as`("DOUBLE bits=${d.toRawBits().toString(16)}")
+                .isEqualTo(rows.getString(3))
+            assertThat(DuckDbText.float(f))
+                .`as`("FLOAT bits=${f.toRawBits().toString(16)}")
+                .isEqualTo(rows.getString(4))
+            assertThat(rows.next()).isFalse()
         }
     }
 

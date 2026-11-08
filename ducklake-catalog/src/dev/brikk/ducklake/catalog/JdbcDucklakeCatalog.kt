@@ -2908,37 +2908,30 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
 
         private fun isDuplicateKeyViolation(exception: SQLException): Boolean {
             val sqlState = exception.sqlState
-            if ("23505" == sqlState) {
-                // PostgreSQL unique_violation.
-                return true
+            return when {
+                "23505" == sqlState -> true // PostgreSQL unique_violation.
+                exception.errorCode == 19 -> true // SQLite SQLITE_CONSTRAINT.
+                // MySQL/MariaDB duplicate entry. SQLState 23000 is the generic integrity-constraint
+                // class (too broad on its own), so pair it with vendor error code 1062 (ER_DUP_ENTRY).
+                // The optimistic-concurrency retry depends on it: a PK collision on ducklake_snapshot
+                // must be recognized as a retryable conflict, not a raw failure.
+                "23000" == sqlState && exception.errorCode == 1062 -> true
+                else -> isDuplicateKeyMessage(exception.message?.lowercase(Locale.ENGLISH).orEmpty())
             }
+        }
 
-            if (exception.errorCode == 19) {
-                // SQLite SQLITE_CONSTRAINT.
-                return true
-            }
-
-            // MySQL/MariaDB duplicate entry. SQLState 23000 is the generic integrity-constraint
-            // class (too broad on its own), so pair it with vendor error code 1062 (ER_DUP_ENTRY).
-            // The optimistic-concurrency retry depends on it: a PK collision on ducklake_snapshot
-            // must be recognized as a retryable conflict, not a raw failure.
-            if ("23000" == sqlState && exception.errorCode == 1062) {
-                return true
-            }
-
-            // DuckDB JDBC reports SQLState null / errorCode 0, so only the message identifies it:
-            //   same connection:   Constraint Error: Duplicate key "snapshot_id: 7" violates primary key
-            //                      constraint.
-            //   concurrent commit: TransactionContext Error: Failed to commit: PRIMARY KEY or UNIQUE
-            //                      constraint violation: duplicate key "7"
-            val message = exception.message?.lowercase(Locale.ENGLISH) ?: return false
-            return message.contains("duplicate key value violates unique constraint") || // PostgreSQL
+        // DuckDB JDBC reports SQLState null / errorCode 0, so only the message identifies it:
+        //   same connection:   Constraint Error: Duplicate key "snapshot_id: 7" violates primary key
+        //                      constraint.
+        //   concurrent commit: TransactionContext Error: Failed to commit: PRIMARY KEY or UNIQUE
+        //                      constraint violation: duplicate key "7"
+        private fun isDuplicateKeyMessage(message: String): Boolean =
+            message.contains("duplicate key value violates unique constraint") || // PostgreSQL
                 message.contains("unique constraint failed") || // SQLite
                 message.contains("duplicate entry") || // MySQL
                 message.contains("violates primary key constraint") || // DuckDB
                 message.contains("violates unique constraint") || // DuckDB
                 message.contains("primary key or unique constraint violation") // DuckDB commit
-        }
 
         // Read every existing column so a new file with an omitted statistics row invalidates it.
         private fun loadExistingColumnStats(

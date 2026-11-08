@@ -3,6 +3,8 @@
   <ManuallySuppressedIssues/>
   <CurrentIssues>
     <ID>CyclomaticComplexMethod:InterveningChanges.kt:InterveningChanges.Companion$private fun applyEntry</ID>
+    <ID>CognitiveComplexMethod:JdbcDucklakeCatalog.kt:JdbcDucklakeCatalog$private fun applyInsertFragments</ID>
+    <ID>CognitiveComplexMethod:JdbcDucklakeCatalog.kt:JdbcDucklakeCatalog$private fun attemptWriteTransaction</ID>
     <ID>CyclomaticComplexMethod:JdbcDucklakeCatalog.kt:JdbcDucklakeCatalog$private fun applyInsertFragments</ID>
     <ID>LargeClass:JdbcDucklakeCatalog.kt:JdbcDucklakeCatalog : DucklakeCatalog</ID>
     <ID>LongMethod:JdbcDucklakeCatalog.kt:JdbcDucklakeCatalog$private fun applyInsertFragments</ID>

@@ -328,12 +328,16 @@ object SltParser {
         }
 
         /** Null when the directive is malformed (upstream `parser.Fail`). */
-        private fun loopValues(tokens: List<String>, line: Int): List<String>? {
-            if (tokens[0] == "foreach") {
-                if (tokens.size < 3) return null
-                val remaining = minOf(SltLimits.MAX_LOOP_VALUES, (SltLimits.MAX_TOTAL_LOOP_VALUES - valueCount).toInt())
-                return SltForeachTokens.expand(tokens.drop(2), remaining, line).also { valueCount += it.size }
-            }
+        private fun loopValues(tokens: List<String>, line: Int): List<String>? =
+            if (tokens[0] == "foreach") foreachValues(tokens, line) else rangeValues(tokens, line)
+
+        private fun foreachValues(tokens: List<String>, line: Int): List<String>? {
+            if (tokens.size < 3) return null
+            val remaining = minOf(SltLimits.MAX_LOOP_VALUES, (SltLimits.MAX_TOTAL_LOOP_VALUES - valueCount).toInt())
+            return SltForeachTokens.expand(tokens.drop(2), remaining, line).also { valueCount += it.size }
+        }
+
+        private fun rangeValues(tokens: List<String>, line: Int): List<String>? {
             if (tokens.size != 4) return null
             val lo = tokens[2].toLongOrNull() ?: return null
             val hi = tokens[3].toLongOrNull() ?: return null

@@ -22,7 +22,9 @@ import org.jooq.tools.jdbc.MockResult
 import org.junit.jupiter.api.Test
 import java.time.LocalDate
 import java.math.BigInteger
+import java.sql.Connection
 import java.sql.DriverManager
+import java.sql.ResultSet
 
 class TestSpec11PostgresEvolutionValues {
     private fun column(id: Long, name: String, type: String, parent: Long? = null, default: String? = null) =
@@ -203,59 +205,72 @@ class TestSpec11PostgresEvolutionValues {
     }
 
     @Test
-    @Suppress("NestedBlockDepth")
     fun floatingCastOrderMatchesPinnedNativeAtWideIntegerAndDecimalRoundingBoundaries() {
         Spec11DuckDbBackendFixture.requirePinnedJdbc()
+        DriverManager.getConnection("jdbc:duckdb:").use { c ->
+            for ((sqlType, source, values) in floatingCastCases()) for (single in listOf(true, false)) {
+                assertFloatingCastsMatchNative(c, sqlType, source, values, single)
+            }
+        }
+    }
+
+    /** Native SQL type, DuckLake source type and the values cast from it. */
+    private fun floatingCastCases(): List<Triple<String, String, List<String>>> {
         val midpoint = BigInteger.ONE.shiftLeft(120) + BigInteger.ONE.shiftLeft(96)
         val wide = (-2L..2L).map { (midpoint + BigInteger.valueOf(it)).toString() }
-        val cases =
-            listOf(
-                Triple(
-                    "HUGEINT",
-                    "int128",
-                    wide + wide.map { "-$it" } + listOf("-9007199254740993", "9007199254740993"),
+        return listOf(
+            Triple(
+                "HUGEINT",
+                "int128",
+                wide + wide.map { "-$it" } + listOf("-9007199254740993", "9007199254740993"),
+            ),
+            Triple("UHUGEINT", "uint128", wide),
+            Triple("BIGINT", "int64", listOf("16777217", "9007199254740993", "-9007199254740993")),
+            Triple("DECIMAL(9,2)", "decimal(9,2)", listOf("0.10", "-0.10", "9999999.99", "-9999999.99")),
+            Triple(
+                "DECIMAL(18,6)",
+                "decimal(18,6)",
+                listOf("99999999999.999999", "-99999999999.999999", "123456789.123456"),
+            ),
+            Triple("DECIMAL(38,0)", "decimal(38,0)", wide + wide.map { "-$it" }),
+            Triple(
+                "DECIMAL(38,10)",
+                "decimal(38,10)",
+                listOf(
+                    "9999999999999999999999999999.9999999999",
+                    "-9999999999999999999999999999.9999999999",
+                    "9007199254740993.1234567890",
                 ),
-                Triple("UHUGEINT", "uint128", wide),
-                Triple("BIGINT", "int64", listOf("16777217", "9007199254740993", "-9007199254740993")),
-                Triple("DECIMAL(9,2)", "decimal(9,2)", listOf("0.10", "-0.10", "9999999.99", "-9999999.99")),
-                Triple(
-                    "DECIMAL(18,6)",
-                    "decimal(18,6)",
-                    listOf("99999999999.999999", "-99999999999.999999", "123456789.123456"),
-                ),
-                Triple("DECIMAL(38,0)", "decimal(38,0)", wide + wide.map { "-$it" }),
-                Triple(
-                    "DECIMAL(38,10)",
-                    "decimal(38,10)",
-                    listOf(
-                        "9999999999999999999999999999.9999999999",
-                        "-9999999999999999999999999999.9999999999",
-                        "9007199254740993.1234567890",
-                    ),
-                ),
-            )
-        DriverManager.getConnection("jdbc:duckdb:").use { c ->
-            for ((sqlType, source, values) in cases) for (single in listOf(true, false)) {
-                c.prepareStatement("SELECT CAST(CAST(? AS $sqlType) AS ${if (single) "FLOAT" else "DOUBLE"})").use {
-                    statement ->
-                    for (text in values) {
-                        statement.setString(1, text)
-                        val value = Spec11InlineValues.decode(text, InlinedTypeNode(source, "v")) as Number
-                        val converted = Spec11PostgresNumericCasts.floating(value, source, single)
-                        statement.executeQuery().use { result ->
-                            check(result.next())
-                            if (single)
-                                assertThat(converted.toFloat().toRawBits())
-                                    .`as`("$source $text to FLOAT")
-                                    .isEqualTo(result.getFloat(1).toRawBits())
-                            else
-                                assertThat(converted.toDouble().toRawBits())
-                                    .`as`("$source $text to DOUBLE")
-                                    .isEqualTo(result.getDouble(1).toRawBits())
-                        }
-                    }
+            ),
+        )
+    }
+
+    private fun assertFloatingCastsMatchNative(
+        c: Connection,
+        sqlType: String,
+        source: String,
+        values: List<String>,
+        single: Boolean,
+    ) {
+        val target = if (single) "FLOAT" else "DOUBLE"
+        c.prepareStatement("SELECT CAST(CAST(? AS $sqlType) AS $target)").use { statement ->
+            for (text in values) {
+                statement.setString(1, text)
+                val value = Spec11InlineValues.decode(text, InlinedTypeNode(source, "v")) as Number
+                val converted = Spec11PostgresNumericCasts.floating(value, source, single)
+                statement.executeQuery().use { result ->
+                    check(result.next())
+                    assertSameFloatingBits(converted, result, single, "$source $text to $target")
                 }
             }
+        }
+    }
+
+    private fun assertSameFloatingBits(converted: Number, result: ResultSet, single: Boolean, description: String) {
+        if (single) {
+            assertThat(converted.toFloat().toRawBits()).`as`(description).isEqualTo(result.getFloat(1).toRawBits())
+        } else {
+            assertThat(converted.toDouble().toRawBits()).`as`(description).isEqualTo(result.getDouble(1).toRawBits())
         }
     }
 }

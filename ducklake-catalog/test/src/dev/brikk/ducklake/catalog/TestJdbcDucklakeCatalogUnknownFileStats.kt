@@ -198,26 +198,41 @@ class TestJdbcDucklakeCatalogUnknownFileStats {
     private fun assertUnknownContributions(missingRow: Boolean, unknownCounts: Boolean = false) {
         for (unknownFirst in listOf(false, true)) {
             for (sameBatch in listOf(false, true)) {
-                val cols = newTable()
-                val c = catalog!!
-                val known = actualFragment(cols, "known.parquet", 1, knownX(cols, 1))
-                val unknownStats = if (missingRow) null else knownX(cols, 100).copy(
-                    minValue = null, maxValue = null,
-                    valueCount = if (unknownCounts) null else 1L, nullCount = if (unknownCounts) null else 0L,
-                )
-                val unknown = actualFragment(cols, "unknown.parquet", 100, unknownStats)
-                val fragments = if (unknownFirst) listOf(unknown, known) else listOf(known, unknown)
-                if (sameBatch) c.commitInsert(cols.tableId, fragments)
-                else fragments.forEach { c.commitInsert(cols.tableId, listOf(it)) }
-                assertUnknownX(cols, listOf(1L, 100L), missingRow || unknownCounts)
-
-                c.commitInsert(cols.tableId, listOf(actualFragment(cols, "later.parquet", 2, knownX(cols, 2))))
-                assertUnknownX(cols, listOf(1L, 2L, 100L), missingRow || unknownCounts)
-                c.analyzeTable(cols.tableId)
-                assertUnknownX(cols, listOf(1L, 2L, 100L), missingRow || unknownCounts)
+                assertUnknownContribution(missingRow, unknownCounts, unknownFirst, sameBatch)
             }
         }
     }
+
+    /** x stays unknown after the known/unknown pair, after a later known file, and after ANALYZE. */
+    private fun assertUnknownContribution(
+        missingRow: Boolean,
+        unknownCounts: Boolean,
+        unknownFirst: Boolean,
+        sameBatch: Boolean,
+    ) {
+        val cols = newTable()
+        val c = catalog!!
+        val known = actualFragment(cols, "known.parquet", 1, knownX(cols, 1))
+        val unknown = actualFragment(cols, "unknown.parquet", 100, unknownX(cols, missingRow, unknownCounts))
+        val fragments = if (unknownFirst) listOf(unknown, known) else listOf(known, unknown)
+        if (sameBatch) c.commitInsert(cols.tableId, fragments)
+        else fragments.forEach { c.commitInsert(cols.tableId, listOf(it)) }
+        val countsUnknown = missingRow || unknownCounts
+        assertUnknownX(cols, listOf(1L, 100L), countsUnknown)
+
+        c.commitInsert(cols.tableId, listOf(actualFragment(cols, "later.parquet", 2, knownX(cols, 2))))
+        assertUnknownX(cols, listOf(1L, 2L, 100L), countsUnknown)
+        c.analyzeTable(cols.tableId)
+        assertUnknownX(cols, listOf(1L, 2L, 100L), countsUnknown)
+    }
+
+    /** Statistics for x = 100 without bounds, without counts too when [unknownCounts], or no row at all. */
+    private fun unknownX(cols: Cols, missingRow: Boolean, unknownCounts: Boolean): DucklakeFileColumnStats? =
+        if (missingRow) null
+        else knownX(cols, 100).copy(
+            minValue = null, maxValue = null,
+            valueCount = if (unknownCounts) null else 1L, nullCount = if (unknownCounts) null else 0L,
+        )
 
     @Test
     fun aFileWithNoStatisticsRowsStillParticipatesInCoverage() {

@@ -6,6 +6,7 @@ import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
+import java.sql.Connection
 import java.sql.SQLException
 import java.sql.Statement
 
@@ -60,38 +61,55 @@ internal class TestQuackTriggeredCounts {
     }
 
     @Test
-    fun triggeredPreparedUpdateDeleteAndZeroMatchCountsStayDistinctFromAuditRows() {
+    fun triggeredPreparedUpdateAndZeroMatchCountsStayDistinctFromAuditRows() {
         peer.connection().use { c ->
             c.createStatement().use { s ->
-                for (operation in listOf("UPDATE", "DELETE")) {
-                    val target = "${operation.lowercase()}_target"
-                    val audit = "${target}_audit"
-                    s.execute("CREATE TABLE $target(id INTEGER,v INTEGER)")
-                    s.execute("CREATE TABLE $audit(id INTEGER)")
-                    s.executeUpdate("INSERT INTO $target VALUES(1,10),(2,20),(3,30)")
-                    s.execute(
-                        ("CREATE TRIGGER ${target}_after AFTER $operation ON $target REFERENCING " +
-                            "OLD TABLE AS old_rows ") + "FOR EACH STATEMENT INSERT INTO $audit SELECT id FROM old_rows"
-                    )
-                    val sql =
-                        if (operation == "UPDATE") "UPDATE $target SET v=v+1 WHERE id<=?"
-                        else "DELETE FROM $target WHERE id<=?"
-                    c.prepareStatement(sql).use { p ->
-                        p.setInt(1, 2)
-                        assertThat(p.execute()).isFalse()
-                        assertThat(p.updateCount).isEqualTo(2)
-                        assertThat(p.resultSet).isNull()
-                        p.setInt(1, 0)
-                        assertThat(p.executeUpdate()).isZero()
-                        p.setInt(1, if (operation == "UPDATE") 1 else 3)
-                        assertThat(p.executeUpdate()).isEqualTo(1)
-                    }
-                    assertThat(scalar(s, "SELECT count(*) FROM $audit")).isEqualTo(3)
-                    assertThat(scalar(s, "SELECT sum(id) FROM $audit")).isEqualTo(if (operation == "UPDATE") 4 else 6)
-                    assertThat(scalar(s, "SELECT count(*) FROM $target")).isEqualTo(if (operation == "UPDATE") 3 else 0)
-                    if (operation == "UPDATE") assertThat(scalar(s, "SELECT sum(v) FROM $target")).isEqualTo(63)
-                }
+                createStatementAuditedTarget(s, "UPDATE", "update_target")
+                assertPreparedCountsExcludeAuditRows(c, "UPDATE update_target SET v=v+1 WHERE id<=?", finalBound = 1)
+                assertThat(scalar(s, "SELECT count(*) FROM update_target_audit")).isEqualTo(3)
+                assertThat(scalar(s, "SELECT sum(id) FROM update_target_audit")).isEqualTo(4)
+                assertThat(scalar(s, "SELECT count(*) FROM update_target")).isEqualTo(3)
+                assertThat(scalar(s, "SELECT sum(v) FROM update_target")).isEqualTo(63)
             }
+        }
+    }
+
+    @Test
+    fun triggeredPreparedDeleteAndZeroMatchCountsStayDistinctFromAuditRows() {
+        peer.connection().use { c ->
+            c.createStatement().use { s ->
+                createStatementAuditedTarget(s, "DELETE", "delete_target")
+                assertPreparedCountsExcludeAuditRows(c, "DELETE FROM delete_target WHERE id<=?", finalBound = 3)
+                assertThat(scalar(s, "SELECT count(*) FROM delete_target_audit")).isEqualTo(3)
+                assertThat(scalar(s, "SELECT sum(id) FROM delete_target_audit")).isEqualTo(6)
+                assertThat(scalar(s, "SELECT count(*) FROM delete_target")).isEqualTo(0)
+            }
+        }
+    }
+
+    /** Rows (1,10),(2,20),(3,30) and a statement trigger copying each [operation]'s old ids to `<target>_audit`. */
+    private fun createStatementAuditedTarget(s: Statement, operation: String, target: String) {
+        val audit = "${target}_audit"
+        s.execute("CREATE TABLE $target(id INTEGER,v INTEGER)")
+        s.execute("CREATE TABLE $audit(id INTEGER)")
+        s.executeUpdate("INSERT INTO $target VALUES(1,10),(2,20),(3,30)")
+        s.execute(
+            ("CREATE TRIGGER ${target}_after AFTER $operation ON $target REFERENCING " +
+                "OLD TABLE AS old_rows ") + "FOR EACH STATEMENT INSERT INTO $audit SELECT id FROM old_rows"
+        )
+    }
+
+    /** Matches ids <= 2, then none, then the one row [finalBound] adds: each count is target rows only. */
+    private fun assertPreparedCountsExcludeAuditRows(c: Connection, sql: String, finalBound: Int) {
+        c.prepareStatement(sql).use { p ->
+            p.setInt(1, 2)
+            assertThat(p.execute()).isFalse()
+            assertThat(p.updateCount).isEqualTo(2)
+            assertThat(p.resultSet).isNull()
+            p.setInt(1, 0)
+            assertThat(p.executeUpdate()).isZero()
+            p.setInt(1, finalBound)
+            assertThat(p.executeUpdate()).isEqualTo(1)
         }
     }
 

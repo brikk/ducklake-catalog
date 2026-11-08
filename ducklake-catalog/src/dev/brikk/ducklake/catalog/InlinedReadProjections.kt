@@ -57,31 +57,38 @@ internal class InlinedReadProjections(
         readProjections: Map<Long, Spec11InlineProjection.Projection>,
     ): Projection {
         val sourceColumnsById = allSourceColumns.filter { it.parentColumn == null }.associateBy { it.columnId }
-        val fields = ArrayList<Field<*>>(columnIds.size)
-        val types = ArrayList<InlinedTypeNode?>(columnIds.size)
-        val transforms = ArrayList<((Any?, Boolean) -> Any?)?>(columnIds.size)
-        for (index in columnIds.indices) {
-            val alias = "c$index"
-            val evolved = readProjections[columnIds[index]]
-            transforms.add(evolved?.transform)
-            val sourceColumn = sourceColumnsById[columnIds[index]]
-            if (evolved != null) {
-                fields.add(evolved.field.`as`(alias))
-                types.add(if (decode || evolved.losslessText) evolved.type else null)
-            }
-            else if (sourceColumn == null) {
-                fields.add(DSL.inline(null as Any?).`as`(alias))
-                types.add(null)
-            }
-            else {
-                val node = if (decode) InlinedValues.typeTree(sourceColumn, allSourceColumns) else null
-                var field: Field<*> = DSL.field(DSL.quotedName(sourceColumn.columnName))
-                if (decode && node != null) field = textCastIfNeeded(field, node.type)
-                fields.add(field.`as`(alias))
-                types.add(node)
-            }
+        val columnReads = columnIds.map { id ->
+            columnRead(readProjections[id], sourceColumnsById[id], allSourceColumns, decode)
         }
-        return Projection(fields, types, transforms)
+        return Projection(
+            columnReads.mapIndexed { index, read -> read.field.`as`("c$index") },
+            columnReads.map { it.type },
+            columnIds.map { readProjections[it]?.transform },
+        )
+    }
+
+    private class ColumnRead(val field: Field<*>, val type: InlinedTypeNode?)
+
+    private fun columnRead(
+        evolved: Spec11InlineProjection.Projection?,
+        sourceColumn: DucklakeColumn?,
+        allSourceColumns: List<DucklakeColumn>,
+        decode: Boolean,
+    ): ColumnRead = when {
+        evolved != null -> ColumnRead(evolved.field, if (decode || evolved.losslessText) evolved.type else null)
+        sourceColumn == null -> ColumnRead(DSL.inline(null as Any?), null)
+        else -> sourceColumnRead(sourceColumn, allSourceColumns, decode)
+    }
+
+    private fun sourceColumnRead(
+        sourceColumn: DucklakeColumn,
+        allSourceColumns: List<DucklakeColumn>,
+        decode: Boolean,
+    ): ColumnRead {
+        val field = DSL.field(DSL.quotedName(sourceColumn.columnName))
+        if (!decode) return ColumnRead(field, null)
+        val node = InlinedValues.typeTree(sourceColumn, allSourceColumns)
+        return ColumnRead(textCastIfNeeded(field, node.type), node)
     }
 
     private fun textCastIfNeeded(field: Field<*>, type: String): Field<*> {

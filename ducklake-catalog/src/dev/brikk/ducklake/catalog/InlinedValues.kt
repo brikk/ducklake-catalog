@@ -125,33 +125,59 @@ object InlinedValues {
         }
     }
 
-    @Suppress("CyclomaticComplexMethod")
     private fun decodeNonNull(raw: Any, type: InlinedTypeNode, strict: Boolean = false): Any {
         val t = type.type
-        if (strict && t == "null") throw DucklakeCatalogCorruptionException("Non-NULL value in logical NULL storage")
-        if (strict && raw is String && t in DucklakeTypeNames.ZONED_TYPES) {
-            val nonfinite = raw.trim().lowercase(Locale.ROOT) in INFINITIES
-            require(nonfinite || InlinedTemporalValues.hasExplicitOffset(raw)) { "missing explicit temporal offset" }
-        }
+        if (strict) requireStrictStorage(raw, t)
         return when {
             t == "boolean" -> toBoolean(raw)
             t in INTEGER_RANGES -> integer(raw, t)
-            t == "float32" -> toDouble(raw).toFloat().also { requireFloatTextInRange(raw, it.isInfinite(), strict) }
-            t == "float64" -> toDouble(raw).also { requireFloatTextInRange(raw, it.isInfinite(), strict) }
-            t.startsWith("decimal") -> if (raw is BigDecimal) raw else BigDecimal(text(raw))
-            t == "varchar" || t == "json" -> if (strict && raw is ByteArray) strictUtf8(raw) else text(raw)
+            t == "float32" -> toFloat32(raw, strict)
+            t == "float64" -> toFloat64(raw, strict)
+            t.startsWith("decimal") -> toBigDecimal(raw)
+            t in TEXT_TYPES -> toText(raw, strict)
             t == "blob" -> toBytes(raw)
-            t == "uuid" -> if (raw is UUID) raw else UUID.fromString(text(raw))
-            t == "date" -> toLocalDate(raw)
-            t == "time" || t == "time_ns" -> toLocalTime(raw)
-            t == "timetz" -> toOffsetTime(raw)
-            t in DucklakeTypeNames.ZONED_TIMESTAMP_UNITS -> toOffsetDateTime(raw)
-            t.startsWith("timestamp") -> toLocalDateTime(raw)
-            t == "interval" -> toInterval(raw)
+            t == "uuid" -> toUuid(raw)
+            isTemporal(t) -> decodeTemporal(raw, t)
             DucklakeTypeNames.isNested(t) -> decodeNested(raw, type, strict)
             else -> raw // unknown / unsupported type: pass through untouched
         }
     }
+
+    private fun requireStrictStorage(raw: Any, t: String) {
+        if (t == "null") throw DucklakeCatalogCorruptionException("Non-NULL value in logical NULL storage")
+        if (raw is String && t in DucklakeTypeNames.ZONED_TYPES) {
+            val nonfinite = raw.trim().lowercase(Locale.ROOT) in INFINITIES
+            require(nonfinite || InlinedTemporalValues.hasExplicitOffset(raw)) { "missing explicit temporal offset" }
+        }
+    }
+
+    private fun isTemporal(t: String): Boolean =
+        t in DucklakeTypeNames.TEMPORAL_TYPES || t == "interval" || t.startsWith("timestamp")
+
+    private fun decodeTemporal(raw: Any, t: String): Any =
+        when {
+            t == "date" -> toLocalDate(raw)
+            t == "time" || t == "time_ns" -> toLocalTime(raw)
+            t == "timetz" -> toOffsetTime(raw)
+            t in DucklakeTypeNames.ZONED_TIMESTAMP_UNITS -> toOffsetDateTime(raw)
+            t == "interval" -> toInterval(raw)
+            else -> toLocalDateTime(raw)
+        }
+
+    private val TEXT_TYPES = setOf("varchar", "json")
+
+    private fun toFloat32(raw: Any, strict: Boolean): Float =
+        toDouble(raw).toFloat().also { requireFloatTextInRange(raw, it.isInfinite(), strict) }
+
+    private fun toFloat64(raw: Any, strict: Boolean): Double =
+        toDouble(raw).also { requireFloatTextInRange(raw, it.isInfinite(), strict) }
+
+    private fun toBigDecimal(raw: Any): BigDecimal = raw as? BigDecimal ?: BigDecimal(text(raw))
+
+    private fun toUuid(raw: Any): UUID = raw as? UUID ?: UUID.fromString(text(raw))
+
+    private fun toText(raw: Any, strict: Boolean): String =
+        if (strict && raw is ByteArray) strictUtf8(raw) else text(raw)
 
     private fun strictUtf8(raw: ByteArray): String = try {
         Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(raw)).toString()

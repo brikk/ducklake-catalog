@@ -90,24 +90,31 @@ internal class ExpiredObjectCollector(
     fun deadTables(): Boolean {
         var after = -1L
         while (true) {
-            val page = inMaintenanceTransaction("find expired tables") { ctx ->
-                if (onlyTable == null) expired(ctx).findDeadTableIds(after, GC_PAGE)
-                else expired(ctx).findDeadTableIds(onlyTable - 1, 1).filter { it == onlyTable && it > after }
-            }
+            val page = deadTablePage(after)
             if (page.isEmpty()) return true
-            for (tableId in page) {
-                if (!tableFiles(tableId)) return false
-                val inlined = inPage("expire table metadata") { ctx ->
-                    val expired = expired(ctx)
-                    // Re-check inside the transaction that deletes the metadata.
-                    if (expired.findDeadTableIds(tableId - 1, 1) != listOf(tableId)) return@inPage emptyList()
-                    expired.deadInlinedTableNames(listOf(tableId))
-                        .also { expired.deleteDeadTableMetadata(listOf(tableId)) }
-                }
-                transactions.autocommit { ctx -> expired(ctx).dropDeadInlinedTables(inlined) }
-            }
+            if (!page.all(::expireTable)) return false
             after = page.last()
         }
+    }
+
+    private fun deadTablePage(after: Long): List<Long> =
+        inMaintenanceTransaction("find expired tables") { ctx ->
+            if (onlyTable == null) expired(ctx).findDeadTableIds(after, GC_PAGE)
+            else expired(ctx).findDeadTableIds(onlyTable - 1, 1).filter { it == onlyTable && it > after }
+        }
+
+    /** False when the file budget runs out before all of the table's files are scheduled. */
+    private fun expireTable(tableId: Long): Boolean {
+        if (!tableFiles(tableId)) return false
+        val inlined = inPage("expire table metadata") { ctx ->
+            val expired = expired(ctx)
+            // Re-check inside the transaction that deletes the metadata.
+            if (expired.findDeadTableIds(tableId - 1, 1) != listOf(tableId)) return@inPage emptyList()
+            expired.deadInlinedTableNames(listOf(tableId))
+                .also { expired.deleteDeadTableMetadata(listOf(tableId)) }
+        }
+        transactions.autocommit { ctx -> expired(ctx).dropDeadInlinedTables(inlined) }
+        return true
     }
 
     private fun tableFiles(tableId: Long): Boolean {

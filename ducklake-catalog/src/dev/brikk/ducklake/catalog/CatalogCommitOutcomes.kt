@@ -32,27 +32,32 @@ internal object CatalogCommitOutcomes {
         }
     }
 
-    private fun isDefiniteRejection(error: Throwable): Boolean {
+    private fun isDefiniteRejection(error: Throwable): Boolean =
+        firstSqlException(error)?.let(::isDefiniteSqlRejection) ?: false
+
+    private fun firstSqlException(error: Throwable): SQLException? {
         var current: Throwable? = error
         val seen = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Throwable, Boolean>())
         while (current != null && seen.add(current)) {
-            if (current is SQLException) {
-                val state = current.sqlState
-                // Transport failures/timeouts and statement-completion-unknown MUST NOT be
-                // reclassified from conflict words in their messages (or nested causes).
-                if (state != null && state !in setOf("HY000", "")) {
-                    return state in setOf("40001", "40P01", "23505")
-                }
-                if (current.errorCode == 1213) return true // MySQL deadlock: server rolled back.
-                // Maintained DuckDB/native Quack do not consistently supply SQLState.
-                // Require the backend's explicit SQL error envelope, not a bare "conflict".
-                val message = current.message?.lowercase(Locale.ROOT) ?: return false
-                return (message.contains("transactioncontext error:") &&
-                    (message.contains("conflict") || message.contains("primary key") || message.contains("unique"))) ||
-                    (message.contains("constraint error: duplicate key") && message.contains("primary key"))
-            }
+            if (current is SQLException) return current
             current = current.cause
         }
-        return false
+        return null
+    }
+
+    private fun isDefiniteSqlRejection(error: SQLException): Boolean {
+        val state = error.sqlState
+        val message = error.message?.lowercase(Locale.ROOT).orEmpty()
+        return when {
+            // Transport failures/timeouts and statement-completion-unknown MUST NOT be
+            // reclassified from conflict words in their messages (or nested causes).
+            state != null && state !in setOf("HY000", "") -> state in setOf("40001", "40P01", "23505")
+            error.errorCode == 1213 -> true // MySQL deadlock: server rolled back.
+            // Maintained DuckDB/native Quack do not consistently supply SQLState.
+            // Require the backend's explicit SQL error envelope, not a bare "conflict".
+            else -> (message.contains("transactioncontext error:") &&
+                (message.contains("conflict") || message.contains("primary key") || message.contains("unique"))) ||
+                (message.contains("constraint error: duplicate key") && message.contains("primary key"))
+        }
     }
 }

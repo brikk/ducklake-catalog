@@ -256,14 +256,20 @@ object DucklakeStatTypes {
                 max = validMax
                 return
             }
-            val currentMin = min
-            val currentMax = max
-            min = if (currentMin != null && validMin != null) {
-                compareOrNull(currentMin, validMin, canonicalType)?.let { if (it > 0) validMin else currentMin }
-            } else null
-            max = if (currentMax != null && validMax != null) {
-                compareOrNull(currentMax, validMax, canonicalType)?.let { if (it < 0) validMax else currentMax }
-            } else null
+            min = lowerOf(min, validMin)
+            max = upperOf(max, validMax)
+        }
+
+        /** Unknown (null) when either bound is unknown or the two cannot be compared. */
+        private fun lowerOf(current: String?, candidate: String?): String? {
+            if (current == null || candidate == null) return null
+            return compareOrNull(current, candidate, canonicalType)?.let { if (it > 0) candidate else current }
+        }
+
+        /** Unknown (null) when either bound is unknown or the two cannot be compared. */
+        private fun upperOf(current: String?, candidate: String?): String? {
+            if (current == null || candidate == null) return null
+            return compareOrNull(current, candidate, canonicalType)?.let { if (it < 0) candidate else current }
         }
     }
 
