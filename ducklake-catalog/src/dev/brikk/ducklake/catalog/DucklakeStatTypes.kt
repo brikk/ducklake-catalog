@@ -55,9 +55,6 @@ object DucklakeStatTypes {
     /** How stored min/max text of a column type must be compared. */
     enum class ComparisonClass { NUMERIC, TEMPORAL, BOOLEAN, TEXT, UNCOMPARABLE }
 
-    /** `timestamp_us` and `timestamptz_ns` stats are not compared as values, so they never drive pruning. */
-    private val TEMPORAL_TYPES = DucklakeTypeNames.TEMPORAL_TYPES - setOf("timestamp_us", "timestamptz_ns")
-
     fun comparisonClass(canonicalType: String?): ComparisonClass {
         if (canonicalType == null) {
             return ComparisonClass.UNCOMPARABLE
@@ -65,7 +62,7 @@ object DucklakeStatTypes {
         val t = normalize(canonicalType)
         return when {
             isNumericType(t) -> ComparisonClass.NUMERIC
-            t in TEMPORAL_TYPES -> ComparisonClass.TEMPORAL
+            t in DucklakeTypeNames.TEMPORAL_TYPES -> ComparisonClass.TEMPORAL
             t == "boolean" -> ComparisonClass.BOOLEAN
             t == "varchar" || t == "uuid" || t == "json" -> ComparisonClass.TEXT
             else -> ComparisonClass.UNCOMPARABLE // blob, interval, struct/list/map, variant, unknown, ""

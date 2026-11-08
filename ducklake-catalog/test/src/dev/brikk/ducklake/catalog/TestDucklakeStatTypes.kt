@@ -149,6 +149,18 @@ internal class TestDucklakeStatTypes {
     }
 
     @Test
+    fun everyTimestampPrecisionComparesAsAValue() {
+        // Upstream maps timestamp_us to the same TIMESTAMP type as timestamp, so its stats prune too.
+        for (type in DucklakeTypeNames.TEMPORAL_TYPES) {
+            assertThat(DucklakeStatTypes.comparisonClass(type)).`as`(type)
+                    .isEqualTo(DucklakeStatTypes.ComparisonClass.TEMPORAL)
+        }
+        assertThat(DucklakeStatTypes.compare("2024-01-01 12:00:00", "2024-01-01T09:00:00", "timestamp_us")).isPositive()
+        val nanos = "2024-01-01 12:00:00.123456789"
+        assertThat(DucklakeStatTypes.compare(nanos, "2024-01-01 12:00:00.123456", "timestamp_ns")).isPositive()
+    }
+
+    @Test
     fun blobAndIntervalAreNeverPrunedOrMerged() {
         assertThat(DucklakeStatTypes.comparisonClass("blob")).isEqualTo(DucklakeStatTypes.ComparisonClass.UNCOMPARABLE)
         assertThat(DucklakeStatTypes.parseStat("blob", "\\x00\\xFF")).isNull()
