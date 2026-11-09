@@ -1,6 +1,7 @@
 # Consumer notes for the next release (0.18.0) — trino-ducklake and doris-ducklake
 
-Unreleased. 0.18.0-SNAPSHOT on `main`.
+Unreleased. Trial snapshot for the plugins: `dev.brikk.ducklake:ducklake-catalog:0.18.0-20261109.212506-3`
+(commit `cd4a865`, Central Portal snapshots repo). Not yet adopted by either plugin.
 
 ## Should consider
 
