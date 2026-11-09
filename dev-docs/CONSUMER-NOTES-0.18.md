@@ -5,6 +5,24 @@ from `a4332aa` / snapshot `0.18.0-20261109.223927-4`. Catalog test fixtures, rep
 the same release version. Consumers can adopt 0.18.0 directly; no separate snapshot trial is needed.
 Neither plugin has adopted it yet.
 
+All four final JARs downloaded from Maven Central are byte-identical to that snapshot.
+Existing snapshot validation carries forward; consumers should run their adoption checks
+once against the final release. Exact coordinates and SHA-256s:
+
+```text
+dev.brikk.ducklake:ducklake-catalog:0.18.0
+33a6c410e21d5c54c0d2a7cf24155876b10d97c113f2ead8b1101b4488e47c4b
+
+dev.brikk.ducklake:ducklake-catalog:0.18.0:test-fixtures
+dd8eea0415dfa9a0c7f02ed270e4aa66d87c329d03469579f91c2d5361f0a9bd
+
+dev.brikk.ducklake:ducklake-test-corpus-replay:0.18.0
+72146c7e5c5c10e6a4f828d76e6507e92eacb3f1db21c8d8072375fe67a2577f
+
+dev.brikk.ducklake:slt-format:0.18.0
+d48d254b5b422e44e64b21e90902e53f5fd372f0df9dc2da8633985776c5a3d1
+```
+
 ## Should consider
 
 ### Replay stops at implicit 1.1 requirements in a 1.0-only execution scope

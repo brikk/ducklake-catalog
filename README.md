@@ -21,7 +21,7 @@ Published to **Maven Central** under the `dev.brikk.ducklake` group.
 
 ## Using it as a dependency
 
-Latest release: **0.18.0**
+Latest release: **0.18.0** (`main` is `0.19.0-SNAPSHOT`)
 
 See [user documentation](docs/README.md) for compatibility, producer contracts and
 [release notes](docs/releases/RELEASE-0.18.0.md); 0.18.0 adds timestamp-alias pruning and precise replay format-scope halts, alongside internal code cleanup. 0.17.0 adds O(columns) planning bounds, 0.16.0 supports PgBouncer transaction pooling, and 0.15.x makes snapshot expiry bounded and resumable.
