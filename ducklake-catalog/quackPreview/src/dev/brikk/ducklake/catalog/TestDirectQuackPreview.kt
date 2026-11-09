@@ -452,34 +452,38 @@ class TestDirectQuackPreview {
     }
 
     @Test
-    fun spec11CatalogIsReachableButUnsupportedInlineReadsAndWritesRemainExplicitlyGuarded() {
+    fun defaultReaderRefusesSpec11DataReadsAndWritesWithoutPublishing() {
+        val before = modern.connection().use {
+            PreviewQuackServer.jdbcRows(it, "SELECT max(snapshot_id) FROM ducklake_snapshot")
+                .single().single()!!.toLong()
+        }
+        val tableId = modern.connection().use {
+            PreviewQuackServer.jdbcRows(it,
+                "SELECT table_id FROM ducklake_table WHERE table_name='scalar_seed' AND end_snapshot IS NULL")
+                .single().single()!!.toLong()
+        }
         modern.catalog().use { c ->
             assertThat(c.getSpecVersion()).isEqualTo("1.1")
-            val before = c.currentSnapshotId
-            val table = c.getTable("main", "scalar_seed", before)!!
-            val columns = c.getTableColumns(table.tableId, before)
-            val version =
-                modern.connection().use {
-                    PreviewQuackServer.jdbcRows(
-                            it,
-                            ("SELECT schema_version FROM ducklake_inlined_data_tables WHERE table_id=" +
-                                "${table.tableId}"),
-                        )
-                        .single()
-                        .single()!!
-                        .toLong()
-                }
-            assertThatThrownBy { c.readInlinedDataDecoded(table.tableId, version, before, columns) }
-                .isInstanceOf(DucklakeInvalidOperationException::class.java)
-                .hasMessageContaining("Unknown inlined metadata layout")
+            assertThatThrownBy { c.currentSnapshotId }
+                .isInstanceOf(DucklakeCatalogFormatNotAdmittedException::class.java)
+                .hasMessageContaining("enableFinal11Reads")
+            assertThatThrownBy { c.getTable("main", "scalar_seed", before) }
+                .isInstanceOf(DucklakeCatalogFormatNotAdmittedException::class.java)
+            assertThatThrownBy { c.getTableColumns(tableId, before) }
+                .isInstanceOf(DucklakeCatalogFormatNotAdmittedException::class.java)
             assertThatThrownBy { c.createSchema("must_not_publish") }
                 .isInstanceOf(DucklakeUnsupportedCatalogVersionException::class.java)
-            assertThatThrownBy { c.analyzeTable(table.tableId) }
+            assertThatThrownBy { c.analyzeTable(tableId) }
                 .isInstanceOf(DucklakeUnsupportedCatalogVersionException::class.java)
             assertThatThrownBy { c.expireSnapshots(setOf(1L)) }
                 .isInstanceOf(DucklakeUnsupportedCatalogVersionException::class.java)
-            assertThat(c.currentSnapshotId).isEqualTo(before)
-            assertThat(c.getSchema("must_not_publish", before)).isNull()
+            modern.connection().use {
+                assertThat(PreviewQuackServer.jdbcRows(it, "SELECT max(snapshot_id) FROM ducklake_snapshot"))
+                    .containsExactly(listOf(before.toString()))
+                assertThat(PreviewQuackServer.jdbcRows(it,
+                    "SELECT schema_id FROM ducklake_schema WHERE schema_name='must_not_publish'"))
+                    .isEmpty()
+            }
             assertThat(modern.native("SELECT i FROM lake.scalar_seed ORDER BY i"))
                 .containsExactly(listOf("11"), listOf("22"))
         }
