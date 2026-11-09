@@ -1,8 +1,9 @@
-# Consumer notes for the next release (0.18.0) — trino-ducklake and doris-ducklake
+# Consumer notes for 0.18.0 — trino-ducklake and doris-ducklake
 
-Unreleased. Trial snapshot for the plugins: `dev.brikk.ducklake:ducklake-catalog:0.18.0-20261109.223927-4`
-(commit `a4332aa`, Central Portal snapshots repo). Catalog test fixtures, replay and SLT use
-the same timestamped version. Not yet adopted by either plugin.
+Released as 0.18.0 ([release notes](../docs/releases/RELEASE-0.18.0.md)), using the implementation
+from `a4332aa` / snapshot `0.18.0-20261109.223927-4`. Catalog test fixtures, replay and SLT use
+the same release version. Consumers can adopt 0.18.0 directly; no separate snapshot trial is needed.
+Neither plugin has adopted it yet.
 
 ## Should consider
 
