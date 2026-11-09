@@ -240,6 +240,18 @@ earlier outcomes and failures stand, and the file never counts as ran-to-end. A 
 therefore does not depend on native 1.1 goldens. All defaults keep 0.13 behavior, and every
 0.13.x constructor remains binary-compatible.
 
+With an execution scope of exactly `{DUCKLAKE_1_0}`, an unexpected oracle `SQLException`
+whose first line exactly matches DuckDB's `Invalid Input Error: DuckLake 1.0 does not support
+<feature> - attach with AUTOMATIC_MIGRATION set to TRUE to migrate the catalog to a newer version`
+also halts the file. The refusing statement or query records one skip with reason
+`format-out-of-scope: catalog pinned at DuckLake 1.0; file requires 1.1 feature <feature>`
+and its source line. Remaining records and loop iterations never execute or contribute counts;
+earlier outcomes and measured mirror coverage remain. The file is halted, not a passed 1.0 file.
+A refusal satisfying `statement error` or `statement maybe` still passes and execution continues.
+Unrestricted and 1.1-admitting scopes retain unexpected refusals as failures. Mirror errors,
+SQL-binding callback failures and native refusals without that exact migration suffix are
+not classified this way. Stored-format inspection failures remain failures.
+
 Golden cells retain their raw expected text and may additionally match an exact,
 keyword-expanded version of that same cell. Expansion is lazy, env/keyword-only
 (never loop-bound), and happens after raw layout/shape validation. Expanded text

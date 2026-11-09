@@ -63,6 +63,10 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
      * read global version is outside the scope, the rest of the file is halted (`format-out-of-scope: …`): its
      * remaining SQL never runs, earlier outcomes and failures stand, and the file never counts as ran-to-end.
      * Inspection errors fail the ATTACH record loudly. Null executes every format (default).
+     *
+     * A scope of exactly 1.0 also halts the file when a statement or query that would otherwise fail is refused
+     * by DuckDB because the pinned 1.0 catalog lacks a 1.1 feature; the refusing record is a skip naming the
+     * feature. A refusal that satisfies `statement error`/`maybe` passes and the file continues.
      */
     private val executionFormatScope: Set<ReplaySetupFormat>? = null,
 ) {
@@ -94,6 +98,16 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
 
         /** Upstream `always_fail_error_messages`: errors a `statement error`/`maybe` never accepts. */
         val ALWAYS_FAIL_ERROR_MESSAGES: Set<String> = setOf("differs from original result!", "INTERNAL")
+
+        // Match DuckDB's own format-version refusal, not a heuristic about connector capabilities.
+        private val FORMAT_REFUSAL = Regex(
+            "Invalid Input Error: DuckLake 1\\.0 does not support (.+) - attach with AUTOMATIC_MIGRATION set to " +
+                "TRUE to migrate the catalog to a newer version",
+        )
+
+        /** The 1.1 feature named by a pinned-1.0 refusal's first line, verbatim; null for any other error. */
+        internal fun formatRefusalFeature(message: String?): String? =
+            message?.lineSequence()?.firstOrNull()?.let { FORMAT_REFUSAL.matchEntire(it)?.groupValues?.get(1) }
     }
 
     fun replay(file: SltFile): FileResult = replay(file, ReplayProgress(engine?.name))
@@ -152,7 +166,6 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
      */
     private var mirrorsThisFile = 0
 
-    /** Set when [executionFormatScope] halts the current file after an out-of-scope ATTACH. */
     private var formatHalt: String? = null
 
     private fun findUnsupported(records: List<SltRecord>): SltUnsupported? {
@@ -205,7 +218,7 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
         }
         is SltQuery -> {
             outcomes += runQuery(record, oracle, bindings)
-            null
+            formatHalt
         }
         is SltLoop -> record.values.firstNotNullOfOrNull { v ->
             executeAll(record.body, oracle, bindings + (record.variable to v), outcomes)
@@ -276,7 +289,9 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
         try {
             conn.createStatement().use { it.execute(sql) }
         } catch (e: SQLException) {
-            return statementErrored(record, e, oracle)
+            val outcome = statementErrored(record, e, oracle)
+            if (outcome is RecordOutcome.Pass) return outcome
+            return formatRefusalHalt(record, e) ?: outcome
         }
         progress.checkActive()
         trackTransaction(sql, record.connection)
@@ -342,6 +357,16 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
         formatHalt = "format-out-of-scope: stored DuckLake $version outside execution scope " +
             "${scope.joinToString("/") { it.version }} at line ${record.line} ('${attach.attachment.catalogAlias}')"
         return outcome
+    }
+
+    private fun formatRefusalHalt(record: SltRecord, e: SQLException): RecordOutcome.Skip? {
+        val scope = executionFormatScope ?: return null
+        if (scope != setOf(ReplaySetupFormat.DUCKLAKE_1_0)) return null
+        val feature = formatRefusalFeature(e.message) ?: return null
+        val reason = "format-out-of-scope: catalog pinned at DuckLake 1.0; file requires 1.1 feature $feature " +
+            "at line ${record.line}"
+        formatHalt = reason
+        return RecordOutcome.Skip(record, reason)
     }
 
     /** Mirror scope: a measured skip reason only for a positively observed out-of-scope stored format. */
@@ -440,9 +465,25 @@ class ReplayDriver @Suppress("LongParameterList") constructor(
         // runCatching: unchecked escapes happen too (e.g. the JDBC driver throws
         // DateTimeException on TIME '24:00:00'); a record failure must never
         // abort the corpus.
-        val actual =
-            runCatching { executeQuerySql(oracle.connection(record.connection), bindOracleSql(sql, record.connection)) }
-                .getOrElse { e -> return RecordOutcome.Fail(record, "query errored: ${firstLine(e)}") }
+        val actual = runCatching {
+            val conn = oracle.connection(record.connection)
+            val boundSql = bindOracleSql(sql, record.connection)
+            try {
+                executeQuerySql(conn, boundSql)
+            } catch (e: SQLException) {
+                return formatRefusalHalt(record, e) ?: RecordOutcome.Fail(record, "query errored: ${firstLine(e)}")
+            }
+        }.getOrElse { e -> return RecordOutcome.Fail(record, "query errored: ${firstLine(e)}") }
+        return checkQueryResult(record, sql, actual, oracle, bindings)
+    }
+
+    private fun checkQueryResult(
+        record: SltQuery,
+        sql: String,
+        actual: QueryResult,
+        oracle: DuckDbOracle,
+        bindings: List<Pair<String, String>>,
+    ): RecordOutcome {
         val outcome = shapeFailure(record, actual) ?: oracleOutcome(record, oracle, bindings, actual)
         if (outcome !is RecordOutcome.Pass) return outcome
         progress.oraclePassed()

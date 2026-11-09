@@ -45,8 +45,8 @@ class CorpusRunner @Suppress("LongParameterList") constructor(
     /** See [ReplayOracleSqlBinder]. */
     private val oracleSqlBinder: ReplayOracleSqlBinder? = null,
     /**
-     * See [ReplayDriver]'s `executionFormatScope`: halt a file once it attaches a lake whose stored format is
-     * outside this set.
+     * See [ReplayDriver]'s `executionFormatScope`: halt on an out-of-scope stored format or, for a 1.0-only
+     * scope, an unexpected native refusal of a feature requiring 1.1.
      */
     private val executionFormatScope: Set<ReplaySetupFormat>? = null,
 ) {

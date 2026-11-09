@@ -8,6 +8,7 @@ import dev.brikk.ducklake.slt.SltParser
 import dev.brikk.ducklake.slt.SltStatement
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
@@ -173,18 +174,12 @@ class TestReplaySetupFormat {
     }
 
     @Test
-    fun `CorpusRunner propagates the setup format and the default keeps native 1_1`() {
-        val root =
-            Files.createTempDirectory(
-                Path.of(System.getProperty("ducklake.testing.tmpdir", "/tmp/opencode")),
-                "setup-format-",
-            )
-        try {
-            val sql = Files.createDirectories(root.resolve("repo/test/sql"))
-            fun write(version: String) =
-                Files.writeString(
-                    sql.resolve("version.test"),
-                    """
+    fun `CorpusRunner propagates the setup format and the default keeps native 1_1`(@TempDir root: Path) {
+        val sql = Files.createDirectories(root.resolve("repo/test/sql"))
+        fun write(version: String) =
+            Files.writeString(
+                sql.resolve("version.test"),
+                """
                 require ducklake
 
                 statement ok
@@ -195,20 +190,17 @@ class TestReplaySetupFormat {
                 ----
                 $version
             """
-                        .trimIndent(),
-                )
-            write("1.0")
-            val oneZero =
-                CorpusRunner(sql, setupFormat = ReplaySetupFormat.DUCKLAKE_1_0).run(listOf(sql.resolve("version.test")))
-            assertThat(oneZero.failures).isEmpty()
-            assertThat(oneZero.totalPassed).isEqualTo(2)
-            write("1.1")
-            val native = CorpusRunner(sql).run(listOf(sql.resolve("version.test")))
-            assertThat(native.failures).isEmpty()
-            assertThat(native.totalPassed).isEqualTo(2)
-        } finally {
-            root.toFile().deleteRecursively()
-        }
+                    .trimIndent(),
+            )
+        write("1.0")
+        val oneZero =
+            CorpusRunner(sql, setupFormat = ReplaySetupFormat.DUCKLAKE_1_0).run(listOf(sql.resolve("version.test")))
+        assertThat(oneZero.failures).isEmpty()
+        assertThat(oneZero.totalPassed).isEqualTo(2)
+        write("1.1")
+        val native = CorpusRunner(sql).run(listOf(sql.resolve("version.test")))
+        assertThat(native.failures).isEmpty()
+        assertThat(native.totalPassed).isEqualTo(2)
     }
 
     @Test

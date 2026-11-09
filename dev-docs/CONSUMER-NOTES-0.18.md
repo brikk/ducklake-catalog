@@ -5,6 +5,21 @@ Unreleased. Trial snapshot for the plugins: `dev.brikk.ducklake:ducklake-catalog
 
 ## Should consider
 
+### Replay stops at implicit 1.1 requirements in a 1.0-only execution scope
+
+The next snapshot will include this change; `0.18.0-20261109.212506-3` does not.
+
+When `executionFormatScope = setOf(ReplaySetupFormat.DUCKLAKE_1_0)`, a native oracle
+SQL error with DuckDB's exact `DuckLake 1.0 does not support <feature>` diagnostic and
+`AUTOMATIC_MIGRATION` suffix now records one `format-out-of-scope:` skip and halts the
+file, including nested loops. Earlier failures and measured mirror coverage remain;
+unexecuted records contribute nothing, and the file is not counted as ran-to-end.
+
+Expected-error/maybe matches still pass and continue. Unrestricted/1.1-admitting scopes,
+mirror errors, SQL-binding callbacks, inspection errors and bare unsupported-feature
+messages retain their existing behavior. No API, corpus SQL, golden or skip-list change.
+See the [replay contract](../docs/COMPATIBILITY.md) for the exact diagnostic and accounting.
+
 ### Statistics pruning now covers `timestamp_us` columns
 
 Behaviour change, no API change. `timestamp_us` was missing from the list of temporal types whose
