@@ -71,7 +71,7 @@ the required native↔JVM inline route.
 
 ## What the positive probe does—and does not—prove
 
-`TestFinal11MySqlNativeProbe` independently observes actual native fresh scalar
+`TestSpec11MySqlNativeProbe` independently observes actual native fresh scalar
 storage: BIGINT identity prefix, INTEGER, TEXT, BLOB and DATE. Literal `NULL`
 strings and BLOB `00FF` are not guessed from PostgreSQL mappings. It also
 asserts that 1.1 reads require explicit opt-in rather than leaking through legacy mode.

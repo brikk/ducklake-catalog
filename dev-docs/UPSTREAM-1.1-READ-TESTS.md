@@ -7,7 +7,7 @@ No checkout, corpus pin or golden SQL was changed to adopt individual regression
 
 ## R01 defaults — actual JVM read mirrors
 
-`TestUpstreamFinal11Defaults` checks the exact source digests below, replays each
+`TestUpstreamSpec11Defaults` checks the exact source digests below, replays each
 whole pristine SLT file against native DuckDB 2.0/Quack final-1.1 metadata and its
 original golden values, and requires every selected query to run a separate JVM
 catalog read. The mirror reconstructs plain scratch tables **only from the
@@ -28,8 +28,8 @@ oracle and scratch SQL, not as a substitute for the Java catalog projection.
 
 ## R02 shipped corpus — stable-ID evolution JVM mirrors
 
-`TestUpstreamFinal11Evolution` replays eight more entire pristine files at the
-maintained shipped corpus pin. Its shared `Final11InlineCorpusMirror` constructs
+`TestUpstreamSpec11Evolution` replays eight more entire pristine files at the
+maintained shipped corpus pin. Its shared `Spec11InlineCorpusMirror` constructs
 typed scratch STRUCT/LIST/MAP values exclusively from the catalog's decoded rows,
 with scalar values bound as parameters. It asserts field sets and requires empty
 Parquet candidate lists; it cannot use a native lake scan as its alleged JVM read.
@@ -53,7 +53,7 @@ errors and source lines remain unchanged.
 
 ## R03 shipped corpus — temporal and NULL-type JVM mirrors
 
-`TestUpstreamFinal11TemporalValues` adds three whole pristine files at the same
+`TestUpstreamSpec11TemporalValues` adds three whole pristine files at the same
 maintained revision, preserving original SQL, timezone SET statements and goldens.
 Typed scratch values come only from decoded JVM rows; native post-flush goldens
 still execute but are not misrepresented as JVM Parquet reads.
@@ -101,8 +101,8 @@ inline intervals; it does not fix this precision/component change.
 
 ## R04 shipped corpus — rich metadata JVM mirrors
 
-`TestUpstreamFinal11ReadMetadata` adds three whole pristine files at the maintained
-`417a9117f590e8141742ac0579d02f6a90162e37` revision. `Final11MetadataCorpusMirror`
+`TestUpstreamSpec11ReadMetadata` adds three whole pristine files at the maintained
+`417a9117f590e8141742ac0579d02f6a90162e37` revision. `Spec11MetadataCorpusMirror`
 populates plain scratch metadata exclusively through public JVM read APIs, then
 executes the original selected metadata query. It never uses native metadata SELECTs
 as its alleged JVM result. The native oracle still executes every pristine golden.
@@ -165,7 +165,7 @@ task remains separate from maintained `check` just like R02/R03's native lanes.
 
 ## R05 shipped corpus — hierarchy and storage-reference JVM mirrors
 
-`TestUpstreamFinal11Hierarchy` adds four whole pristine files at maintained revision
+`TestUpstreamSpec11Hierarchy` adds four whole pristine files at maintained revision
 `417a9117f590e8141742ac0579d02f6a90162e37`. Its shared mirror reconstructs scratch
 schema/helper projections **only through public JVM hierarchy APIs**, separately
 exercises literal-component lookup, then evaluates the original selected projection.
@@ -203,7 +203,7 @@ parked; this positive R05 scope is not their acceptance or a physical-file lease
 
 ## R06 partial — the same pristine fixtures over additional DuckDB routes
 
-`TestUpstreamFinal11DuckDbBackends` replays four existing entire pristine files at
+`TestUpstreamSpec11DuckDbBackends` replays four existing entire pristine files at
 `417a9117f590e8141742ac0579d02f6a90162e37` over **native Quack**, not the Java driver.
 The shared mirrors explicitly require capability `accessRoute=native-quack` and
 retain their ordinary original SQL/golden and exact-digest checks:
@@ -247,7 +247,7 @@ strict native failures.
 
 ## R06 PostgreSQL subset — actual direct-JDBC payload mirrors
 
-`TestUpstreamFinal11Postgres` executes four whole pristine files at the maintained
+`TestUpstreamSpec11Postgres` executes four whole pristine files at the maintained
 `417a9117f590e8141742ac0579d02f6a90162e37` revision against a real PostgreSQL-backed
 native lake, then independently reconstructs scratch rows from the library's direct
 PostgreSQL JDBC decoded values. Each mirror requires backend profile
@@ -284,7 +284,7 @@ pass. Existing strict native failures stay parked, not skipped or waived.
 
 ## R06 PostgreSQL rich metadata/hierarchy — direct-JDBC mirrors
 
-`TestUpstreamFinal11PostgresMetadata` replays seven additional whole pristine files
+`TestUpstreamSpec11PostgresMetadata` replays seven additional whole pristine files
 at the same maintained `417a9117f590e8141742ac0579d02f6a90162e37` revision against
 real native PostgreSQL metadata, with independent library API mirrors. Scratch
 tables contain only direct-JDBC companion results, never native metadata SELECTs
@@ -323,7 +323,7 @@ controls pass. The strict native R02–R04 failures were not rerun, skipped or w
 
 ## R06 PostgreSQL exact root numeric evolution — payload mirrors
 
-`TestUpstreamFinal11PostgresNumeric` uses the same maintained corpus revision and
+`TestUpstreamSpec11PostgresNumeric` uses the same maintained corpus revision and
 three whole pristine files, with their original statements, expected errors and
 goldens. Native and scratch/JVM results must match independent upstream expected
 values; mirror counts and no-skip assertions are mandatory.
@@ -362,7 +362,7 @@ pass. Existing strict R02–R04 native gates remain parked, not rerun or waived.
 
 ## R06 PostgreSQL stable-ID evolution — guarded tier port
 
-`TestUpstreamFinal11PostgresEvolution` replays ten entire pristine files at the
+`TestUpstreamSpec11PostgresEvolution` replays ten entire pristine files at the
 unchanged maintained revision. Original SQL/goldens/error cases remain intact;
 scratch values come only from direct PostgreSQL library reads and each mirror
 checks `postgres-jdbc` provenance and empty Parquet candidates.
@@ -428,7 +428,7 @@ failures remain separate, parked and not rerun or waived by this increment.
 ## R06 owner-approved existing-MySQL JDBC read scope
 
 The owner explicitly chose reads of already-initialized 1.1 catalogs independently
-from native creation, upgrade and write support. `TestUpstreamFinal11MySqlReads`
+from native creation, upgrade and write support. `TestUpstreamSpec11MySqlReads`
 therefore uses only whole pristine files whose native setup/goldens pass on the
 locked MySQL lane, and requires additional direct-JDBC library reads of the same
 committed state. No failed native SQL or original expected value is rewritten.

@@ -1,0 +1,38 @@
+# Consumer notes for the next release (0.18.0) — trino-ducklake and doris-ducklake
+
+Unreleased. 0.18.0-SNAPSHOT on `main`.
+
+## Should consider
+
+### Statistics pruning now covers `timestamp_us` columns
+
+Behaviour change, no API change. `timestamp_us` was missing from the list of temporal types whose
+min/max statistics are compared as values, so files were never skipped on bounds of such columns.
+It is now treated like `timestamp` (upstream maps both to the same type). Expect fewer files
+planned for queries filtering on `timestamp_us` columns; nothing to do on the consumer side.
+
+### Exception message wording
+
+No exception types changed. Around 45 messages were reworded to state the concrete failing
+condition instead of the internal "qualified"/"gate" vocabulary, for example:
+
+- `… is not qualified` → `… is not supported`
+- `… exceeds the qualification budget` → `… exceeds <n> characters`
+- `has no qualified native MySQL path` → `… is not supported on MySQL`
+- `Opt-in final-1.1 reader cannot qualify catalog version V` → `… does not support catalog version V`
+- MySQL format refusal: `… is not qualified for this reader` → `… cannot be read: this reader reads
+  MySQL catalogs of format 0.4 and 1.0, and existing final 1.1 catalogs with enableFinal11Reads and
+  readSession`
+
+Neither plugin's source asserts on any of the changed substrings (checked against trino-ducklake
+`3b4f292` and doris-ducklake `0c9f26e`), so this only matters for user-facing error text.
+
+## Not affecting consumers
+
+- Internal `Final11*` classes are now `Spec11*`. All were `internal`; the public
+  `DucklakeCatalogConfig.enableFinal11Reads` and the `final11MySqlNativeTest` Gradle task keep
+  their names.
+- `JdbcDucklakeCatalog` was split into focused collaborators. Public API, ABI (`checkAbi`) and
+  JSON shapes are unchanged.
+- detekt is stricter (`MaxLineLength` 120, `CognitiveComplexMethod` and `ReturnCount` enabled).
+  Relevant only if a plugin copies `config/detekt/detekt.yml`.
