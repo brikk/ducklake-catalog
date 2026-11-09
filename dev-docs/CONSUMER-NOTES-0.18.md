@@ -1,13 +1,14 @@
 # Consumer notes for the next release (0.18.0) — trino-ducklake and doris-ducklake
 
-Unreleased. Trial snapshot for the plugins: `dev.brikk.ducklake:ducklake-catalog:0.18.0-20261109.212506-3`
-(commit `cd4a865`, Central Portal snapshots repo). Not yet adopted by either plugin.
+Unreleased. Trial snapshot for the plugins: `dev.brikk.ducklake:ducklake-catalog:0.18.0-20261109.223927-4`
+(commit `a4332aa`, Central Portal snapshots repo). Catalog test fixtures, replay and SLT use
+the same timestamped version. Not yet adopted by either plugin.
 
 ## Should consider
 
 ### Replay stops at implicit 1.1 requirements in a 1.0-only execution scope
 
-The next snapshot will include this change; `0.18.0-20261109.212506-3` does not.
+Included in `0.18.0-20261109.223927-4`; the earlier `0.18.0-20261109.212506-3` does not contain this fix.
 
 When `executionFormatScope = setOf(ReplaySetupFormat.DUCKLAKE_1_0)`, a native oracle
 SQL error with DuckDB's exact `DuckLake 1.0 does not support <feature>` diagnostic and
