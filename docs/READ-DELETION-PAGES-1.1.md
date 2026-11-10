@@ -1,8 +1,9 @@
 # SQL-paged deletion candidates, positions and retained history
 
-Additive `JdbcDucklakeCatalog` methods, all requiring an owned opt-in final-1.1
+Additive `JdbcDucklakeCatalog` methods, requiring an owned opt-in final-1.1
 view, positive limits (1..1024), nonnegative scope/cursors and a visible read/end
-snapshot where applicable:
+snapshot where applicable. **Exception in 0.19.0-SNAPSHOT:** the two history-page
+methods also support the maintained legacy lane; see [bounded history](HISTORY-PAGES.md).
 
 | Method | Bounded result / seek |
 |---|---|

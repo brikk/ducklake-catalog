@@ -135,6 +135,9 @@ Update consumers to matching published artifacts before deployment.
 - `dropTable` deletes the table's `ducklake_table_stats` / `ducklake_table_column_stats`
   rows in the drop transaction, so create/drop-heavy workloads do not accumulate dead
   stats rows between expiry passes.
+- The next `0.19.0-SNAPSHOT` counts live rows with SQL aggregates and read-session-local
+  memoization, and opens [bounded history pages](docs/HISTORY-PAGES.md) to the legacy 1.0 lane.
+  See [consumer notes](dev-docs/CONSUMER-NOTES-0.19.md); publication/CI verification is separate.
 - `DucklakeCatalogConfig` exposes the metadata pool's `minIdleCatalogConnections`,
   `catalogConnectionIdleTimeout`, `catalogConnectionMaxLifetime` and
   `catalogConnectionTimeout` next to `maxCatalogConnections`, for shared database servers

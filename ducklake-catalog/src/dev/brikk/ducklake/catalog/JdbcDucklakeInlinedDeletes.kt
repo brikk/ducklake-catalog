@@ -13,6 +13,8 @@
  */
 package dev.brikk.ducklake.catalog
 
+import dev.brikk.ducklake.catalog.SnapshotRange.activeAt
+import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DATA_FILE
 import org.jooq.Field
 import org.jooq.Table
 import org.jooq.exception.DataAccessException
@@ -72,6 +74,31 @@ internal class JdbcDucklakeInlinedDeletes(private val reads: JdbcDucklakeReadCon
         catch (e: DataAccessException) {
             reads.rethrowUnlessMissingTable(e, inlinedDeleteName, "read inlined deletions")
             emptyMap()
+        }
+    }
+
+    /** Same distinct file/position semantics as getInlinedDeletes, without transferring positions. */
+    fun countActiveFileDeletes(tableId: Long, snapshotId: Long): Long {
+        val ctx = dsl
+        val name = tableName(tableId)
+        if (!reads.dynamicTableExists(ctx, name)) return 0L
+        val deleted = DSL.table(DSL.name(name)).`as`("deleted")
+        fun id(column: String) = DSL.field(DSL.name("deleted", column), Long::class.javaObjectType)
+        val fileId = id("file_id")
+        val position = id("row_id")
+        val file = DUCKLAKE_DATA_FILE.`as`("active_file")
+        val positions = ctx.selectDistinct(fileId, position).from(deleted)
+            .where(id("begin_snapshot").le(snapshotId))
+            .and(fileId.isNotNull).and(position.isNotNull)
+            .andExists(ctx.selectOne().from(file).where(file.TABLE_ID.eq(tableId))
+                .and(file.DATA_FILE_ID.eq(fileId)).and(activeAt(file, snapshotId)))
+            .asTable("positions")
+        return try {
+            reads.metadata.fetchOne(ctx, ctx.select(DSL.count().cast(Long::class.javaObjectType)).from(positions))
+                ?.value1() ?: 0L
+        } catch (e: DataAccessException) {
+            reads.rethrowUnlessMissingTable(e, name, "count inlined file deletions")
+            0L
         }
     }
 

@@ -78,6 +78,8 @@ internal class TestCatalogFormatAdmission {
                 refused { session(c) { c.getTable("main", "p", c.currentSnapshotId) } }
                 refused { session(c) { c.getTable("main", "inl", c.currentSnapshotId) } }
                 refused { c.currentSnapshotId }
+                refused { c.listSnapshotsPage(null, 1) }
+                refused { c.listSnapshotChangesPage(null, 1) }
                 assertThatThrownBy { session(c) { c.currentSnapshotId } }
                     .hasMessageContaining("stored format 1.1").hasMessageContaining("enableFinal11Reads")
                 assertThat(c.getSpecVersion()).isEqualTo("1.1")
@@ -112,6 +114,20 @@ internal class TestCatalogFormatAdmission {
             }
             assertThat(f.nativeRows("SELECT value FROM meta.ducklake_metadata WHERE key='version'"))
                 .containsExactly(listOf("1.0"))
+        }
+    }
+
+    @Test
+    fun developmentSnapshotTagCatalogsAreNotOpenedByLegacyHistoryPages() {
+        Spec11DuckDbBackendFixture(Spec11ReadRoute.LOCAL_DUCKDB, formatVersion = "1.0").use { f ->
+            f.native("SELECT 1")
+            // Admission fixture only: do not claim that retagging implements a development catalog.
+            f.metadata("UPDATE ducklake_metadata SET value='2.0-dev1' WHERE key='version' AND scope IS NULL")
+            reader(f).use { c ->
+                refused { c.listSnapshotsPage(null, 1) }
+                refused { c.listSnapshotChangesPage(null, 1) }
+                assertThat(c.getSpecVersion()).isEqualTo("2.0-dev1")
+            }
         }
     }
 

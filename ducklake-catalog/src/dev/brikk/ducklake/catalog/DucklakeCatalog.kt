@@ -345,6 +345,8 @@ interface DucklakeCatalog : AutoCloseable {
      * they are not a guaranteed bound. The opt-in final-1.1 reader explicitly rejects historical
      * file-backed counts and unknown delete counts: a snapshot-aware scan is required. Legacy
      * format behavior is unchanged; inline-only historical counts can still be computed directly.
+     * The JDBC implementation uses SQL counts rather than transferring inline positions, and may
+     * memoize successful table/snapshot counts within the owning [readSession], never across sessions.
      */
     fun getLiveRowCount(tableId: Long, snapshotId: Long): Long
 

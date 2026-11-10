@@ -102,15 +102,41 @@ internal class JdbcDucklakeInlinedRows(
         val inlined = reads.inlinedDataTable(dsl, tableId, schemaVersion)
         if (!reads.dynamicTableExists(dsl, inlined.name)) return 0
         return try {
-            dsl.fetchCount(
-                DSL.selectOne()
-                    .from(inlined.table)
-                    .where(inlined.activeAt(snapshotId)),
-            ).toLong()
+            reads.metadata.fetchOne(dsl, dsl.select(DSL.count().cast(Long::class.javaObjectType))
+                .from(inlined.table).where(inlined.activeAt(snapshotId)))?.value1() ?: 0L
         }
         catch (e: DataAccessException) {
             reads.rethrowUnlessMissingTable(e, inlined.name, "count inlined rows")
             0L
+        }
+    }
+
+    /** Count directly: no per-table live-row probe before the COUNT, and bounded registry pages. */
+    fun countLiveRows(tableId: Long, snapshotId: Long): Long {
+        val ctx = dsl
+        if (!reads.dynamicTableExists(ctx, "ducklake_inlined_data_tables")) return 0L
+        val registry = DUCKLAKE_INLINED_DATA_TABLES
+        val snapshot = DUCKLAKE_SNAPSHOT
+        val ceiling = ctx.select(snapshot.SCHEMA_VERSION).from(snapshot).where(snapshot.SNAPSHOT_ID.eq(snapshotId))
+        var after: Long? = null
+        var inspected = 0
+        var count = 0L
+        while (true) {
+            val page = try {
+                ctx.selectDistinct(registry.SCHEMA_VERSION).from(registry)
+                    .where(registry.TABLE_ID.eq(tableId)).and(registry.SCHEMA_VERSION.le(ceiling))
+                    .and(after?.let { registry.SCHEMA_VERSION.gt(it) } ?: DSL.noCondition())
+                    .orderBy(registry.SCHEMA_VERSION).limit(256).fetch(registry.SCHEMA_VERSION).filterNotNull()
+            } catch (e: DataAccessException) {
+                reads.rethrowUnlessMissingTable(e, "ducklake_inlined_data_tables", "count inlined data tables")
+                return 0L
+            }
+            if (page.isEmpty()) return count
+            inspected += page.size
+            require(inspected <= 65536) { "Row-count inline-schema traversal budget exceeded" }
+            count += page.sumOf { countInlinedRows(tableId, it, snapshotId) }
+            if (page.size < 256) return count
+            after = page.last()
         }
     }
 

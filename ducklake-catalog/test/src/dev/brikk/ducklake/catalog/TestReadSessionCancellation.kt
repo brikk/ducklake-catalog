@@ -29,6 +29,27 @@ import java.util.function.Supplier
 
 class TestReadSessionCancellation {
     @Test
+    fun cachedRowCountsStillHonorCancellationAndTheNextSessionRecovers() {
+        LegacyWriteFixture.Postgres().use { f ->
+            f.native("CREATE TABLE lake.t(i INTEGER); INSERT INTO lake.t VALUES(1)")
+            f.reader().use { c ->
+                val snapshot = c.currentSnapshotId
+                val table = c.getTable("main", "t", snapshot)!!.tableId
+                val control = DucklakeReadSessionControl(30)
+                assertThatThrownBy {
+                    c.readSession(control, Supplier {
+                        assertThat(c.getLiveRowCount(table, snapshot)).isEqualTo(1)
+                        assertThat(control.cancel()).isFalse()
+                        assertThatThrownBy { c.getLiveRowCount(table, snapshot) }
+                            .isInstanceOf(CancellationException::class.java)
+                    })
+                }.isInstanceOf(CancellationException::class.java)
+                c.readSession(Supplier { assertThat(c.getLiveRowCount(table, snapshot)).isEqualTo(1) })
+            }
+        }
+    }
+
+    @Test
     fun controlsRequirePositiveBoundedTimeoutsAndAreSingleUse() {
         for (seconds in listOf(-1, 0, 3601)) {
             assertThatThrownBy { DucklakeReadSessionControl(seconds) }

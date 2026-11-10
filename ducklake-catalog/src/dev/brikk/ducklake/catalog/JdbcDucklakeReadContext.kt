@@ -43,6 +43,7 @@ internal class JdbcDucklakeReadContext(
     private val sessionDsl: ThreadLocal<DSLContext?> = ThreadLocal()
     private val validatedSession: ThreadLocal<DSLContext?> = ThreadLocal()
     private val validatedPlanning: ThreadLocal<DSLContext?> = ThreadLocal()
+    private val rowCounts = ThreadLocal<MutableMap<Pair<Long, Long>, Long>>()
 
     /** The thread's open read session, if any. */
     val session: DSLContext? get() = sessionDsl.get()
@@ -75,9 +76,21 @@ internal class JdbcDucklakeReadContext(
     }
 
     fun exitSession() {
+        rowCounts.remove()
         validatedSession.remove()
         validatedPlanning.remove()
         sessionDsl.remove()
+    }
+
+    /** Only memoize inside the pinned transaction; never retain a count across maintenance/publication. */
+    fun liveRowCount(tableId: Long, snapshotId: Long, compute: () -> Long): Long {
+        if (session == null) return compute()
+        val counts = rowCounts.get() ?: linkedMapOf<Pair<Long, Long>, Long>().also { rowCounts.set(it) }
+        val key = tableId to snapshotId
+        return counts[key] ?: compute().also { count ->
+            if (counts.size == MAX_ROW_COUNTS) counts.remove(counts.keys.first())
+            counts[key] = count
+        }
     }
 
     /** A catalog-scoped `ducklake_metadata` value (`scope IS NULL`; table/schema-scoped rows are settings). */
@@ -189,6 +202,7 @@ internal class JdbcDucklakeReadContext(
     private companion object {
         val log: System.Logger = System.getLogger(JdbcDucklakeCatalog::class.java.name)
         const val MAX_PAGE = 1024
+        const val MAX_ROW_COUNTS = 1024
     }
 }
 

@@ -398,16 +398,15 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             .fetch { toDucklakeSnapshotChange(it) }
     }
 
-    /** SQL-paged retained snapshot rows in ascending ID order; required counters/time never default to zero. */
+    /** SQL-paged retained snapshots, ascending by ID; legacy and opt-in final-1.1 formats. */
     fun listSnapshotsPage(afterSnapshotId: Long?, limit: Int): List<DucklakeSnapshot> {
-        reads.requireReadPage(0, currentSnapshotId, limit)
         require(afterSnapshotId == null || afterSnapshotId >= 0) { "Invalid snapshot page cursor" }
+        requireHistoryPage(limit)
         val s = DUCKLAKE_SNAPSHOT.`as`("snapshot_page")
         val rows = dsl.selectFrom(s).where(afterSnapshotId?.let { s.SNAPSHOT_ID.gt(it) } ?: DSL.trueCondition())
             .orderBy(s.SNAPSHOT_ID).limit(limit + 1).fetch { row ->
-                reads.requireReadDescriptor(
-                    listOf(row.snapshotId, row.snapshotTime, row.schemaVersion, row.nextCatalogId, row.nextFileId),
-                )
+                requireHistoryDescriptor(
+                    listOf(row.snapshotId, row.snapshotTime, row.schemaVersion, row.nextCatalogId, row.nextFileId))
                 toDucklakeSnapshot(row)
             }
         if (rows.zipWithNext().any { (left, right) -> left.snapshotId == right.snapshotId }) {
@@ -416,10 +415,10 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         return rows.take(limit)
     }
 
-    /** Not joined to retained snapshots: change rows of expired snapshots remain visible. */
+    /** SQL-paged legacy/final-1.1 history; not joined to snapshots, so expired conflict rows remain visible. */
     fun listSnapshotChangesPage(afterSnapshotId: Long?, limit: Int): List<DucklakeSnapshotChange> {
-        reads.requireReadPage(0, currentSnapshotId, limit)
         require(afterSnapshotId == null || afterSnapshotId >= 0) { "Invalid snapshot-change page cursor" }
+        requireHistoryPage(limit)
         val s = DUCKLAKE_SNAPSHOT_CHANGES.`as`("change_page")
         val maximum = ReadPageText.associationLimit(limit)
         val rows = dsl.select(ReadPageText.boundedRecordFields(s, "c", maximum)).from(s)
@@ -428,13 +427,25 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             .fetch { row ->
                 ReadPageText.requirePageText(row, maximum)
                 val record = ReadPageText.recordSlice(dsl, s, row, 0)
-                reads.requireReadDescriptor(listOf(record.snapshotId))
+                requireHistoryDescriptor(listOf(record.snapshotId))
                 toDucklakeSnapshotChange(record)
             }
         if (rows.zipWithNext().any { (left, right) -> left.snapshotId == right.snapshotId }) {
             throw DucklakeCatalogCorruptionException("Duplicate snapshot-change page cursor")
         }
         return rows.take(limit)
+    }
+
+    private fun requireHistoryPage(limit: Int) {
+        require(limit in 1..1024) { "History page requires limit in 1..1024" }
+        val head = currentSnapshotId // Admission and initialization in the executing read view.
+        if (reads.readsSpec11Catalog(dsl)) reads.requireReadPage(0, head, limit)
+    }
+
+    private fun requireHistoryDescriptor(values: List<Any?>) {
+        if (values.any { it == null } || values.filterIsInstance<Long>().any { it < 0 }) {
+            throw DucklakeCatalogCorruptionException("Missing/negative required snapshot-history metadata")
+        }
     }
 
     private fun richMetadata(): Spec11ReadMetadataQueries {
@@ -866,7 +877,14 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     }
 
     override fun getLiveRowCount(tableId: Long, snapshotId: Long): Long {
-        val strict = reads.readsSpec11Catalog(dsl)
+        readSessionControl.get()?.checkActive()
+        // Validate admission before consulting the session-local cache, including after native migration.
+        val ctx = dsl
+        return reads.liveRowCount(tableId, snapshotId) { computeLiveRowCount(ctx, tableId, snapshotId) }
+    }
+
+    private fun computeLiveRowCount(ctx: DSLContext, tableId: Long, snapshotId: Long): Long {
+        val strict = reads.readsSpec11Catalog(ctx)
         if (strict) requireSpec11CountMetadata(tableId, snapshotId)
         val file = DUCKLAKE_DATA_FILE.`as`("file")
         val delfile = DUCKLAKE_DELETE_FILE.`as`("delfile")
@@ -874,27 +892,22 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         // sum(delete_count) of active delete files whose data file is itself active (a TRUNCATE /
         // DROP end-snapshots the data file and its deletes must then not double-subtract), minus
         // inlined file deletions on active data files; plus the live rows of the inlined tables.
-        val grossParquet: Long = dsl.select(DSL.coalesce(DSL.sum(file.RECORD_COUNT), DSL.inline(0)))
+        val grossParquet: Long = ctx.select(DSL.coalesce(DSL.sum(file.RECORD_COUNT), DSL.inline(0)))
             .from(file)
             .where(file.TABLE_ID.eq(tableId))
             .and(activeAt(file, snapshotId))
             .fetchOne(0, Long::class.java) ?: 0L
         val deletedByFiles: Long = metadata.fetchOne(
-            dsl,
-            dsl.select(DSL.coalesce(DSL.sum(delfile.DELETE_COUNT), DSL.inline(0)))
+            ctx,
+            ctx.select(DSL.coalesce(DSL.sum(delfile.DELETE_COUNT), DSL.inline(0)))
                 .from(delfile)
                 .innerJoin(file).on(delfile.DATA_FILE_ID.eq(file.DATA_FILE_ID))
                 .where(delfile.TABLE_ID.eq(tableId))
                 .and(activeAt(delfile, snapshotId))
                 .and(activeAt(file, snapshotId)),
         )?.get(0, Long::class.java) ?: 0L
-        val activeFileIds: Set<Long> = getDataFiles(tableId, snapshotId).mapTo(HashSet()) { it.dataFileId }
-        val inlinedFileDeletes: Long = getInlinedDeletes(tableId, snapshotId)
-            .filterKeys { it in activeFileIds }
-            .values.sumOf { it.size.toLong() }
-        val liveInlined: Long = getInlinedDataInfos(tableId, snapshotId)
-            .filter { it.hasLiveRows }
-            .sumOf { countInlinedRows(tableId, it.schemaVersion, snapshotId) }
+        val inlinedFileDeletes = inlinedDeletes.countActiveFileDeletes(tableId, snapshotId)
+        val liveInlined = inlinedRows.countLiveRows(tableId, snapshotId)
         val count = grossParquet - deletedByFiles - inlinedFileDeletes + liveInlined
         if (strict && count < 0) {
             throw DucklakeCatalogCorruptionException("Negative final-1.1 net row count; cannot fabricate zero")

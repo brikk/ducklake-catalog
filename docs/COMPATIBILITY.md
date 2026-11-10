@@ -131,6 +131,24 @@ size the client side; set the proxy's `max_client_conn` and `default_pool_size` 
 
 ## Statistics and pruning
 
+In `0.19.0-SNAPSHOT`, `getLiveRowCount(tableId, snapshotId)` counts active inline-delete
+positions in SQL (distinct file/position pairs, excluding retired and foreign files),
+without fetching file descriptors or transferring positions just to count them. Inline
+registrations are read in bounded pages and live rows are counted without preliminary
+live-row probes. Successful counts are memoized only inside the owning `readSession`,
+keyed by table and snapshot, with at most 1,024 entries. No cache survives session exit;
+pooled/autocommit reads are not cached. Unknown-delete-count and historical final-1.1
+refusals remain unchanged.
+
+Native DuckLake 2.0 can remove all global column-stat rows when a DELETE retires a whole
+data file ([upstream #1924](https://github.com/duckdb/ducklake/issues/1924)), and can leave
+incorrect table counters. Missing global bounds remain unknown, never proof of an empty
+table or exact MIN/MAX. Live counts use the file/inline ledger, not `getTableStats`.
+`analyzeTable` is an explicit write that recomputes counters and safe bounds; opening a
+reader never repairs metadata. Mixed DuckDB 1.5/2.0 access is not qualified, even when
+the stored DuckLake version is 1.0. Do not insert dummy bounds for old readers: native
+incremental writes can mistake unknown bounds for an empty column and revive unsafe extrema.
+
 `getCurrentColumnBounds(tableId)` (0.17.0) reads `ducklake_table_column_stats` in
 O(columns) for the latest snapshot inside a `readSession`. The bounds are a gross superset
 (deleted rows can keep them wide) with `containsNull`/`containsNan`, and no counts. A missing
