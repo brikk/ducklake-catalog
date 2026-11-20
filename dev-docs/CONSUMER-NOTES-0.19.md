@@ -8,8 +8,9 @@ server/CI fixtures and runtime provenance; the corpus source remains unchanged.
 
 ## Engine upgrade is not ready for publication
 
-DuckDB/JDBC are staged at `2.0.1 / 2.0.1.0`. The owner will supply the separate Java
-Quack JDBC update; its pin stays `0.13.0` meanwhile. Native Quack's opt-in final-1.1
+DuckDB/JDBC are staged at `2.0.1 / 2.0.1.0`. The owner confirmed that the existing
+Java Quack JDBC `0.14.0` is verified without a driver change and approved adopting
+that pin/provenance in this catalog. Native Quack's opt-in final-1.1
 metadata-only `READ_ONLY` attachment is rejected by the shipped extension and remains
 fail-closed, independently of that Java driver. Existing positive route tests are not
 removed or skipped. Resolve the compatibility boundary and finish qualification before
@@ -17,8 +18,16 @@ publishing or promoting this snapshot. No 1.1 writes/migration or connector roll
 Focused 2.0.1 evidence: 67 catalog and 28 getter/replay cases pass; the unchanged
 R02/R04 native tasks now pass (3/3 and 1/1). Interval precision, MySQL native gates
 and the positive native-Quack READ_ONLY reader remain failing. These are separate
-results, not an all-green upgrade. The Java 17 public-getter smoke passes; the new
-Java Quack driver and complete upgrade/consumer qualification remain pending.
+results, not an all-green upgrade. The Java 17 public-getter smoke passes; complete
+upgrade/consumer qualification remains pending. Java Quack adoption results are
+recorded separately in the linked upgrade report.
+The 0.14.0 adoption passes 20 integrated catalog cases and 95 independent Quack
+cases on actual Java 17, with no embedded DuckDB JDBC in that reading JVM. Driver
+provenance is pinned by SHA-256. No driver implementation or catalog production
+guard changed. Native upgrade fixture setup now reflects repaired producer behavior
+while retaining explicitly authored old-metadata safety regressions; pristine
+upstream goldens remain unchanged. This does not resolve the native READ_ONLY route
+or certify either connector's rollout.
 
 ## Adoption
 

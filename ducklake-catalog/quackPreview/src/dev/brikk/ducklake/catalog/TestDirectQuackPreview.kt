@@ -90,13 +90,16 @@ class TestDirectQuackPreview {
         assertThat(PreviewQuackServer.parseRows("[{\"Success\":true}]\n[]")).isEmpty()
         assertThat(PreviewQuackServer.parseRows("[{\"a\":null,\"b\":\"\",\"c\":\"NULL\"}]"))
             .containsExactly(listOf(null, "", "NULL"))
+        // Never strip arbitrary terminal text to make malformed native output look like a pass.
+        assertThatThrownBy { PreviewQuackServer.parseRows("\u001b[0m[{\"i\":11}]") }
+            .isInstanceOf(com.fasterxml.jackson.core.JsonParseException::class.java)
     }
 
     @Test
     fun publishedDriverUsesTheExactSignedV3ServerWithoutDuckDbJdbc() {
         assertThatThrownBy { Class.forName("org.duckdb.DuckDBDriver") }.isInstanceOf(ClassNotFoundException::class.java)
         legacy.connection().use { c ->
-            assertThat(c.metaData.driverVersion).isEqualTo("0.13.0")
+            assertThat(c.metaData.driverVersion).isEqualTo("0.14.0")
             assertThat(PreviewQuackServer.jdbcRows(c, "PRAGMA version").single().take(2))
                 .containsExactly(PreviewQuackServer.VERSION, PreviewQuackServer.CORE)
             assertThat(

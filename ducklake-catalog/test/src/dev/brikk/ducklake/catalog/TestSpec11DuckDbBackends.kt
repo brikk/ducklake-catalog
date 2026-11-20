@@ -139,7 +139,7 @@ internal class TestSpec11DuckDbBackends {
                         assertThat(caps.engineVersion).isEqualTo("v2.0.1")
                         assertThat(caps.engineSourceId).isEqualTo("8d78114e90")
                         assertThat(caps.jdbcDriverVersion)
-                            .isEqualTo(if (route == Spec11ReadRoute.JAVA_QUACK) "0.13.0" else "1.0")
+                            .isEqualTo(if (route == Spec11ReadRoute.JAVA_QUACK) "0.14.0" else "1.0")
                         assertThat(caps.ducklakeExtensionVersion)
                             .isNull() // Metadata server/RO file engine did not load the writer extension.
                         assertThat(caps.quackExtensionVersion)

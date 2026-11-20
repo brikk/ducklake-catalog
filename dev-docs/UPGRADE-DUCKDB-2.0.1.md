@@ -1,8 +1,10 @@
 # DuckDB 2.0.1 preparation — November 20, 2026
 
 **Status: dependency/fixture preparation, not full promotion or publication.**
-The owner authorized DuckDB/JDBC upgrades while a separate Java Quack JDBC update
-is in progress. That driver remains `0.13.0` until the owner supplies its candidate.
+The initial preparation commit `777f777` retained Java Quack JDBC `0.13.0` while
+the owner verified the driver. The owner then confirmed that existing `0.14.0`
+works without a driver implementation/release change and approved adopting that
+pin and its provenance in this catalog. The current candidate uses `0.14.0`.
 No sibling connector, published artifact, corpus source, semantic golden, writer
 format or automatic migration is changed by this preparation.
 
@@ -16,7 +18,7 @@ format or automatic migration is changed by this preparation.
 | Signed native Quack | `3bc63c01f8`, from core |
 | Signed PostgreSQL scanner | `8b9d0bbe8d`, from core |
 | Signed MySQL scanner | `e04d8eef94`, from core |
-| Java Quack JDBC | `0.13.0` retained; separate update/qualification pending |
+| Java Quack JDBC | `dev.brikk.duckdb:quack-jdbc:0.14.0`, owner-verified existing release |
 | Pristine maintained corpus | `417a9117f590e8141742ac0579d02f6a90162e37`, unchanged |
 | Nested corpus DuckDB fixtures | `804b3f2070e3e604f1bcc7a1fbbf9f9ebc2fafbd`, unchanged |
 
@@ -28,6 +30,8 @@ SHA-256:
 
 - JDBC JAR, independently published Central sidecar:
   `3f55cea5cac918c8b4f0519be019f2323fffbdc482dfcd5f73f54189ba9ad5ce`.
+- Java Quack JDBC 0.14.0 JAR, independently published Central sidecar:
+  `e6a80070c66129e54d70fcd29d3693be6dd5dd0160176136f1c42034137bf8a5`.
 - Linux amd64 CLI archive, matched against the GitHub release asset digest:
   `b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca`.
 - Extracted amd64 CLI:
@@ -66,7 +70,7 @@ The new negative regression pins this fail-closed behavior; it is not successful
 qualification of that route. The default-off native Quack 1.0 read/write initializer
 is a different path and retains its own tests.
 
-This is independent of the pending **Java** Quack JDBC update. The driver update
+This is independent of the **Java** Quack JDBC 0.14.0 adoption. The driver update
 alone cannot make the native storage extension enforce a read-only attachment.
 Resolve or explicitly decide the supported route boundary before promotion.
 
@@ -78,12 +82,13 @@ regressions were run. The positive native read-route failure is preserved separa
 Parked TIME conversion failures, the full corpus, complete Java/runtime transport
 qualification and downstream connector adoption are not waived by this preparation.
 
-The new Java Quack driver must be adopted and qualified separately when supplied,
-including no embedded DuckDB in its dedicated reading JVM, transaction reuse,
-early close, uncertain POST/COMMIT behavior and mixed client/server compatibility.
+Java Quack adoption is verified separately, including no embedded DuckDB in its
+dedicated reading JVM, transaction reuse and early close. The driver owner's
+verification does not automatically certify the catalog's complete consumer/route
+matrix or close unrelated native gates.
 All DuckLake 1.1 writes/migration and development REST/tags stay disabled.
 
-## Focused results on the candidate
+## Initial focused results on the candidate (`777f777`, Java driver 0.13.0)
 
 - **67 catalog tests pass**, zero failures/errors/skips. This covers the published
   JAR/core/signed extension witnesses, the shared-CTE wrong-results reproduction,
@@ -132,4 +137,50 @@ the separate negative witness is not counted as a replacement pass.
 The strict combined invocation exits nonzero, as it must. No expected-value
 rebaselining, source/corpus repin, new skip, read/write fallback or capability
 expansion was used. A full sweep was not run; full promotion/CI remains blocked
-on the supported native read-route decision and the pending Java driver work.
+on the supported native read-route decision and remaining complete qualification.
+
+## Owner-approved Java Quack JDBC 0.14.0 adoption
+
+The owner confirmed 0.14.0 was verified without a driver change and explicitly
+approved moving the catalog's 0.13.0 pin/provenance to that existing release.
+No driver repository, catalog production implementation, public record or wire
+golden changed. The downloaded JAR matches the Central SHA-256 above; its 154
+classes have maximum classfile major 61 (Java 17).
+
+Final scoped verification:
+
+- **20 integrated catalog/Java-Quack cases pass**, zero failures/errors/skips:
+  driver metadata, direct transport, opt-in backend reads, count/history and native
+  whole-file statistics. These executed on the default Java 25 test runtime in the
+  initial adoption run; unchanged inputs made that task up-to-date in the final run.
+- **95 independent Quack cases pass on actual Java 17.0.19+10**, zero failures/
+  errors/skips. The reading JVM explicitly lacks DuckDB JDBC; the CLI/server is
+  the checksum-verified 2.0.1 binary with signed DuckLake/Quack and protocol 3.
+  This covers ordinary transactions, early close, rollback/error recovery, scoped
+  1.1 values/evolution/defaults, raw metadata and genuine legacy migration fixtures.
+- Catalog Detekt and the Java 17 bytecode-floor check pass with the same existing
+  advisory policy; no baseline/policy edit was added. Full sweep/corpus/downstream
+  rollout and the separate native READ_ONLY route remain unqualified.
+
+The first Java 25 independent run had **94 cases / 3 failures**, retained under
+`quack-0.14-initial/`. These were native-upgrade fixture assumptions, not accepted
+as passes: metadata-file ATTACH warnings polluted CLI JSON, and fixed native
+DuckLake now rejects the formerly accepted non-literal struct-field ALTER.
+The fixture adaptation:
+
+- Uses explicit `(TYPE duckdb)` when intentionally attaching the metadata file.
+  The JSON parser remains strict, with an added rejection assertion for ANSI text;
+  it does not strip warnings or ignore arbitrary output.
+- Requires the native ALTER to reject atomically. A separate explicitly authored
+  old metadata shape retains the exact reader rejection rather than dropping that
+  negative regression.
+- Requires the genuine R04 migration to clear unsafe bounds, as the unchanged
+  pristine native test already specifies. An explicitly authored unconverted bound
+  then retains the conservative-reader/pruning assertion.
+
+No upstream SQL/golden/hash, production guard, native READ_ONLY initializer or
+default-off policy was relaxed. The temporary Java 17 launcher init script and
+final XML receipts are under `quack014-java17.init.gradle` and `quack-0.14-final/`
+in the evidence root. Two intermediate harness invocations stopped before tests
+(Detekt nesting and included-build init configuration); no stale XML from them is
+counted as new verification.

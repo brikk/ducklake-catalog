@@ -89,7 +89,7 @@ internal class PreviewQuackServer(
                 check(server.isAlive) { "Preview server exited; inspect server-$reportLabel.log" }
                 try {
                     connection().use { c ->
-                        assertThat(c.metaData.driverVersion).isEqualTo("0.13.0")
+                        assertThat(c.metaData.driverVersion).isEqualTo("0.14.0")
                         val session = c.javaClass.getMethod("session").invoke(c)
                         assertThat(session.javaClass.getMethod("protocolVersion").invoke(session)).isEqualTo(3L)
                         assertThat(sha256(Path.of(c.javaClass.protectionDomain.codeSource.location.toURI())))
@@ -103,7 +103,7 @@ internal class PreviewQuackServer(
                     Files.writeString(
                         reports.resolve("provenance-$reportLabel.txt"),
                         "cli=$cli\ncli_sha256=${sha256(cli)}\ncore=$CORE\nversion=$VERSION\n" +
-                            "ducklake=$DUCKLAKE\nquack=$QUACK\nformat=$format\ndriver=0.13.0\n" +
+                            "ducklake=$DUCKLAKE\nquack=$QUACK\nformat=$format\ndriver=0.14.0\n" +
                             "driver_sha256=$DRIVER_SHA256\nprotocol=3\nunsigned=false\n",
                     )
                     ready = true
@@ -133,7 +133,8 @@ internal class PreviewQuackServer(
             )
             seededSnapshotId =
                 rows(
-                        ("ATTACH ${literal(database.toString())} AS meta; SELECT max(snapshot_id) " +
+                        // Explicit metadata attachment avoids 2.0.1's DuckLake-as-DuckDB warning on stdout.
+                        ("ATTACH ${literal(database.toString())} AS meta (TYPE duckdb); SELECT max(snapshot_id) " +
                             "FROM meta.ducklake_snapshot")
                     )
                     .single()
@@ -243,7 +244,7 @@ internal class PreviewQuackServer(
         val CORE = if (target == "release") "8d78114e90" else "2ec7e8401c"
         val QUACK = if (target == "release") "3bc63c01f8" else "e7a9be3f8c"
         val DUCKLAKE = if (target == "release") "08089b16dc" else "417a9117f5"
-        private const val DRIVER_SHA256 = "0935b75d3aa86a320b9f1d0330fbd8dfa551c4c2505aa11cc1be612dfdf455e0"
+        private const val DRIVER_SHA256 = "e6a80070c66129e54d70fcd29d3693be6dd5dd0160176136f1c42034137bf8a5"
 
         fun literal(value: String): String = "'" + value.replace("'", "''") + "'"
 

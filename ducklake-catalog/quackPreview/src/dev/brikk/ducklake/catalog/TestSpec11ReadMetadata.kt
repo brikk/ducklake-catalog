@@ -47,6 +47,14 @@ class TestSpec11ReadMetadata {
 
     private fun <T> read(action: () -> T): T = reader.readSession(Supplier { action() })
     private fun sql(sql: String) = server.connection().use { c -> c.createStatement().use { it.execute(sql) } }
+    private fun injectUnconvertedTimestampBounds(target: PreviewQuackServer, tableId: Long) {
+        target.connection().use { c -> c.createStatement().use { s ->
+            assertThat(s.executeUpdate("UPDATE ducklake_file_column_stats " +
+                "SET min_value='2020-01-01 12:34:56.123456789'," +
+                "max_value='2020-01-01 12:34:56.123456789' " +
+                "WHERE table_id=$tableId AND column_id=1")).isEqualTo(1)
+        } }
+    }
     private fun visibleSnapshot(): Long = server.connection().use { c ->
         PreviewQuackServer.jdbcRows(c, "SELECT max(snapshot_id) FROM ducklake_snapshot").single().single()!!.toLong()
     }
@@ -69,7 +77,7 @@ class TestSpec11ReadMetadata {
         assertThat(caps.engineSourceId).isEqualTo(PreviewQuackServer.CORE)
         assertThat(caps.ducklakeExtensionVersion).isEqualTo(PreviewQuackServer.DUCKLAKE)
         assertThat(caps.quackExtensionVersion).isEqualTo(PreviewQuackServer.QUACK)
-        assertThat(caps.jdbcDriverVersion).isEqualTo("0.13.0")
+        assertThat(caps.jdbcDriverVersion).isEqualTo("0.14.0")
         assertThat(caps.unsignedExtensionsAllowed).isFalse()
         assertThat(caps.observedColumns)
             .contains(DucklakeMetadataColumn("ducklake_schema", "parent_schema_id", "BIGINT"))
@@ -357,7 +365,7 @@ class TestSpec11ReadMetadata {
     }
 
     @Test
-    fun genuine156RetypedMetadataKeepsRawBoundsUntrustedAndLegacyPlanningConservative() {
+    fun genuine156RetypedMetadataIsRepairedAndLegacyBoundsStayUntrusted() {
         val root = Path.of(System.getProperty("ducklake.read.fixtures"))
         val bytes = Files.readAllBytes(root.resolve("data/old_ducklake/migrate_bounds.db.gz"))
         assertThat(MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) })
@@ -377,13 +385,25 @@ class TestSpec11ReadMetadata {
             PreviewQuackServer("1.1", "1.1-rich-retyped", seedCatalog = seed).use { migrated ->
                 migrated.start()
                 migrated.catalog(enableFinal11Reads = true).use { catalog ->
+                    val tableId = catalog.readSession(Supplier {
+                        val snapshot = catalog.currentSnapshotId
+                        val table = catalog.getTable("main", "ts", snapshot)!!
+                        val stored = catalog.readMetadata().getFileColumnMetadata(table.tableId, snapshot).single()
+                        // Unchanged pristine v10_retyped_bounds.test requires NULL/NULL after repair.
+                        assertThat(stored.stats.minValue).isNull()
+                        assertThat(stored.stats.maxValue).isNull()
+                        table.tableId
+                    })
+                    // Preserve the old reader-safety regression as an explicitly authored negative
+                    // fixture: the fixed producer no longer leaves this unconverted bound behind.
+                    injectUnconvertedTimestampBounds(migrated, tableId)
                     catalog.readSession(
                         Supplier {
                             val rich = catalog.readMetadata()
                             val snapshot = rich.getReadMetadataCapabilities().snapshotId
                             val table = catalog.getTable("main", "ts", snapshot)!!
                             val stored = rich.getFileColumnMetadata(table.tableId, snapshot).single()
-                            // Shipped migration did NOT repair this seed. Raw provenance is not a typed/exact bound.
+                            // Raw provenance is not a typed/exact bound, even after a correct native migration.
                             assertThat(stored.stats.minValue).isEqualTo("2020-01-01 12:34:56.123456789")
                             assertThat(stored.minIsExact).isNull()
                             assertThat(stored.maxIsExact).isNull()

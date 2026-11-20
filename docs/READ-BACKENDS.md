@@ -2,7 +2,8 @@
 
 **2.0.1 development candidate:** the original qualification below does not certify
 the upgrade. In particular, native Quack now refuses the metadata-only `READ_ONLY`
-attachment, and that reader remains fail-closed. The Java driver update is pending.
+attachment, and that reader remains fail-closed. Direct Java Quack now targets 0.14.0;
+that driver adoption is independent of the native attachment limitation.
 See [upgrade preparation and blockers](../dev-docs/UPGRADE-DUCKDB-2.0.1.md).
 
 **R06's owner-approved read scope is qualified in 0.13.0.** The guarded
@@ -16,7 +17,7 @@ covering every platform or driver build.
 
 | URL | Qualified read mode | Boundaries |
 |---|---|---|
-| `jdbc:quack://host:port` | Direct Java Quack, metadata SQL on the remote DuckDB | Java driver 0.13.0; no DuckDB JDBC required in the reading JVM |
+| `jdbc:quack://host:port` | Direct Java Quack, metadata SQL on the remote DuckDB | Candidate Java driver 0.14.0; no DuckDB JDBC required in the reading JVM |
 | `jdbc:duckdb:/existing/metadata.db` | Existing local DuckDB file, **database-level READ_ONLY** | File must exist; no memory/protocol URL or catalog creation; coordinate native writers by closing readers |
 | `jdbc:duckdb:quack://host:port?metadata_catalog=name` | Native DuckDB/Quack client, **metadata-only READ_ONLY attachment** | Library never invokes DuckLake bootstrap/version selection/migration on reader open |
 | `jdbc:postgresql://…` | **Guarded stable-ID payload evolution; rich metadata/hierarchy** | STRUCT/LIST/MAP evolution, scalar defaults, native-allowed numeric and unzoned temporal promotions; explicit canonical-value/type boundaries; provenance uses `readBackendProfile()` |
@@ -78,7 +79,8 @@ artifact attestation: the pinned DuckDB JDBC 2.0.0.0 JAR reports `1.0` here. Tes
 independently verify its published Maven Central SHA-256
 `5170daa90a43296705127ef3c80834ba1cd275ec9d765a9f7eee346ab0087186`, core
 `d54cbbe3df` and signed writer DuckLake `417a9117f5`/Quack `f96420ed46`. Direct Java
-Quack now advertises driver `0.13.0`; its no-DuckDB-JDBC qualification stays separate.
+Quack's original qualification advertised driver `0.13.0`; the current candidate
+uses `0.14.0`. Its no-DuckDB-JDBC qualification stays separate.
 The [driver update verification](../dev-docs/archive/UPGRADE-QUACK-JDBC-0.13.0-2026-11-03.md)
 does not change the embedded JDBC, corpus, extension or preview engine pins, or
 relabel earlier full-suite evidence as having used the new driver.

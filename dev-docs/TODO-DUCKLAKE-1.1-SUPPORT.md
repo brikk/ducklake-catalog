@@ -8,7 +8,7 @@ dated execution evidence are preserved in
 [the history](archive/DUCKLAKE-1.1-SUPPORT-HISTORY-2026-10-28.md).
 
 Development is preparing DuckDB 2.0.1 / JDBC 2.0.1.0, signed DuckLake `08089b16dc`
-and Quack `3bc63c01f8`; the separate Java Quack driver update is pending. The native
+and Quack `3bc63c01f8`, with owner-verified Java Quack driver `0.14.0`. The native
 Quack metadata-only READ_ONLY reader is blocked by the new extension's explicit
 refusal, with no read/write fallback. See [candidate evidence](UPGRADE-DUCKDB-2.0.1.md).
 Published artifacts keep their original qualification. Reads remain explicit/

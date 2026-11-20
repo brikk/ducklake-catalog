@@ -307,14 +307,37 @@ class TestSpec11Evolution {
     }
 
     @Test
-    fun shippingNonliteralAddedFieldHistoryIsRejectedRatherThanInventingNull() {
+    fun nativeNonliteralAddedFieldIsRejectedWithoutChangingExistingRows() {
         val name = name()
-        // This is the shipping-native #93 defect, not a claim that the ALTER should succeed.
-        // The pristine newer upstream check separately requires the ALTER to be rejected natively.
         server.native(
             ("CREATE TABLE lake.$name(id INTEGER,s STRUCT(a INTEGER)); INSERT INTO " +
-                "lake.$name VALUES(1,{'a':1}); ") + "ALTER TABLE lake.$name ADD COLUMN s.f INTEGER DEFAULT 1+1"
+                "lake.$name VALUES(1,{'a':1})")
         )
+        val before = read { reader.currentSnapshotId }
+        assertThatThrownBy { server.native("ALTER TABLE lake.$name ADD COLUMN s.f INTEGER DEFAULT 1+1") }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("non-literal default")
+        read {
+            assertThat(reader.currentSnapshotId).isEqualTo(before)
+            assertThat(rows(table(name).tableId, before))
+                .containsExactly(listOf(1, linkedMapOf("a" to 1)))
+        }
+    }
+
+    @Test
+    fun legacyNonliteralAddedFieldHistoryIsRejectedRatherThanInventingNull() {
+        val name = name()
+        // 2.0.1 fixes the producer defect (#93). Author its old metadata shape explicitly
+        // so the independent reader refusal stays covered instead of dropping that regression.
+        server.native("CREATE TABLE lake.$name(id INTEGER,s STRUCT(a INTEGER)); " +
+            "INSERT INTO lake.$name VALUES(1,{'a':1}); ALTER TABLE lake.$name ADD COLUMN s.f INTEGER")
+        val tableId = read { table(name).tableId }
+        server.connection().use { c -> c.createStatement().use { s ->
+            assertThat(s.executeUpdate("UPDATE ducklake_column SET initial_default=NULL," +
+                "default_value='1+1',default_value_type='expression' " +
+                "WHERE table_id=$tableId AND column_name='f' AND parent_column IS NOT NULL"))
+                .isEqualTo(1)
+        } }
         assertThatThrownBy {
                 read {
                     val table = table(name)

@@ -8,7 +8,7 @@
 - Development upgrade candidate: **DuckDB 2.0.1 / JDBC 2.0.1.0**. This is
   [preparation, not full promotion](../dev-docs/UPGRADE-DUCKDB-2.0.1.md). Published
   0.18.0 and earlier artifacts retain their original dependencies/qualification.
-- Optional direct Java Quack JDBC: **0.13.0**; see the [driver update verification](../dev-docs/archive/UPGRADE-QUACK-JDBC-0.13.0-2026-11-03.md).
+- Optional direct Java Quack JDBC candidate: **0.14.0**; see the [current adoption record](../dev-docs/UPGRADE-DUCKDB-2.0.1.md).
   It fixes read transactions aborting after a result is closed early ([diagnosis](../dev-docs/archive/QUACK-TRANSACTION-DIAGNOSIS-2026-11-03.md)). Do not use 0.12.0 or older for direct read sessions.
 - Published libraries target **Java 17**. Building the repository requires JDK 25.
 - Applications supply their JDBC drivers and access to the data-file location.
@@ -19,7 +19,7 @@
 | MySQL | `jdbc:mysql://host/catalog` | Supply the MySQL JDBC driver; transactional-DDL limits still apply |
 | Local DuckDB | `jdbc:duckdb:/path/catalog.db` | Candidate DuckDB JDBC 2.0.1.0 |
 | Native Quack | `jdbc:duckdb:quack://host:9494?metadata_catalog=lake_meta` | Candidate JDBC 2.0.1.0; opt-in metadata-only READ_ONLY initialization is blocked |
-| Direct Java Quack | `jdbc:quack://host:9494` | `dev.brikk.duckdb:quack-jdbc:0.13.0`; optional `/existing-server-catalog` |
+| Direct Java Quack | `jdbc:quack://host:9494` | `dev.brikk.duckdb:quack-jdbc:0.14.0`; optional `/existing-server-catalog` |
 
 Pass Quack tokens in `catalogDatabasePassword`, not shared URLs. The direct Java
 route uses ordinary remote JDBC transactions and does not require embedded DuckDB
@@ -28,7 +28,7 @@ in the client process. Quack serves metadata, not Parquet data access.
 **2.0.1 preparation:** native Quack refuses `READ_ONLY` attachments. The opt-in
 final-1.1 native Quack reader keeps that option and fails closed; it does not retry
 read/write. This is separate from the default native Quack 1.0 writable route and
-from the pending Java Quack JDBC update. Existing positive read-route tests remain
+from the adopted Java Quack JDBC 0.14.0. Existing positive read-route tests remain
 unchanged and are not waived. See the [upgrade blocker](../dev-docs/UPGRADE-DUCKDB-2.0.1.md).
 
 Catalog-owned logs and diagnostic exceptions redact URLs containing user-info or

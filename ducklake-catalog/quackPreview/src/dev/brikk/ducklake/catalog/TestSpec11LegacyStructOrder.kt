@@ -36,7 +36,7 @@ class TestSpec11LegacyStructOrder {
             PreviewQuackServer("1.1", "1.1-genuine-legacy-order", seedCatalog = database).use { server ->
                 server.start()
                 // Read the genuine seed immediately after migration. The separate strict native
-                // check runs the WHOLE pristine SLT: the shipping peer cannot execute its DELETE.
+                // task verifies the WHOLE pristine SLT, including DELETE, on the 2.0.1 candidate.
                 verifyTables(server)
             }
         } finally {
