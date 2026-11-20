@@ -77,8 +77,9 @@ still false. Peer provenance is observed in-session, not historical file provena
 
 Both owned plugin agents must qualify their use of these distinctions and scans;
 no plugin changes/verification are claimed. R05 supplies explicit hierarchy/path interpretation;
-R06 owns other routes/backends. The separate strict R04 migration gate fails on the
-shipped peer, so exposure of raw bounds is not a migration/optimization endorsement.
+R06 owns other routes/backends. The strict R04 migration gate failed on the original
+2.0.0 peer and now passes unchanged on the [2.0.1 candidate](UPGRADE-DUCKDB-2.0.1.md).
+Raw-bound exposure is still not a migration/optimization endorsement or consumer qualification.
 
 ## R05 implemented hierarchy/path handoff
 
@@ -324,8 +325,9 @@ decoder. Geometry metadata is not geometry payload/scan qualification.
 Both owned agents still need scan/CDC/cancellation/lease/worker evidence and a
 coordinated rollout decision; none is inferred from library tests. Default-on
 reads, artifact upgrades, 1.1 writes, migration and physical cleanup are not enabled.
-Strict R02/R03/R04 and deferred M01 failures remain visible; full native acceptance
-is not marked green. R07 as a whole remains open at this external approval boundary.
+Historical R02/R04 failures remain recorded; their unchanged native tasks now pass
+on the 2.0.1 candidate. R03/M01 failures and the native Quack READ_ONLY route blocker
+remain visible; full native acceptance is not green. R07 stays open at this boundary.
 
 | Metadata | Representation | Consumer obligation |
 |---|---|---|

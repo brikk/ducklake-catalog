@@ -1,5 +1,9 @@
 # Maintained DuckDB 2.0.0 promotion — October 21, 2026
 
+For the current development upgrade, see [2.0.1 preparation](UPGRADE-DUCKDB-2.0.1.md).
+The evidence below remains the original 2.0.0 qualification, not recertification of
+2.0.1 or of the pending Java Quack JDBC update.
+
 The later [JDBC2.0.0.1 patch adoption](archive/UPGRADE-DUCKDB-JDBC-2.0.0.1-2026-11-02.md)
 updates only the development JDBC dependency and result handling. Core/server/
 extensions and the original October21 evidence below are unchanged.

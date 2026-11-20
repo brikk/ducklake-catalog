@@ -158,8 +158,8 @@ internal class TestFloatingTextPortability {
     private fun requirePinnedCore(c: Connection) {
         c.createStatement().use { s -> s.executeQuery("PRAGMA version").use { rows ->
             assertThat(rows.next()).isTrue()
-            assertThat(rows.getString(1)).isEqualTo("v2.0.0")
-            assertThat(rows.getString(2)).isEqualTo("d54cbbe3df")
+            assertThat(rows.getString(1)).isEqualTo("v2.0.1")
+            assertThat(rows.getString(2)).isEqualTo("8d78114e90")
         } }
     }
 }

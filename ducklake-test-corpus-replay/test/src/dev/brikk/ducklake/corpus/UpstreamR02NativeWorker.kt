@@ -55,7 +55,7 @@ internal object UpstreamR02NativeWorker {
             connection.createStatement().use { statement ->
                 statement.execute("LOAD ducklake")
                 statement.executeQuery("PRAGMA version").use { result ->
-                    check(result.next() && result.getString(1) == "v2.0.0" && result.getString(2) == "d54cbbe3df")
+                    check(result.next() && result.getString(1) == "v2.0.1" && result.getString(2) == "8d78114e90")
                 }
                 statement
                     .executeQuery(
@@ -63,14 +63,14 @@ internal object UpstreamR02NativeWorker {
                             "extension_name='ducklake'")
                     )
                     .use { result ->
-                        check(result.next() && result.getString(1) == "417a9117f5" && result.getString(2) == "core")
+                    check(result.next() && result.getString(1) == "08089b16dc" && result.getString(2) == "core")
                     }
                 statement.executeQuery("SELECT current_setting('allow_unsigned_extensions')").use { result ->
                     check(result.next() && !result.getBoolean(1))
                 }
                 println(
-                    ("STRICT NATIVE PEER: JDBC 2.0.0.1, core d54cbbe3df, signed core DuckLake " +
-                        "417a9117f5, unsigned=false")
+                    ("STRICT NATIVE PEER: JDBC 2.0.1.0, core 8d78114e90, signed core DuckLake " +
+                        "08089b16dc, unsigned=false")
                 )
             }
         }

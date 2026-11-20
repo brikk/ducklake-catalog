@@ -59,7 +59,7 @@ public final class JdbcResultProbe {
     public static void main(String[] args) throws Exception {
         try (Connection c = DriverManager.getConnection("jdbc:duckdb:")) {
             try (var s = c.createStatement(); var r = s.executeQuery("PRAGMA version")) {
-                require(r.next() && r.getString(1).equals("v2.0.0") && r.getString(2).equals("d54cbbe3df"),
+                require(r.next() && r.getString(1).equals("v2.0.1") && r.getString(2).equals("8d78114e90"),
                     "changed native core");
             }
             switch (args[0]) {

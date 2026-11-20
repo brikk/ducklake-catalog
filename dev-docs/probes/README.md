@@ -27,7 +27,9 @@ script supports the same options.
 
 - `duckdb2_readiness.py`, `duckdb2_quack.py` and `verify_duckdb2_preview.py` use
   [`duckdb2-preview-lock.json`](duckdb2-preview-lock.json) for the frozen preview or
-  [`duckdb2-release-lock.json`](duckdb2-release-lock.json) for official 2.0 provenance.
+   [`duckdb2-release-lock.json`](duckdb2-release-lock.json) for the current official
+   2.0.1 candidate provenance. Its corpus source stays at the existing pristine
+   revision; the runtime extension source and corpus are no longer identical.
   Select `--expected-format 1.1` explicitly for shipping readiness/migration rehearsals.
   Do not repin historical fixtures to make new binaries pass old provenance assertions.
 - `prepare_corpus_data.py` fetches only eight checksum-pinned upstream Parquet fixtures

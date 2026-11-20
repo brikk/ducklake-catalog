@@ -12,7 +12,7 @@ internal class TestTupleResultRendering {
     private fun requirePatchedGetters() {
 
         val jar = Path.of(DuckDBDriver::class.java.protectionDomain.codeSource.location.toURI())
-        assertThat(jar.fileName.toString()).isEqualTo("duckdb_jdbc-2.0.0.1.jar")
+        assertThat(jar.fileName.toString()).isEqualTo("duckdb_jdbc-2.0.1.0.jar")
     }
     private fun verify(expression: String, expected: String) {
         DriverManager.getConnection("jdbc:duckdb:").use { c -> c.createStatement().use { s ->

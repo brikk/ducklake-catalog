@@ -239,10 +239,10 @@ internal class PreviewQuackServer(
         private val target = System.getProperty("ducklake.quack.target", "release").also {
             require(it in setOf("release", "alpha49096")) { "Unknown explicit Quack test target $it" }
         }
-        val VERSION = if (target == "release") "v2.0.0" else "v2.0.0-alpha49096"
-        val CORE = if (target == "release") "d54cbbe3df" else "2ec7e8401c"
-        val QUACK = if (target == "release") "f96420ed46" else "e7a9be3f8c"
-        const val DUCKLAKE = "417a9117f5"
+        val VERSION = if (target == "release") "v2.0.1" else "v2.0.0-alpha49096"
+        val CORE = if (target == "release") "8d78114e90" else "2ec7e8401c"
+        val QUACK = if (target == "release") "3bc63c01f8" else "e7a9be3f8c"
+        val DUCKLAKE = if (target == "release") "08089b16dc" else "417a9117f5"
         private const val DRIVER_SHA256 = "0935b75d3aa86a320b9f1d0330fbd8dfa551c4c2505aa11cc1be612dfdf455e0"
 
         fun literal(value: String): String = "'" + value.replace("'", "''") + "'"

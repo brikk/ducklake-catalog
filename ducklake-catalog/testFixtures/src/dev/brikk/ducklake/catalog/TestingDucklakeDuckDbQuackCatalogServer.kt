@@ -98,7 +98,7 @@ class TestingDucklakeDuckDbQuackCatalogServer : AutoCloseable {
             // rebuilds when the inputs are unchanged. The image build pulls the
             // DuckDB CLI binary and the core Quack extension; cost amortizes
             // across the full test suite.
-            return ImageFromDockerfile("brikk-ducklake-quack-server:2.0.0", false)
+            return ImageFromDockerfile("brikk-ducklake-quack-server:2.0.1", false)
                 .withFileFromClasspath("Dockerfile", "docker/quack-server/Dockerfile")
                 .withFileFromClasspath("entrypoint.sh", "docker/quack-server/entrypoint.sh")
         }

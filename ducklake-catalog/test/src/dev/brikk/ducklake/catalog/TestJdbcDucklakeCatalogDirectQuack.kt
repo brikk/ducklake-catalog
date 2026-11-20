@@ -226,7 +226,7 @@ class TestJdbcDucklakeCatalogDirectQuack {
             connection.createStatement().use { statement ->
                 statement.executeQuery("SELECT version()").use { rows ->
                     assertThat(rows.next()).isTrue()
-                    assertThat(rows.getString(1)).isEqualTo("v2.0.0")
+                    assertThat(rows.getString(1)).isEqualTo("v2.0.1")
                 }
             }
         }

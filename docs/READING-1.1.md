@@ -1,5 +1,10 @@
 # Conservative DuckLake 1.1 reads
 
+**Current development upgrade:** DuckDB 2.0.1/JDBC 2.0.1.0 preparation is not a
+new certification of this tier. Native Quack rejects its `READ_ONLY` metadata
+attachment; the initializer keeps that guard and fails closed. The separate Java
+Quack driver update is pending. [Candidate status](../dev-docs/UPGRADE-DUCKDB-2.0.1.md).
+
 **Implementation milestone complete, October 25, 2026**, for the declared opt-in
 development scope below. The [closeout checkpoint](../dev-docs/R07-SCOPE-AND-QUALITY-CHECKPOINT.md)
 records accepted library/connector revisions, final-code checks, reused evidence

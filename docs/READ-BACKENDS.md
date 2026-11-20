@@ -1,5 +1,10 @@
 # Final-1.1 read backend qualification
 
+**2.0.1 development candidate:** the original qualification below does not certify
+the upgrade. In particular, native Quack now refuses the metadata-only `READ_ONLY`
+attachment, and that reader remains fail-closed. The Java driver update is pending.
+See [upgrade preparation and blockers](../dev-docs/UPGRADE-DUCKDB-2.0.1.md).
+
 **R06's owner-approved read scope is qualified in 0.13.0.** The guarded
 tier covers three DuckDB-backed routes, [PostgreSQL evolution](READ-POSTGRES-1.1.md)
 and a narrower [existing-MySQL read-only subset](READ-MYSQL-1.1.md). Native MySQL
@@ -104,8 +109,10 @@ necessary model change follows the documented version/consumer coordination poli
 not a compatibility veto or silent break. Neither SQL backend is newly certified by
 the existing maintained 1.0 tests. R07 rollout also remains separate.
 
-The separate R02–R04 native defects remain parked; this transport work neither fixes
-nor waives them. No plugin implementation, 1.1 writer, migration or physical cleanup
+The original R02–R04 failures remain recorded. On the 2.0.1 candidate the unchanged
+R02 and R04 strict native tasks pass, while R03 interval-flush precision still fails;
+see the [scoped rerun](../dev-docs/UPGRADE-DUCKDB-2.0.1.md). That is not complete
+transport/consumer qualification. No plugin implementation, 1.1 writer, migration or physical cleanup
 is enabled. See [execution evidence](../dev-docs/TODO-DUCKLAKE-1.1-SUPPORT.md).
 
 R07's [guarded library acceptance](../dev-docs/FINAL-1.1-R07-READ-ACCEPTANCE.md) adds

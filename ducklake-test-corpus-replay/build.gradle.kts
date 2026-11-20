@@ -76,7 +76,8 @@ detekt {
 }
 
 // Replays the upstream DuckLake sqllogictest corpus (git submodule at ./ducklake,
-// pinned to the release branch matching our DuckDB version) through an embedded
+// retained at the existing pristine regression revision, independently of the newer
+// candidate DuckDB/extension binaries) through an embedded
 // DuckDB oracle, and optionally mirrors lake reads through a ReplayReadEngine
 // (Trino / Doris adapters live in those modules, not here — this module stays
 // engine-agnostic).

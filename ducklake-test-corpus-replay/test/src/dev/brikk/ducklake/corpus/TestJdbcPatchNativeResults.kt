@@ -56,7 +56,7 @@ internal class TestJdbcPatchNativeResults {
 
     @Test fun resolvedRuntimeIsTheExactPublishedPatch() {
         val jar = Path.of(DuckDBDriver::class.java.protectionDomain.codeSource.location.toURI())
-        assertThat(jar.fileName.toString()).isEqualTo("duckdb_jdbc-2.0.0.1.jar")
+        assertThat(jar.fileName.toString()).isEqualTo("duckdb_jdbc-2.0.1.0.jar")
         val sha = MessageDigest.getInstance("SHA-256")
         Files.newInputStream(jar).use { input ->
             val buffer = ByteArray(65536)
@@ -67,6 +67,6 @@ internal class TestJdbcPatchNativeResults {
             }
         }
         assertThat(sha.digest().joinToString("") { "%02x".format(it) })
-            .isEqualTo("6cb8b0e0fc51b2e45aead2d2c1e1fd09dd10267db2966e69aaab0de67319f826")
+            .isEqualTo("3f55cea5cac918c8b4f0519be019f2323fffbdc482dfcd5f73f54189ba9ad5ce")
     }
 }

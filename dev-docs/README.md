@@ -8,7 +8,8 @@ live in [the user documentation](../docs/README.md).
 | Document | Purpose |
 |---|---|
 | [Upstream TODO](TODO-UPSTREAM-FOLLOWUPS-2026-10-13.md) | Active UF IDs and shipping-artifact checkpoint |
-| [DuckDB 2.0 upgrade](UPGRADE-DUCKDB-2.0.0.md) | Shipping pins, read/write support, verification and rollback |
+| [DuckDB 2.0.1 preparation](UPGRADE-DUCKDB-2.0.1.md) | Candidate pins, native READ_ONLY blocker and pending Java Quack update |
+| [DuckDB 2.0 qualification](UPGRADE-DUCKDB-2.0.0.md) | Original shipping evidence, read/write support and rollback |
 | [1.1 support TODO](TODO-DUCKLAKE-1.1-SUPPORT.md) | Remaining read acceptance, native-backend gates and deferred write work |
 | [Upstream 1.1 read tests](UPSTREAM-1.1-READ-TESTS.md) | Pristine upstream JVM mirrors and newer regressions queued by capability |
 | [Triaged work queue](BACKLOG.md) | Reproduced defects and delivery controls; capabilities/qualification kept separate |

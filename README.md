@@ -145,18 +145,24 @@ Update consumers to matching published artifacts before deployment.
 
 ## DuckDB catalog transports
 
-The maintained runtime/test lane uses DuckDB JDBC **2.0.0.1** and a matching
-DuckDB **2.0.0** Quack server. For an initialized DuckLake 1.0 metadata catalog:
+Development is preparing DuckDB JDBC **2.0.1.0** and a matching DuckDB **2.0.1**
+Quack server. This is not a completed promotion: the Java Quack driver update is
+pending, and native Quack's opt-in metadata-only `READ_ONLY` attachment is refused
+by the new native extension. Its guard is retained, not replaced with read/write.
+See [candidate status and verification](dev-docs/UPGRADE-DUCKDB-2.0.1.md).
+Published 0.18.0 artifacts retain their original runtime lane.
+For an initialized DuckLake 1.0 metadata catalog:
 
 | Route | `DucklakeCatalogConfig.catalogDatabaseUrl` | Required runtime driver |
 |---|---|---|
-| Local DuckDB file | `jdbc:duckdb:/path/catalog.db` | `org.duckdb:duckdb_jdbc:2.0.0.1` |
-| Native Quack client | `jdbc:duckdb:quack://host:9494?metadata_catalog=lake_meta` | DuckDB JDBC 2.0.0.1, native Quack/DuckLake extensions |
+| Local DuckDB file | `jdbc:duckdb:/path/catalog.db` | Candidate `org.duckdb:duckdb_jdbc:2.0.1.0` |
+| Native Quack client | `jdbc:duckdb:quack://host:9494?metadata_catalog=lake_meta` | Candidate JDBC 2.0.1.0; opt-in final-1.1 native reader blocked |
 | Direct Java Quack client | `jdbc:quack://host:9494` (optionally `/existing-server-catalog`) | `dev.brikk.duckdb:quack-jdbc:0.13.0` |
 
 For both remote routes, pass the token in `catalogDatabasePassword`, not in shared
 URLs. The direct Java route uses ordinary remote JDBC transactions and does not
-need embedded DuckDB in the client process. Match native clients and servers to 2.0.0.
+need embedded DuckDB in the client process. Candidate native clients/servers are
+matched to 2.0.1; the separate Java driver's pin remains unchanged pending its update.
 Applications supply their JDBC drivers. Local/direct JDBC routes expect initialized
 metadata; the native Quack route uses DuckLake `ATTACH`, which can bootstrap missing
 metadata through the native extension. No 1.1 migration is enabled by this library.
@@ -171,8 +177,10 @@ is separate from the earlier full engine/corpus qualification.
 
 ## Compatibility status
 
-- **Maintained lane (0.13.0):** DuckLake **1.0**, DuckDB/JDBC **2.0.0 / 2.0.0.1**,
-  with optional direct Java Quack JDBC **0.13.0**. The catalog library targets Java 17;
+- **Development preparation (0.19.0-SNAPSHOT):** DuckLake **1.0** writes,
+  DuckDB/JDBC **2.0.1 / 2.0.1.0**, with Java Quack JDBC **0.13.0** retained pending
+  its separate update. Qualification is incomplete, including the native READ_ONLY
+  route blocker above. The catalog library targets Java 17;
   building it requires JDK 25.
 - **DuckLake 1.1 / DuckDB 2.0:** a [limited opt-in read tier](docs/READING-1.1.md)
   is available through direct Java Quack for root-schema catalogs. It is not full

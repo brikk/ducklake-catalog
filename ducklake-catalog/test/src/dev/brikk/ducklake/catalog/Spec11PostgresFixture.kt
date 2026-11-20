@@ -49,8 +49,8 @@ internal class Spec11PostgresFixture(
             beforeAttach = { s ->
                 s.executeQuery("PRAGMA version").use { r ->
                     check(r.next())
-                    assertThat(r.getString(1)).isEqualTo("v2.0.0")
-                    assertThat(r.getString(2)).isEqualTo("d54cbbe3df")
+                    assertThat(r.getString(1)).isEqualTo("v2.0.1")
+                    assertThat(r.getString(2)).isEqualTo("8d78114e90")
                 }
                 s.executeQuery(
                         "SELECT extension_name,extension_version,installed_from FROM duckdb_extensions() " +
@@ -59,12 +59,12 @@ internal class Spec11PostgresFixture(
                     .use { r ->
                         check(r.next())
                         assertThat(r.getString(1)).isEqualTo("ducklake")
-                        assertThat(r.getString(2)).isEqualTo("417a9117f5")
+                        assertThat(r.getString(2)).isEqualTo("08089b16dc")
                         assertThat(r.getString(3)).isEqualTo("core")
                         check(r.next())
                         println("R06 PostgreSQL scanner: ${r.getString(2)} from ${r.getString(3)}")
                         assertThat(r.getString(1)).isEqualTo("postgres_scanner")
-                        assertThat(r.getString(2)).isEqualTo("c0f5a3c0c4")
+                        assertThat(r.getString(2)).isEqualTo("8b9d0bbe8d")
                         assertThat(r.getString(3)).isEqualTo("core")
                     }
                 s.executeQuery("SELECT current_setting('allow_unsigned_extensions')").use { r ->

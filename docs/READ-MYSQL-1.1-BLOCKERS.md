@@ -7,10 +7,27 @@ MySQL 1.1 catalogs separately from upgrades and writes. That
 remain real, visible gates for their own native operations and unsupported types;
 they have not been fixed, waived or replaced with retagged 1.0 fixtures.
 
-Locked diagnostic lane: DuckDB JDBC 2.0.0.0, core `d54cbbe3df`, signed DuckLake
+Original diagnostic lane: DuckDB JDBC 2.0.0.0, core `d54cbbe3df`, signed DuckLake
 `417a9117f5`, signed MySQL scanner `f7fc0d4271`, existing MySQL 8.4 test image.
-The scanner revision is additionally recorded, not upgraded. No dependency,
-corpus, format-layout pin, writer guard or migration default changes.
+Those identities and failures remain historical evidence; they are not rewritten
+to describe the newer candidate.
+
+## November 20: unchanged gates on the 2.0.1 candidate
+
+Rerun with JDBC `2.0.1.0`, core `8d78114e90`, signed DuckLake `08089b16dc` and
+MySQL scanner `e04d8eef94`:
+
+- Catalog native task: **6 tests, 1 pass, 5 failures, 0 errors/skips**.
+  `nativeTimestampStorageMustPreserveMicroseconds` now passes. Migration, inline
+  STRUCT, retyping, JSON storage and exact HUGEINT identity still fail.
+- Pristine native corpus task: **4 tests, 4 failures, 0 errors/skips**.
+  Integer inline reads still report expected INTEGER/read BIGINT; lifecycle and
+  repeated-default-insert failures also remain.
+
+Original SQL, goldens and desired-value assertions are unchanged. This is not a
+native MySQL promotion or permission to expand the qualified existing-catalog read
+subset. Evidence: `/tmp/opencode/duckdb-2.0.1-upgrade/strict-gates/`;
+[overall candidate status](../dev-docs/UPGRADE-DUCKDB-2.0.1.md).
 
 ## Reproduce
 
@@ -21,8 +38,8 @@ mise exec -- ./gradlew :ducklake-test-corpus-replay:upstreamMySqlNativeTest \
   --rerun-tasks --no-configuration-cache --no-daemon
 ```
 
-The expanded native fixture task reports **6 tests, 6 failures, 0 errors, 0 skips**;
-the pristine corpus task reports **4 tests, 4 failures, 0 errors, 0 skips**. Both are
+The original 2.0.0 expanded native fixture task reported **6 tests, 6 failures, 0 errors, 0 skips**;
+the pristine corpus task reported **4 tests, 4 failures, 0 errors, 0 skips**. Both are
 separate from `check`, like the existing R02–R04 native tasks. They are not
 expected-error assertions, skipped tests or shipping passes. Maintained green
 verification qualifies only the declared direct-JDBC read subset, not these native

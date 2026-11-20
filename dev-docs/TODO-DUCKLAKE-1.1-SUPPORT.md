@@ -7,9 +7,12 @@ remains open. Current scope and exact external gates are in
 dated execution evidence are preserved in
 [the history](archive/DUCKLAKE-1.1-SUPPORT-HISTORY-2026-10-28.md).
 
-Maintained pins remain DuckDB 2.0.0 / JDBC 2.0.0.1, signed DuckLake `417a9117f5`
-and Quack `f96420ed46`. Reads remain explicit/default-off; all 1.1 writes remain
-disabled. A completed implementation is not blanket format or production acceptance.
+Development is preparing DuckDB 2.0.1 / JDBC 2.0.1.0, signed DuckLake `08089b16dc`
+and Quack `3bc63c01f8`; the separate Java Quack driver update is pending. The native
+Quack metadata-only READ_ONLY reader is blocked by the new extension's explicit
+refusal, with no read/write fallback. See [candidate evidence](UPGRADE-DUCKDB-2.0.1.md).
+Published artifacts keep their original qualification. Reads remain explicit/
+default-off; all 1.1 writes stay disabled. This is not full promotion.
 
 **Classification after triage:** R02/R04 are external-artifact acceptance gates;
 R03 includes a reproduced native producer failure; R07 is remaining engine/rollout
@@ -25,8 +28,9 @@ These are not eleven confirmed JVM bugs. Current reproduced defects are in
   evolution, and handle physically reordered legacy STRUCTs without positional
   value swaps. Historical reads and CDC must use their intended target schema.
   Guarded reader implementation is committed as `91af736`; closure is paused until
-  an installable, qualified DuckLake build bundles the fixes listed in the checkpoint. JVM
-  passes do not waive those strict native failures.
+  updated artifact/transport/consumer qualification is complete. The unchanged strict
+  native R02 task now passes all three cases on the 2.0.1 candidate; the driver/native
+  read-route boundaries above still prevent a blanket acceptance claim.
 - [ ] **R03 — Remaining inline types and edge values.** Qualify TIME/TIME_NS/TIMETZ,
   INTERVAL, VARIANT and other outstanding types, including nested values, nanoseconds,
   offsets, infinities and TIME 24:00. Define lossless Java values or explicit narrow
@@ -41,7 +45,8 @@ These are not eleven confirmed JVM bugs. Current reproduced defects are in
   verification. Missing metadata is unknown, never false/zero/exact. Keep old
   statistics/pruning fallbacks safe. The additive companion is implemented and
   verified; raw metadata presence does not qualify optimization/hierarchy. Native
-  migrated-bound acceptance remains a separate failing gate.
+   migrated-bound task now passes unchanged on 2.0.1 (1/1), without enabling typed
+   pruning/exact aggregates or certifying the remaining transport/consumer work.
 - [ ] **R07 — Read acceptance and rollout.** Run maintained/frozen ABI/wire controls,
   matching pristine full corpus, strict native gates and real native↔JVM fixtures:
   file/inline mixes, delete vectors, snapshot-tagged rows/deletes, history/CDC,
@@ -57,8 +62,10 @@ These are not eleven confirmed JVM bugs. Current reproduced defects are in
 
 - [ ] **M01 — Native MySQL creation/upgrade/mutation/scanner acceptance.** Preserve
   `:ducklake-catalog:final11MySqlNativeTest` and
-  `:ducklake-test-corpus-replay:upstreamMySqlNativeTest`: 6 and 4 native failures,
-  respectively, zero skips. Fixes/build/pin decisions need separate approval before
+  `:ducklake-test-corpus-replay:upstreamMySqlNativeTest`: the 2.0.1 candidate has
+  5/6 and 4/4 native failures, respectively, zero skips (timestamp precision now
+  passes). The approved engine pin update does not reopen these capabilities; further
+  fixes/build decisions need separate approval before
   reopening native migration, schema mutation, scanner SQL or lossy/unmaterializable
   inline types. Existing direct-JDBC reads do not certify these operations. See
   [reproducers](../docs/READ-MYSQL-1.1-BLOCKERS.md); no native failure is waived.

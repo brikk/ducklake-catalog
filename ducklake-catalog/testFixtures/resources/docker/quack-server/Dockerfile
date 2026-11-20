@@ -4,12 +4,12 @@
 # that breaks the connection-id self-RPC loop documented upstream in
 # duckdb/ducklake's scripts/run_quack_tests.py.
 #
-# Pinned to match duckdb_jdbc:2.0.0.0 on the client side. Bumping this version
+# Pinned to match duckdb_jdbc:2.0.1.0 on the client side. Bumping this version
 # requires the matching bump in gradle/libs.versions.toml (key: `duckdb`).
 
 FROM debian:bookworm-slim
 
-ARG DUCKDB_VERSION=v2.0.0
+ARG DUCKDB_VERSION=v2.0.1
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -21,8 +21,8 @@ RUN apt-get update \
 # `aarch64`).
 RUN set -eu; \
     case "$(uname -m)" in \
-    x86_64)  DUCKDB_ARCH=amd64; DUCKDB_SHA256=c6507206baf7793c6013dbd82368469a45f20dc0e17a6f92f204602f652ed2bc ;; \
-    aarch64) DUCKDB_ARCH=arm64; DUCKDB_SHA256=859e1875d2a9515fbb4bf8871061437a14af82320da68c753f094c4b776348fe ;; \
+    x86_64)  DUCKDB_ARCH=amd64; DUCKDB_SHA256=b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca ;; \
+    aarch64) DUCKDB_ARCH=arm64; DUCKDB_SHA256=84e37891fcc45c887e30220f51a4914995cd8174139e87f8efd311ac83c956a7 ;; \
         *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;; \
     esac; \
     curl -fsSL "https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/duckdb-cli-linux-${DUCKDB_ARCH}.tar.gz" -o /tmp/duckdb.tar.gz; \
@@ -35,7 +35,12 @@ RUN set -eu; \
 # pay the network round-trip. Quack ships as a core extension as of DuckDB
 # 1.5.3 (announced 2026-05-20), so the stable repo is sufficient — no
 # core_nightly or -unsigned flag required.
-RUN duckdb -c "INSTALL quack;"
+RUN duckdb -no-agent -batch -bail -c "INSTALL quack; LOAD quack; \
+    SELECT CASE WHEN version() = 'v2.0.1' \
+    AND (SELECT source_id FROM pragma_version()) = '8d78114e90' \
+    AND (SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'quack') = '3bc63c01f8' \
+    AND NOT current_setting('allow_unsigned_extensions') \
+    THEN true ELSE error('Unexpected signed Quack/core release identity') END;"
 
 COPY entrypoint.sh /usr/local/bin/quack-entrypoint.sh
 RUN chmod +x /usr/local/bin/quack-entrypoint.sh

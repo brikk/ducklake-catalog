@@ -70,8 +70,8 @@ internal class Spec11DuckDbBackendFixture(
                 requirePinnedJdbc()
                 s.executeQuery("PRAGMA version").use { r ->
                     assertThat(r.next()).isTrue()
-                    assertThat(r.getString(1)).isEqualTo("v2.0.0")
-                    assertThat(r.getString(2)).isEqualTo("d54cbbe3df")
+                    assertThat(r.getString(1)).isEqualTo("v2.0.1")
+                    assertThat(r.getString(2)).isEqualTo("8d78114e90")
                 }
                 s.executeQuery(
                         ("SELECT extension_version,current_setting('allow_unsigned_extensions') " +
@@ -79,7 +79,7 @@ internal class Spec11DuckDbBackendFixture(
                     )
                     .use { r ->
                         assertThat(r.next()).isTrue()
-                        assertThat(r.getString(1)).isEqualTo("417a9117f5")
+                        assertThat(r.getString(1)).isEqualTo("08089b16dc")
                         assertThat(r.getBoolean(2)).isFalse()
                     }
                 if (server != null) {
@@ -89,7 +89,7 @@ internal class Spec11DuckDbBackendFixture(
                         )
                         .use { r ->
                             assertThat(r.next()).isTrue()
-                            assertThat(r.getString(1)).isEqualTo("f96420ed46")
+                            assertThat(r.getString(1)).isEqualTo("3bc63c01f8")
                         }
                 }
             }
@@ -170,9 +170,9 @@ internal class Spec11DuckDbBackendFixture(
 
     companion object {
         fun requirePinnedJdbc() {
-            assertThat(jdbcSha256).isEqualTo("6cb8b0e0fc51b2e45aead2d2c1e1fd09dd10267db2966e69aaab0de67319f826")
+            assertThat(jdbcSha256).isEqualTo("3f55cea5cac918c8b4f0519be019f2323fffbdc482dfcd5f73f54189ba9ad5ce")
         }
-        // Maven Central org.duckdb:duckdb_jdbc:2.0.0.1.jar.sha256, checked independently of driverVersion.
+        // Maven Central org.duckdb:duckdb_jdbc:2.0.1.0.jar.sha256, checked independently of driverVersion.
         private val jdbcSha256: String by lazy {
             val jar = Path.of(Class.forName("org.duckdb.DuckDBDriver").protectionDomain.codeSource.location.toURI())
             val digest = MessageDigest.getInstance("SHA-256")

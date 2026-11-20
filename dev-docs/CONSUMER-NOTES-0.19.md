@@ -2,7 +2,23 @@
 
 Next snapshot candidate; not a published coordinate or consumer-rollout certification.
 Catalog/test fixtures, replay and SLT retain the aligned `0.19.0-SNAPSHOT` version.
-Only catalog implementation/tests/docs change; native dependencies and corpus pins do not.
+The original count/history increment changed only catalog implementation/tests/docs.
+The subsequent [2.0.1 preparation](UPGRADE-DUCKDB-2.0.1.md) updates DuckDB/JDBC,
+server/CI fixtures and runtime provenance; the corpus source remains unchanged.
+
+## Engine upgrade is not ready for publication
+
+DuckDB/JDBC are staged at `2.0.1 / 2.0.1.0`. The owner will supply the separate Java
+Quack JDBC update; its pin stays `0.13.0` meanwhile. Native Quack's opt-in final-1.1
+metadata-only `READ_ONLY` attachment is rejected by the shipped extension and remains
+fail-closed, independently of that Java driver. Existing positive route tests are not
+removed or skipped. Resolve the compatibility boundary and finish qualification before
+publishing or promoting this snapshot. No 1.1 writes/migration or connector rollout.
+Focused 2.0.1 evidence: 67 catalog and 28 getter/replay cases pass; the unchanged
+R02/R04 native tasks now pass (3/3 and 1/1). Interval precision, MySQL native gates
+and the positive native-Quack READ_ONLY reader remain failing. These are separate
+results, not an all-green upgrade. The Java 17 public-getter smoke passes; the new
+Java Quack driver and complete upgrade/consumer qualification remain pending.
 
 ## Adoption
 
@@ -26,7 +42,7 @@ No record/interface/constructor/JSON changes, no 1.1 writes/migration, no snapsh
 and no new physical cleanup permission. Neither Trino nor Doris is changed here; both
 should exercise their own count/planning/history adoption against the exact candidate.
 
-## Verification
+## Count/history increment verification (before the 2.0.1 preparation)
 
 Only affected catalog tests were run locally at the owner's request: **66 tests,
 zero failures/errors/skips**. These cover the new five-route count/history contracts,

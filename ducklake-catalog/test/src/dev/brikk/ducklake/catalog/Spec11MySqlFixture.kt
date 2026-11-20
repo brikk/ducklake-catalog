@@ -45,8 +45,8 @@ internal class Spec11MySqlFixture : AutoCloseable {
             beforeAttach = { s ->
                 s.executeQuery("PRAGMA version").use { r ->
                     check(r.next())
-                    assertThat(r.getString(1)).isEqualTo("v2.0.0")
-                    assertThat(r.getString(2)).isEqualTo("d54cbbe3df")
+                    assertThat(r.getString(1)).isEqualTo("v2.0.1")
+                    assertThat(r.getString(2)).isEqualTo("8d78114e90")
                 }
                 s.executeQuery(
                         "SELECT extension_name,extension_version,installed_from FROM duckdb_extensions() " +
@@ -54,10 +54,10 @@ internal class Spec11MySqlFixture : AutoCloseable {
                     )
                     .use { r ->
                         check(r.next())
-                        assertThat(r.getString(2)).isEqualTo("417a9117f5")
+                        assertThat(r.getString(2)).isEqualTo("08089b16dc")
                         assertThat(r.getString(3)).isEqualTo("core")
                         check(r.next())
-                        assertThat(r.getString(2)).isEqualTo("f7fc0d4271")
+                        assertThat(r.getString(2)).isEqualTo("e04d8eef94")
                         assertThat(r.getString(3)).isEqualTo("core")
                     }
                 s.executeQuery("SELECT current_setting('allow_unsigned_extensions')").use { r ->
