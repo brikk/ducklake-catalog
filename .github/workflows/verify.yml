@@ -1,0 +1,104 @@
+name: Verify Exact Revision
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        description: Full commit SHA or explicit refs/tags/... to verify
+        required: true
+        type: string
+      publication_channel:
+        type: string
+        default: verify
+      publication_ref:
+        type: string
+        required: true
+      full_corpus:
+        type: boolean
+        default: false
+    outputs:
+      verified_sha:
+        description: Checked out SHA, emitted only after every required check passes
+        value: ${{ jobs.check.outputs.verified_sha }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      verified_sha: ${{ steps.verified.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision }}
+          submodules: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Validate immutable checkout
+        env:
+          REQUESTED_REVISION: ${{ inputs.revision }}
+        run: python3 .github/scripts/publication_guard.py checkout --revision "$REQUESTED_REVISION" --actual "$(git rev-parse HEAD)"
+      - name: Test publication controls
+        run: |
+          python3 -m pip install PyYAML==6.0.3
+          python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+      - name: Verify evaluated root, module, publication and tag versions
+        env:
+          CHANNEL: ${{ inputs.publication_channel }}
+          PUBLICATION_REF: ${{ inputs.publication_ref }}
+        run: |
+          ./gradlew writePublicationVersions --no-configuration-cache
+          python3 .github/scripts/publication_guard.py versions --file build/publication-versions.tsv --channel "$CHANNEL" --ref "$PUBLICATION_REF"
+      - name: Prepare checksum-pinned native fixtures
+        run: |
+          mkdir -p /tmp/opencode
+          python3 dev-docs/probes/prepare_corpus_data.py
+          python3 dev-docs/probes/prepare_11_read_fixtures.py
+      - name: Build, lint and test every module
+        run: ./gradlew check --no-configuration-cache --stacktrace --continue
+      - name: Install checksum-pinned official DuckDB 2.0.1 CLI
+        run: |
+          mkdir -p /tmp/opencode/duckdb-release
+          curl --fail --location --retry 3 https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz -o /tmp/opencode/duckdb-release/cli.tar.gz
+          echo 'b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca  /tmp/opencode/duckdb-release/cli.tar.gz' | sha256sum -c -
+          tar -xzf /tmp/opencode/duckdb-release/cli.tar.gz -C /tmp/opencode/duckdb-release duckdb
+      - name: Qualify the independent Java Quack reader on Java 17
+        id: quack17
+        run: ./gradlew :ducklake-catalog:quackPreviewTest -Pducklake.quack.java=17 -Pducklake.preview.cli=/tmp/opencode/duckdb-release/duckdb --no-configuration-cache --stacktrace
+      - name: Preserve Java 17 qualification evidence before the Java 25 run
+        if: always() && (steps.quack17.outcome == 'success' || steps.quack17.outcome == 'failure')
+        run: |
+          mkdir -p build/verification/quack-java17
+          for path in ducklake-catalog/build/test-results/quackPreviewTest ducklake-catalog/build/reports/tests/quackPreviewTest ducklake-catalog/build/reports/quack-preview; do
+            if [ -d "$path" ]; then cp -a "$path" build/verification/quack-java17/; fi
+          done
+      - name: Qualify the independent Java Quack reader on Java 25
+        run: ./gradlew :ducklake-catalog:quackPreviewTest -Pducklake.quack.java=25 -Pducklake.preview.cli=/tmp/opencode/duckdb-release/duckdb --no-configuration-cache --stacktrace
+      - name: Full pristine corpus when requested
+        if: inputs.full_corpus
+        run: ./gradlew :ducklake-test-corpus-replay:test --rerun -Dducklake.corpus.dirs=all --no-configuration-cache --stacktrace
+      - name: Emit verified SHA only after successful checks
+        id: verified
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Upload verification reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            **/build/reports/tests/
+            **/build/reports/quack-preview/
+            **/build/reports/detekt/
+            build/publication-versions.tsv
+            build/verification/quack-java17/
+          if-no-files-found: ignore
+          retention-days: 14

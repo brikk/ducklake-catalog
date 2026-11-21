@@ -104,7 +104,8 @@ internal class PreviewQuackServer(
                         reports.resolve("provenance-$reportLabel.txt"),
                         "cli=$cli\ncli_sha256=${sha256(cli)}\ncore=$CORE\nversion=$VERSION\n" +
                             "ducklake=$DUCKLAKE\nquack=$QUACK\nformat=$format\ndriver=0.14.0\n" +
-                            "driver_sha256=$DRIVER_SHA256\nprotocol=3\nunsigned=false\n",
+                            "driver_sha256=$DRIVER_SHA256\njava=${System.getProperty("java.runtime.version")}\n" +
+                            "protocol=3\nunsigned=false\n",
                     )
                     ready = true
                     return

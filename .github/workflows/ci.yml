@@ -10,6 +10,9 @@
 
 name: CI
 
+permissions:
+  contents: read
+
 on:
   pull_request:
   push:
@@ -25,63 +28,17 @@ on:
         type: boolean
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ inputs.full_corpus && 'exhaustive' || 'regular' }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 jobs:
   check:
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - name: Checkout (with the corpus submodule)
-        uses: actions/checkout@v7
-        with:
-          submodules: true # `update = none` keeps the references/* submodules out of this
-
-      - name: Set up JDK 25 (Temurin)
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '25'
-
-      - name: Set up Gradle (with caching)
-        uses: gradle/actions/setup-gradle@v6
-
-      - name: Prepare checksum-pinned nested corpus data
-        run: |
-          python3 dev-docs/probes/prepare_corpus_data.py
-          python3 dev-docs/probes/prepare_11_read_fixtures.py
-
-      - name: Build, lint and test every module
-        run: ./gradlew check --no-configuration-cache --stacktrace --continue
-
-      - name: Install checksum-pinned official DuckDB 2.0.1 CLI
-        run: |
-          mkdir -p /tmp/opencode/duckdb-release
-          curl --fail --location --retry 3 https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz -o /tmp/opencode/duckdb-release/cli.tar.gz
-          echo 'b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca  /tmp/opencode/duckdb-release/cli.tar.gz' | sha256sum -c -
-          tar -xzf /tmp/opencode/duckdb-release/cli.tar.gz -C /tmp/opencode/duckdb-release duckdb
-
-      - name: Qualify shipping Java Quack v3 and conservative 1.1 reads
-        run: ./gradlew :ducklake-catalog:quackPreviewTest -Pducklake.preview.cli=/tmp/opencode/duckdb-release/duckdb --no-configuration-cache --stacktrace
-
-      - name: Full-corpus replay (manual opt-in)
-        if: github.event_name == 'workflow_dispatch' && inputs.full_corpus
-        run: ./gradlew :ducklake-test-corpus-replay:test --rerun -Dducklake.corpus.dirs=all --no-configuration-cache --stacktrace
-
-      - name: Upload test reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-reports-${{ github.run_id }}
-          path: |
-            **/build/reports/tests/test/
-            **/build/reports/tests/quackPreviewTest/
-            **/build/reports/quack-preview/
-            **/build/reports/detekt/
-          if-no-files-found: ignore
-          retention-days: 14
+    uses: ./.github/workflows/verify.yml
+    with:
+      revision: ${{ github.sha }}
+      publication_ref: ${{ github.ref }}
+      full_corpus: ${{ github.event_name == 'workflow_dispatch' && inputs.full_corpus || false }}
 
   nightly-full-corpus:
     if: github.event_name == 'schedule'

@@ -15,19 +15,40 @@ name: Publish Release
 on:
   push:
     tags: ['v*']
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing tag, exactly v<root/module version>
+        required: true
+        type: string
 
 concurrency:
-  group: publish-release-${{ github.ref }}
+  group: publish-release-${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
+  verify:
+    uses: ./.github/workflows/verify.yml
+    with:
+      revision: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+      publication_channel: release
+      publication_ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
+      full_corpus: true
+
   publish-release:
+    needs: verify
+    if: needs.verify.result == 'success' && needs.verify.outputs.verified_sha != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.verify.outputs.verified_sha }}
+          fetch-depth: 0
 
       - name: Set up JDK 25 (Temurin)
         uses: actions/setup-java@v5
@@ -38,13 +59,15 @@ jobs:
       - name: Set up Gradle (with caching)
         uses: gradle/actions/setup-gradle@v6
 
-      - name: Guard — refuse SNAPSHOT versions
+      - name: Revalidate the exact verified revision and release tag
+        env:
+          VERIFIED_SHA: ${{ needs.verify.outputs.verified_sha }}
+          PUBLICATION_REF: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
         run: |
-          VERSION="$(./gradlew -q printVersion)"
-          echo "Project version: $VERSION"
-          case "$VERSION" in
-            *-SNAPSHOT) echo "::error::Refusing to release a SNAPSHOT version ($VERSION)."; exit 1 ;;
-          esac
+          python3 .github/scripts/publication_guard.py checkout --revision "$VERIFIED_SHA" --actual "$(git rev-parse HEAD)"
+          python3 .github/scripts/publication_guard.py checkout --revision "$PUBLICATION_REF" --actual "$VERIFIED_SHA"
+          ./gradlew writePublicationVersions --no-configuration-cache
+          python3 .github/scripts/publication_guard.py versions --file build/publication-versions.tsv --channel release --ref "$PUBLICATION_REF"
 
       - name: Publish release bundle to Central Portal (auto release, no wait)
         run: ./gradlew publishToMavenCentral --no-configuration-cache --stacktrace

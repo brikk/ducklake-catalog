@@ -6,7 +6,8 @@ Remaining work after current-code triage and the verified
 [74-item triage report](archive/TRIAGE-2026-10-28.md) preserves the original evidence
 against `662a84a`; completed repairs are not repeated in this queue.
 There are **16 open findings**: **0 unfixed reproduced defects** and **16 implemented
-repairs pending qualification**, plus **3 source-confirmed delivery-control gaps**.
+repairs pending qualification**, plus **3 delivery controls now implemented and
+locally validated, pending remote workflow confirmation**.
 Missing features or missing evidence are not counted as reproduced bugs.
 
 **Namespace:** `review R04` below is a September residual ID, not
@@ -120,14 +121,18 @@ TIME records, with original corpus totals/exclusions unchanged.
 
 ## Confirmed delivery-control gaps
 
-These are current configuration/task-graph defects, not evidence that an existing
-published artifact is broken. Address before relying on the corresponding guarantee.
+The original configuration/task-graph defects were not proof that a published
+artifact was broken. The November 21 implementation now gates both publishers on
+exact-revision verification, checks evaluated versions/tags and isolates exhaustive
+CI concurrency. Python unit/graph tests, actual Gradle preflight and actionlint pass;
+no workflow was dispatched or artifact published locally. Confirm operational
+behavior on the next authorized run; see [release controls](RELEASING.md).
 
 | ID | Missing control |
 |---|---|
-| B02 | Require successful verification of the exact published SHA; current publication graph has no check/test dependency. |
-| B03 | Enforce module/root version and release-tag agreement; current guard checks only root SNAPSHOT status. |
-| B04 | Isolate nightly/manual exhaustive CI from replaceable push cancellation groups. |
+| B02 | Implemented: reusable required checks and full corpus emit the SHA only on success; publishers need that result and recheck the exact checkout. |
+| B03 | Implemented: evaluated root/module/Maven versions agree; channel/tag and tag commit are checked again before upload. |
+| B04 | Implemented: event/full-corpus-aware concurrency isolates exhaustive runs; publication uploads are not cancelled mid-run. |
 
 ## Separate capability and qualification work
 

@@ -1,7 +1,8 @@
 # Publish a SNAPSHOT of the DuckLake catalog + corpus-replay to the Central Portal
 # snapshots repo (https://central.sonatype.com/repository/maven-snapshots/).
 #
-# Triggered on every push to main (version is 0.0.1-SNAPSHOT) and on demand. The
+# Triggered on pushes to main and on demand. Exact-revision verification and
+# evaluated module/publication version agreement are required before upload. The
 # vanniktech maven-publish plugin routes -SNAPSHOT versions straight to the Central
 # Portal snapshot repo (no manual "release" step), so `publishToMavenCentral` just
 # uploads. Signing is enabled (the build turns it on when signingInMemoryKey is set).
@@ -21,15 +22,30 @@ on:
 
 concurrency:
   group: publish-snapshot-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
+  verify:
+    uses: ./.github/workflows/verify.yml
+    with:
+      revision: ${{ github.sha }}
+      publication_channel: snapshot
+      publication_ref: ${{ github.ref }}
+      full_corpus: true
+
   publish-snapshot:
+    needs: verify
+    if: needs.verify.result == 'success' && needs.verify.outputs.verified_sha != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.verify.outputs.verified_sha }}
         # No submodules needed: publishing compiles from committed sources (generated jOOQ
         # is committed); the corpus submodule is only used by tests, which don't run here.
 
@@ -42,18 +58,16 @@ jobs:
       - name: Set up Gradle (with caching)
         uses: gradle/actions/setup-gradle@v6
 
-      - name: Guard — only publish SNAPSHOT versions
-        id: guard
+      - name: Revalidate the exact verified revision and evaluated versions
+        env:
+          VERIFIED_SHA: ${{ needs.verify.outputs.verified_sha }}
+          PUBLICATION_REF: ${{ github.ref }}
         run: |
-          VERSION="$(./gradlew -q printVersion)"
-          echo "Project version: $VERSION"
-          case "$VERSION" in
-            *-SNAPSHOT) echo "publish=true"  >> "$GITHUB_OUTPUT" ;;
-            *)          echo "publish=false" >> "$GITHUB_OUTPUT"; echo "::notice::Version $VERSION is not a SNAPSHOT — skipping (releases go via publish-release.yml)." ;;
-          esac
+          python3 .github/scripts/publication_guard.py checkout --revision "$VERIFIED_SHA" --actual "$(git rev-parse HEAD)"
+          ./gradlew writePublicationVersions --no-configuration-cache
+          python3 .github/scripts/publication_guard.py versions --file build/publication-versions.tsv --channel snapshot --ref "$PUBLICATION_REF"
 
       - name: Publish snapshot to Central Portal
-        if: steps.guard.outputs.publish == 'true'
         run: ./gradlew publishToMavenCentral --no-configuration-cache --stacktrace
         env:
           ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.KOTLIN_TOOLCHAIN_MAVEN_CENTRAL_USERNAME }}

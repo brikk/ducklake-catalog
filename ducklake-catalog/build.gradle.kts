@@ -141,15 +141,24 @@ tasks.register<Test>("quackPreviewTest") {
     classpath = quackPreview.runtimeClasspath
     val cli = providers.gradleProperty("ducklake.preview.cli")
     val target = providers.gradleProperty("ducklake.quack.target").orElse("release")
+    val qualificationJava = providers.gradleProperty("ducklake.quack.java").map {
+        it.toInt().also { version -> require(version in setOf(17, 25)) { "Quack qualification JVM must be 17 or 25" } }
+    }.orElse(17)
+    javaLauncher.set(javaToolchains.launcherFor {
+        languageVersion.set(org.gradle.jvm.toolchain.JavaLanguageVersion.of(qualificationJava.get()))
+    })
     inputs.property("previewCli", cli.orElse("not supplied"))
     inputs.property("qualificationTarget", target)
+    inputs.property("qualificationJava", qualificationJava)
     outputs.upToDateWhen { false }
+    outputs.doNotCacheIf("Qualification must execute against the actual native CLI/server") { true }
     doFirst {
         require(cli.isPresent) { "Supply -Pducklake.preview.cli=/absolute/path/to/duckdb (release by default)" }
         systemProperty("ducklake.preview.cli", cli.get())
         systemProperty("ducklake.quack.target", target.get())
         systemProperty("ducklake.preview.reports", layout.buildDirectory.dir("reports/quack-preview").get().asFile.absolutePath)
         systemProperty("ducklake.read.fixtures", layout.buildDirectory.dir("read-fixtures").get().asFile.absolutePath)
+        logger.lifecycle("Independent Quack qualification JVM: ${javaLauncher.get().metadata.javaRuntimeVersion}")
     }
 }
 

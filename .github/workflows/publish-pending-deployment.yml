@@ -1,11 +1,9 @@
-# Manually drive a Central Portal deployment via the Publisher REST API — a UI-free escape
-# hatch for when a USER_MANAGED bundle is stuck awaiting the "Publish" click (e.g. the portal
-# UI is unavailable), or to inspect/drop a deployment.
+# Inspect/drop a Central Portal deployment. Promotion by deployment ID is deliberately
+# unavailable: an ID alone does not bind the uploaded bytes to a successfully verified SHA.
 #
 # Uses the same ORG secrets as the publish workflows (Central Portal user token). Auth is
 # `Bearer base64(user:pass)` per https://central.sonatype.org/publish/publish-portal-api/.
 #
-#   action=publish  POST /api/v1/publisher/deployment/<id>   (only works once VALIDATED)
 #   action=status   POST /api/v1/publisher/status?id=<id>
 #   action=drop     DELETE /api/v1/publisher/deployment/<id> (VALIDATED or FAILED)
 
@@ -21,9 +19,12 @@ on:
       action:
         description: What to do with the deployment
         required: true
-        default: publish
+        default: status
         type: choice
-        options: [publish, status, drop]
+        options: [status, drop]
+
+permissions:
+  contents: read
 
 concurrency:
   group: publish-pending-${{ github.event.inputs.deployment_id }}
@@ -34,6 +35,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Refuse unchecked promotion and malformed deployment IDs before credentials
+        env:
+          ID: ${{ inputs.deployment_id }}
+          ACTION: ${{ inputs.action }}
+        run: |
+          set -euo pipefail
+          [[ "$ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || { echo "::error::Deployment ID must be a UUID"; exit 1; }
+          case "$ACTION" in
+            status|drop) ;;
+            *) echo "::error::Unchecked deployment promotion is disabled; use the verified release pipeline."; exit 1 ;;
+          esac
       - name: Drive Central Portal deployment
         env:
           CENTRAL_USER: ${{ secrets.KOTLIN_TOOLCHAIN_MAVEN_CENTRAL_USERNAME }}
@@ -67,33 +79,7 @@ jobs:
                 "$BASE/deployment/$ID"
               echo "Dropped." ;;
 
-            publish)
-              # Wait out PENDING/VALIDATING (portal validates asynchronously) before publishing.
-              for i in $(seq 1 30); do
-                case "$STATE" in
-                  VALIDATED)
-                    echo "VALIDATED — publishing ..."
-                    curl -sS --fail-with-body --request POST --header "Authorization: $AUTH" \
-                      "$BASE/deployment/$ID"
-                    echo "Publish requested; portal will move it to PUBLISHING -> PUBLISHED."
-                    break ;;
-                  PUBLISHING|PUBLISHED)
-                    echo "Already $STATE — nothing to publish." ; break ;;
-                  PENDING|VALIDATING)
-                    echo "State $STATE; waiting 20s (attempt $i/30) ..."
-                    sleep 20
-                    STATE="$(status | jq -r '.deploymentState')" ;;
-                  FAILED)
-                    echo "::error::Deployment $ID is FAILED — inspect errors in the portal; not publishing."
-                    status | jq .
-                    exit 1 ;;
-                  *)
-                    echo "::error::Unexpected state '$STATE'."; exit 1 ;;
-                esac
-              done
-              if [ "$STATE" = "PENDING" ] || [ "$STATE" = "VALIDATING" ]; then
-                echo "::error::Still $STATE after waiting — re-run later."; exit 1
-              fi ;;
+            *) echo "::error::Unsupported recovery action"; exit 1 ;;
           esac
 
           echo "::group::Final status of $ID"
