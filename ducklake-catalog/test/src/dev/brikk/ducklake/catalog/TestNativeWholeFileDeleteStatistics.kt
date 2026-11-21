@@ -17,6 +17,66 @@ internal class TestNativeWholeFileDeleteStatistics {
 
     abstract class Contract(private val fixture: () -> LegacyWriteFixture) {
         @Test
+        fun repeatedNativeKeyReplacementKeepsReaderCountsCorrectWithoutRepairOnOpen() {
+            fixture().use { f ->
+                f.native("CALL lake.set_option('data_inlining_row_limit',0); CREATE TABLE lake.t(k INTEGER,v INTEGER)")
+                f.native("INSERT INTO lake.t SELECT 0,i FROM range(100) r(i)")
+                f.native("INSERT INTO lake.t VALUES (1,1000)")
+                val (table, originalSnapshot, valueColumn) = f.reader().use { c ->
+                    val snapshot = c.currentSnapshotId
+                    val table = c.getTable("main", "t", snapshot)!!.tableId
+                    Triple(table, snapshot, c.getTableColumns(table, snapshot).single { it.columnName == "v" }.columnId)
+                }
+                for (replacement in listOf(500, -5)) {
+                    f.native("BEGIN; DELETE FROM lake.t WHERE k=1; " +
+                        "INSERT INTO lake.t VALUES (1,$replacement); COMMIT")
+                    f.reader().use { c ->
+                        val snapshot = c.currentSnapshotId
+                        val advisoryBefore = c.getTableStats(table)
+                        c.readSession(Supplier {
+                            assertThat(c.getCurrentColumnBounds(table)).isEmpty()
+                            assertThat(c.getLiveRowCount(table, snapshot)).isEqualTo(101)
+                            assertThat(c.getLiveRowCount(table, snapshot)).isEqualTo(101)
+                            assertThat(c.getLiveRowCount(table, originalSnapshot)).isEqualTo(101)
+                            val bounds = c.getColumnStats(table, snapshot).single { it.columnId == valueColumn }
+                            assertThat(bounds.minValue).isEqualTo(minOf(0, replacement).toString())
+                            assertThat(bounds.maxValue).isEqualTo(maxOf(99, replacement).toString())
+                        })
+                        assertThat(c.currentSnapshotId).isEqualTo(snapshot)
+                        assertThat(c.getTableStats(table)).isEqualTo(advisoryBefore)
+                        c.readSession(Supplier { assertThat(c.getCurrentColumnBounds(table)).isEmpty() })
+                    }
+                    // SUM and value bounds require actual data reads, not metadata-only COUNT.
+                    assertThat(f.native("SELECT count(*),sum(v),min(v),max(v) FROM lake.t"))
+                        .containsExactly(listOf("101", (4950 + replacement).toString(),
+                            minOf(0, replacement).toString(), maxOf(99, replacement).toString()))
+                }
+
+                f.native("CHECKPOINT lake")
+                f.reader().use { c ->
+                    val snapshot = c.currentSnapshotId
+                    c.readSession(Supplier {
+                        assertThat(c.getLiveRowCount(table, snapshot)).isEqualTo(101)
+                        assertThat(c.getCurrentColumnBounds(table)).isEmpty()
+                    })
+                    assertThat(c.currentSnapshotId).isEqualTo(snapshot)
+                    // Only the explicitly requested library ANALYZE repairs the absent global rows.
+                    c.analyzeTable(table)
+                    assertThat(c.currentSnapshotId).isEqualTo(snapshot + 1)
+                    c.readSession(Supplier {
+                        val bounds = c.getCurrentColumnBounds(table).single { it.columnId == valueColumn }
+                        assertThat(bounds.minValue to bounds.maxValue).isEqualTo("-5" to "99")
+                        assertThat(c.getLiveRowCount(table, c.currentSnapshotId)).isEqualTo(101)
+                    })
+                    assertThat(c.getTableStats(table)!!.fileSizeBytes)
+                        .isEqualTo(c.getDataFiles(table, c.currentSnapshotId).sumOf { it.fileSizeBytes })
+                }
+                assertThat(f.native("SELECT count(*),sum(v),min(v),max(v) FROM lake.t"))
+                    .containsExactly(listOf("101", "4945", "-5", "99"))
+            }
+        }
+
+        @Test
         fun countsAndBoundsSurviveNativeWholeFileDeletionAndAnalyzeRepairsAccounting(@TempDir root: Path) {
             fixture().use { f ->
                 f.native("CALL lake.set_option('data_inlining_row_limit',0); CREATE TABLE lake.t(i INTEGER)")

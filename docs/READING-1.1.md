@@ -12,7 +12,7 @@ development scope below. The [closeout checkpoint](../dev-docs/R07-SCOPE-AND-QUA
 records accepted library/connector revisions, final-code checks, reused evidence
 and specific pending upstream tests. This does not enable default-on reads or writes.
 
-Available from **0.13.0**, not 0.12.0. This is an
+Available from **0.13.0**, not 0.12.0. The original qualification was an
 explicit, limited read tier over **direct Java Quack**, read-only local DuckDB files
 and native Quack, qualified
 against official DuckDB **2.0.0**, DuckLake `417a9117f5` and Quack `f96420ed46`
@@ -59,8 +59,8 @@ repeated for each new session, never cached across migrations or native commits.
 The current DuckDB-backed tier uses `jdbc:quack:` and existing-file `jdbc:duckdb:`.
 `jdbc:duckdb:quack:` remains an explicit native legacy read/write opt-in, not a
 supported `enableFinal11Reads` reader. Applications supply the selected driver; direct Java Quack
-still requires no embedded DuckDB JDBC. Local readers are database-level read-only;
-native Quack uses a metadata-only non-bootstrapping initializer. Other transports
+still requires no embedded DuckDB JDBC. Local readers are database-level read-only.
+The former native metadata-only initializer is not a supported 0.19 reader. Other transports
 remain rejected except the separately documented `jdbc:postgresql:` and existing-`jdbc:mysql:` subsets.
 Read the route-specific restrictions above before enabling.
 
@@ -104,6 +104,22 @@ Read the route-specific restrictions above before enabling.
   is a root. Use the explicit parent-aware companion instead of flattening names.
   Raw parent-ID inspection is available through the rich metadata companion;
   parent-aware qualification/path resolution is provided by R05, not a relaxed legacy guard.
+
+### Missing global statistics after native replacement
+
+Native keyed DELETE+INSERT can leave global column-statistics rows absent.
+Absence is not an empty table or evidence for exact pruning. The guarded reader
+still returns current live counts from qualified file/inline/delete metadata,
+exposes no invented global bounds, and retains all active files for range requests.
+Historical file counts and reader-side ANALYZE remain explicitly unsupported.
+Opening or repeating a read never repairs the metadata.
+
+The 2.0.1 regressions cover two successive replacements with smaller/negative
+extrema on local files, Java Quack and PostgreSQL. The separate legacy 1.0 contract
+also covers native Quack, native CHECKPOINT and explicitly requested library
+ANALYZE: CHECKPOINT does not restore the missing global rows; only explicit ANALYZE
+rebuilds them and advances the snapshot. **11 focused tests pass**, zero skips.
+This does not qualify native MySQL mutation or enable 1.1 maintenance/writes.
 
 ## Explicitly unsupported inline projections
 
