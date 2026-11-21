@@ -29,10 +29,6 @@ internal class TestSpec11FileInitialDefaults {
         override fun fixture() = ReadAcceptanceFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB)
     }
     @Nested
-    inner class NativeQuack : Contract {
-        override fun fixture() = ReadAcceptanceFixture.Duck(Spec11ReadRoute.NATIVE_QUACK)
-    }
-    @Nested
     inner class JavaQuack : Contract {
         override fun fixture() = ReadAcceptanceFixture.Duck(Spec11ReadRoute.JAVA_QUACK)
     }

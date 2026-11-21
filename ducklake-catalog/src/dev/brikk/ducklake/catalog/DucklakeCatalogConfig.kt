@@ -33,16 +33,19 @@ package dev.brikk.ducklake.catalog
  *    is effectively single-writer-PROCESS: no concurrent DuckDB CLI / second cluster can write the
  *    same catalog file. Concurrency between threads of this process works (DuckDB's optimistic
  *    conflicts are detected and retried).
- *  - **Quack-wrapped DuckDB** (`jdbc:duckdb:quack://…`) — embedded DuckDB's native client,
- *    with server-side wrapping and explicitly owned remote transactions.
- *  - **Direct Java Quack** (`jdbc:quack://…`) — optional `dev.brikk.duckdb:quack-jdbc`
+ *  - **Direct Java Quack** (`jdbc:quack://…`) — preferred remote Quack route; optional `dev.brikk.duckdb:quack-jdbc`
  *    runtime driver; server SQL uses the DuckDB dialect and ordinary JDBC transactions.
- *    The password slot supplies the Quack token. Both routes require initialized remote
+ *    The password slot supplies the Quack token. Direct Java connections require initialized remote
  *    metadata and do not turn the Quack catalog into Trino's Parquet scan engine.
+ *  - **Quack-wrapped DuckDB** (`jdbc:duckdb:quack://…`) — explicit opt-in to the embedded native client,
+ *    with server-side wrapping and owned remote transactions for the legacy 1.0 lane. The opt-in
+ *    final-1.1 reader rejects this route before opening a pool: native Quack cannot enforce its
+ *    required READ_ONLY attachment. An explicitly native URL is never silently changed to Java.
  *
  * Every backend must already hold an initialized DuckLake catalog (0.4/1.0 for writes;
- * limited final-1.1 reads require [enableFinal11Reads]). This library never bootstraps
- * or migrates the schema.
+ * limited final-1.1 reads require [enableFinal11Reads]). Readers never bootstrap or
+ * migrate. The explicit native legacy route can initialize 1.0 through DuckLake's
+ * own attachment, with automatic migration disabled.
  */
 class DucklakeCatalogConfig {
     var catalogDatabaseUrl: String? = null

@@ -9,7 +9,6 @@ import java.util.function.Supplier
 
 internal class TestCatalogIdentifierReads {
     @Nested inner class Local : Contract({ ReadAcceptanceFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB) })
-    @Nested inner class NativeQuack : Contract({ ReadAcceptanceFixture.Duck(Spec11ReadRoute.NATIVE_QUACK) })
     @Nested inner class JavaQuack : Contract({ ReadAcceptanceFixture.Duck(Spec11ReadRoute.JAVA_QUACK) })
     @Nested inner class Postgres : Contract({ ReadAcceptanceFixture.Postgres() })
     @Nested inner class MySql : Contract({ ReadAcceptanceFixture.MySql() })

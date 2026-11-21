@@ -9,8 +9,9 @@ dated execution evidence are preserved in
 
 Development is preparing DuckDB 2.0.1 / JDBC 2.0.1.0, signed DuckLake `08089b16dc`
 and Quack `3bc63c01f8`, with owner-verified Java Quack driver `0.14.0`. The native
-Quack metadata-only READ_ONLY reader is blocked by the new extension's explicit
-refusal, with no read/write fallback. See [candidate evidence](UPGRADE-DUCKDB-2.0.1.md).
+Quack metadata-only READ_ONLY reader is excluded from the owner-approved 0.19
+supported matrix and rejected before I/O, with no read/write fallback; explicit
+native legacy 1.0 access remains. See [candidate evidence](UPGRADE-DUCKDB-2.0.1.md).
 Published artifacts keep their original qualification. Reads remain explicit/
 default-off; all 1.1 writes stay disabled. This is not full promotion.
 

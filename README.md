@@ -147,8 +147,9 @@ Update consumers to matching published artifacts before deployment.
 
 Development is preparing DuckDB JDBC **2.0.1.0** and a matching DuckDB **2.0.1**
 Quack server, with Java Quack JDBC **0.14.0**. This is not a completed promotion:
-native Quack's opt-in metadata-only `READ_ONLY` attachment is refused
-by the new native extension. Its guard is retained, not replaced with read/write.
+the owner-approved 0.19 reader contract uses Java Quack by default and rejects the
+unsupported native metadata-only `READ_ONLY` route early. An explicit native URL
+still selects the legacy 1.0 read/write path with the read opt-in flag off.
 See [candidate status and verification](dev-docs/UPGRADE-DUCKDB-2.0.1.md).
 Published 0.18.0 artifacts retain their original runtime lane.
 For an initialized DuckLake 1.0 metadata catalog:
@@ -156,7 +157,7 @@ For an initialized DuckLake 1.0 metadata catalog:
 | Route | `DucklakeCatalogConfig.catalogDatabaseUrl` | Required runtime driver |
 |---|---|---|
 | Local DuckDB file | `jdbc:duckdb:/path/catalog.db` | Candidate `org.duckdb:duckdb_jdbc:2.0.1.0` |
-| Native Quack client | `jdbc:duckdb:quack://host:9494?metadata_catalog=lake_meta` | Candidate JDBC 2.0.1.0; opt-in final-1.1 native reader blocked |
+| Native Quack client (explicit opt-in) | `jdbc:duckdb:quack://host:9494?metadata_catalog=lake_meta` | JDBC 2.0.1.0; legacy 1.0 read/write only, opt-in metadata reader rejected before connecting |
 | Direct Java Quack client | `jdbc:quack://host:9494` (optionally `/existing-server-catalog`) | `dev.brikk.duckdb:quack-jdbc:0.14.0` |
 
 For both remote routes, pass the token in `catalogDatabasePassword`, not in shared
@@ -180,8 +181,8 @@ earlier full engine/corpus qualification.
 
 - **Development preparation (0.19.0-SNAPSHOT):** DuckLake **1.0** writes,
   DuckDB/JDBC **2.0.1 / 2.0.1.0**, with Java Quack JDBC **0.14.0**.
-  Qualification is incomplete, including the native READ_ONLY
-  route blocker above. The catalog library targets Java 17;
+  Qualification is incomplete; the unsupported native READ_ONLY path is now an
+  explicit early-rejection contract rather than a supported reader. The catalog library targets Java 17;
   building it requires JDK 25.
 - **DuckLake 1.1 / DuckDB 2.0:** a [limited opt-in read tier](docs/READING-1.1.md)
   is available through direct Java Quack for root-schema catalogs. It is not full

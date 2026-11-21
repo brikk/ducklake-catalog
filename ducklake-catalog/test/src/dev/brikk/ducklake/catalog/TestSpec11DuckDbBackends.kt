@@ -32,7 +32,6 @@ import java.util.function.Supplier
 
 internal class TestSpec11DuckDbBackends {
     @Nested inner class Local : Contract(Spec11ReadRoute.LOCAL_DUCKDB)
-    @Nested inner class NativeQuack : Contract(Spec11ReadRoute.NATIVE_QUACK)
     @Nested inner class JavaQuack : Contract(Spec11ReadRoute.JAVA_QUACK)
 
     abstract class Contract(private val route: Spec11ReadRoute) {

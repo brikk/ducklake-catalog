@@ -30,9 +30,6 @@ internal class TestSpec11ReadAcceptance {
     inner class Local :
         Contract(Spec11ReadRoute.LOCAL_DUCKDB, { ReadAcceptanceFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB) })
     @Nested
-    inner class NativeQuack :
-        Contract(Spec11ReadRoute.NATIVE_QUACK, { ReadAcceptanceFixture.Duck(Spec11ReadRoute.NATIVE_QUACK) })
-    @Nested
     inner class JavaQuack :
         Contract(Spec11ReadRoute.JAVA_QUACK, { ReadAcceptanceFixture.Duck(Spec11ReadRoute.JAVA_QUACK) })
     @Nested inner class Postgres : Contract(Spec11ReadRoute.POSTGRES, { ReadAcceptanceFixture.Postgres() })

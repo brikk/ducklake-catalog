@@ -11,9 +11,12 @@ server/CI fixtures and runtime provenance; the corpus source remains unchanged.
 DuckDB/JDBC are staged at `2.0.1 / 2.0.1.0`. The owner confirmed that the existing
 Java Quack JDBC `0.14.0` is verified without a driver change and approved adopting
 that pin/provenance in this catalog. Native Quack's opt-in final-1.1
-metadata-only `READ_ONLY` attachment is rejected by the shipped extension and remains
-fail-closed, independently of that Java driver. Existing positive route tests are not
-removed or skipped. Resolve the compatibility boundary and finish qualification before
+metadata-only `READ_ONLY` attachment is rejected by the shipped extension. The owner
+approved excluding that optional reader from 0.19: native opt-in with the flag true
+now fails with an actionable domain error before pool/network initialization. Java
+Quack is preferred; explicit native legacy 1.0 read/write remains available. Former
+native 1.1 positive axes are replaced by an explicit unsupported-route contract, not
+assumption skips; shared assertions remain on supported routes. Finish qualification before
 publishing or promoting this snapshot. No 1.1 writes/migration or connector rollout.
 Focused 2.0.1 evidence: 67 catalog and 28 getter/replay cases pass; the unchanged
 R02/R04 native tasks now pass (3/3 and 1/1). Interval precision, MySQL native gates
@@ -27,7 +30,8 @@ provenance is pinned by SHA-256. No driver implementation or catalog production
 guard changed. Native upgrade fixture setup now reflects repaired producer behavior
 while retaining explicitly authored old-metadata safety regressions; pristine
 upstream goldens remain unchanged. This does not resolve the native READ_ONLY route
-or certify either connector's rollout.
+or certify either connector's rollout. Both must review any explicit native URL/
+read-opt-in combination before adopting this intentional 0.19 support narrowing.
 
 ## Adoption
 

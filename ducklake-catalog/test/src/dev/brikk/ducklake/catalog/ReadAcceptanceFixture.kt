@@ -15,7 +15,11 @@ package dev.brikk.ducklake.catalog
 
 import java.nio.file.Path
 
-/** Every producer uses the existing locked native fixture; no reader bootstrap or version retag. */
+/**
+ * Supported 0.19 reader matrix: Java Quack, local files, PostgreSQL and restricted MySQL.
+ * Native Quack opt-in readers have an explicit rejection contract in TestQuackTransportPolicy;
+ * legacy native 1.0 read/write coverage remains in LegacyWriteFixture suites.
+ */
 internal interface ReadAcceptanceFixture : AutoCloseable {
     val data: Path
     fun native(sql: String): List<List<String?>>

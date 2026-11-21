@@ -40,7 +40,9 @@ class TestReadBackendVersionPolicy {
     fun supported11RoutesStayAvailableWithMysqlExistingCatalogRoute(@TempDir root: Path) {
         assertThat(Spec11ReadRoute.forUrl("jdbc:postgresql://unused/never-connect")).isEqualTo(Spec11ReadRoute.POSTGRES)
         assertThat(Spec11ReadRoute.forUrl("jdbc:quack://unused:9999")).isEqualTo(Spec11ReadRoute.JAVA_QUACK)
-        assertThat(Spec11ReadRoute.forUrl("jdbc:duckdb:quack://unused:9999")).isEqualTo(Spec11ReadRoute.NATIVE_QUACK)
+        assertThatThrownBy { Spec11ReadRoute.forUrl("jdbc:duckdb:quack://unused:9999") }
+            .isInstanceOf(DucklakeInvalidOperationException::class.java)
+            .hasMessageContaining("READ_ONLY")
         val file = Files.createFile(root.resolve("route-only.db"))
         assertThat(Spec11ReadRoute.forUrl("jdbc:duckdb:$file")).isEqualTo(Spec11ReadRoute.LOCAL_DUCKDB)
         assertThat(Spec11ReadRoute.forUrl("jdbc:mysql://unused/never-connect")).isEqualTo(Spec11ReadRoute.MYSQL)

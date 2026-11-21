@@ -75,8 +75,9 @@ internal class Spec11InlineCorpusMirror(
         c.readSession(
             Supplier {
                 assertThat(c.getSpecVersion()).isEqualTo("1.1")
-                if (nativeQuack)
-                    assertThat(c.readMetadata().getReadMetadataCapabilities().accessRoute).isEqualTo("native-quack")
+                if (backend == null)
+                    assertThat(c.readMetadata().getReadMetadataCapabilities().accessRoute)
+                        .isEqualTo(if (nativeQuack) "native-quack" else "java-quack")
                 backend?.let { assertThat(c.readBackendProfile().accessRoute).isEqualTo(it.expectedRoute) }
                 val snapshot = c.currentSnapshotId
                 val table = requireNotNull(c.getTable("main", tableName, snapshot))

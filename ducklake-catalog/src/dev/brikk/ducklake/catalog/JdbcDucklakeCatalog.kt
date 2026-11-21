@@ -106,7 +106,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
 
         val hikariConfig = HikariConfig()
         val configuredUrl: String = requireNotNull(config.catalogDatabaseUrl) {
-            "DucklakeCatalogConfig.catalogDatabaseUrl is required (jdbc:postgresql://…, jdbc:duckdb:…)"
+            "DucklakeCatalogConfig.catalogDatabaseUrl is required " +
+                "(jdbc:quack://… for the preferred remote Quack driver, jdbc:postgresql://…, jdbc:duckdb:…)"
         }
         val spec11ReadRoute = if (strictReads) Spec11ReadRoute.forUrl(configuredUrl) else null
         if (spec11ReadRoute == Spec11ReadRoute.LOCAL_DUCKDB) {

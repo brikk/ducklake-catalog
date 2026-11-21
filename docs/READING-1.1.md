@@ -2,7 +2,8 @@
 
 **Current development upgrade:** DuckDB 2.0.1/JDBC 2.0.1.0 preparation is not a
 new certification of this tier. Native Quack rejects its `READ_ONLY` metadata
-attachment; the initializer keeps that guard and fails closed. Direct Java Quack
+attachment; the 0.19 opt-in reader rejects that native route before pool/network
+initialization. Direct Java Quack
 now targets the owner-verified 0.14.0, which does not remove that native limitation.
 [Candidate status](../dev-docs/UPGRADE-DUCKDB-2.0.1.md).
 
@@ -55,8 +56,9 @@ The flag defaults to **false**. Use **`readSession` for all catalog reads**;
 metadata access outside it fails explicitly. This makes layout/hierarchy
 validation and the data queries see the same metadata snapshot. Validation is
 repeated for each new session, never cached across migrations or native commits.
-The DuckDB-backed tier uses `jdbc:quack:`, existing-file `jdbc:duckdb:` and
-`jdbc:duckdb:quack:`. Applications supply the selected driver; direct Java Quack
+The current DuckDB-backed tier uses `jdbc:quack:` and existing-file `jdbc:duckdb:`.
+`jdbc:duckdb:quack:` remains an explicit native legacy read/write opt-in, not a
+supported `enableFinal11Reads` reader. Applications supply the selected driver; direct Java Quack
 still requires no embedded DuckDB JDBC. Local readers are database-level read-only;
 native Quack uses a metadata-only non-bootstrapping initializer. Other transports
 remain rejected except the separately documented `jdbc:postgresql:` and existing-`jdbc:mysql:` subsets.

@@ -45,7 +45,8 @@ internal class Spec11MetadataCorpusMirror(
             Supplier {
                 val metadata = c.readMetadata()
                 val profile = c.readBackendProfile()
-                if (nativeQuack) assertThat(profile.accessRoute).isEqualTo("native-quack")
+                if (backend == null)
+                    assertThat(profile.accessRoute).isEqualTo(if (nativeQuack) "native-quack" else "java-quack")
                 backend?.let { assertThat(profile.accessRoute).isEqualTo(it.expectedRoute) }
                 assertThat(profile.richMetadataAvailable).isTrue()
                 val snapshot = profile.snapshotId

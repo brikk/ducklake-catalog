@@ -72,7 +72,11 @@ is a different path and retains its own tests.
 
 This is independent of the **Java** Quack JDBC 0.14.0 adoption. The driver update
 alone cannot make the native storage extension enforce a read-only attachment.
-Resolve or explicitly decide the supported route boundary before promotion.
+The owner subsequently chose Java Quack by default, with native transport requiring
+an explicit URL. The current 0.19 opt-in metadata reader rejects the native route
+with a domain exception before pool/network initialization. Native legacy 1.0
+read/write remains available with the read opt-in flag off. This resolves the
+supported-route decision, not the native extension's missing read-only capability.
 
 ## Qualification scope
 
@@ -137,7 +141,8 @@ the separate negative witness is not counted as a replacement pass.
 The strict combined invocation exits nonzero, as it must. No expected-value
 rebaselining, source/corpus repin, new skip, read/write fallback or capability
 expansion was used. A full sweep was not run; full promotion/CI remains blocked
-on the supported native read-route decision and remaining complete qualification.
+on the remaining complete qualification. The later owner-approved native route
+narrowing is recorded below; the original failure above remains historical evidence.
 
 ## Owner-approved Java Quack JDBC 0.14.0 adoption
 
@@ -184,3 +189,30 @@ final XML receipts are under `quack014-java17.init.gradle` and `quack-0.14-final
 in the evidence root. Two intermediate harness invocations stopped before tests
 (Detekt nesting and included-build init configuration); no stale XML from them is
 counted as new verification.
+
+## November 21: owner-approved remote route contract
+
+For the unreleased 0.19 reader, Java Quack (`jdbc:quack://`) is preferred.
+`jdbc:duckdb:quack://` remains an explicit native opt-in for legacy 0.4/1.0
+read/write, but is unsupported with `enableFinal11Reads=true`. That combination
+throws an actionable `DucklakeInvalidOperationException` before pool or network
+initialization, without echoing a password/URL or attempting READ_WRITE/Java fallback.
+
+This is a concrete, owner-approved narrowing of the previous optional native 1.1
+reader contract. Former native 1.1 positive matrix axes are retired from the
+supported matrix; their shared value/query assertions stay unchanged on supported
+routes. `TestQuackTransportPolicy` pins the explicit unsupported-mode contract.
+Native legacy 1.0 suites remain positive, including the split mixed read-error
+contract. Four pristine corpus mirrors now explicitly name/assert Java Quack;
+their SQL, goldens, digests and positive mirror-count requirements are unchanged.
+No assumption skip, default-on 1.1 read, native read/write fallback or 1.1 write
+enablement was introduced. Both consumers must review their URL/flag choice.
+
+The focused route-policy/native-legacy/local/Java suite passes **40 tests**, zero
+failures/errors/skips. A six-case pristine replay run passes five and retains one
+native row-group-layout golden failure at `metadata/row_group_count.test:115`
+(`200,1` expected; `200,2` observed). A standalone native CLI reproduction confirms
+the produced Parquet footer also has two row groups and all 200 rows/sum 19900;
+this is not a fabricated JVM metadata count. The old golden has not been changed,
+skipped or accepted as a pass. Read-matrix closure remains pending that compatibility
+finding and the other separately recorded gates.

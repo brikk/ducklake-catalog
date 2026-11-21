@@ -2,7 +2,8 @@
 
 **2.0.1 development candidate:** the original qualification below does not certify
 the upgrade. In particular, native Quack now refuses the metadata-only `READ_ONLY`
-attachment, and that reader remains fail-closed. Direct Java Quack now targets 0.14.0;
+attachment. The owner approved excluding that opt-in reader from 0.19's supported
+matrix, with early domain-error rejection rather than pool failure. Direct Java Quack targets 0.14.0;
 that driver adoption is independent of the native attachment limitation.
 See [upgrade preparation and blockers](../dev-docs/UPGRADE-DUCKDB-2.0.1.md).
 
@@ -19,7 +20,7 @@ covering every platform or driver build.
 |---|---|---|
 | `jdbc:quack://host:port` | Direct Java Quack, metadata SQL on the remote DuckDB | Candidate Java driver 0.14.0; no DuckDB JDBC required in the reading JVM |
 | `jdbc:duckdb:/existing/metadata.db` | Existing local DuckDB file, **database-level READ_ONLY** | File must exist; no memory/protocol URL or catalog creation; coordinate native writers by closing readers |
-| `jdbc:duckdb:quack://host:port?metadata_catalog=name` | Native DuckDB/Quack client, **metadata-only READ_ONLY attachment** | Library never invokes DuckLake bootstrap/version selection/migration on reader open |
+| `jdbc:duckdb:quack://host:port?metadata_catalog=name` | **Unsupported with `enableFinal11Reads=true` in 0.19** | Explicit native opt-in remains available for legacy 0.4/1.0 read/write with the flag off; never silently switched to Java or READ_WRITE |
 | `jdbc:postgresql://…` | **Guarded stable-ID payload evolution; rich metadata/hierarchy** | STRUCT/LIST/MAP evolution, scalar defaults, native-allowed numeric and unzoned temporal promotions; explicit canonical-value/type boundaries; provenance uses `readBackendProfile()` |
 | `jdbc:mysql://…` | **Existing final-1.1 read-only subset** | Lossless native scalar forms, files, rich metadata/hierarchy; server-validated UTC/read-only REPEATABLE READ/InnoDB; no schema evolution, creation, upgrade or 1.1 writes |
 
@@ -44,7 +45,7 @@ the new state. Concurrent external file writers remain subject to native file
 locking. Use a qualified Quack route for the tested live remote publication/pinned
 reader pattern; do not infer local multi-writer or online mixed-mode support.
 
-Native Quack readers attach `quack:host:port` directly as a metadata catalog, not
+The former native Quack reader attempted to attach `quack:host:port` as metadata, not
 `ducklake:quack:…`. The read initializer loads only Quack and creates the connection
 secret; it has no DuckLake ATTACH, data-path override, format selection or migration
 step. A data-path configuration is not required for this read initializer. Existing
@@ -54,7 +55,7 @@ This attachment/library mode is not a replacement for server authorization or
 read-only credentials. It does not grant any 1.1 mutation permission.
 
 Both Quack routes pin metadata through the same owned transaction used for reads.
-Native Quack activates the remote transaction owner with `use_transaction := true`;
+The explicit native legacy route activates the remote transaction owner with `use_transaction := true`;
 rollback releases that owner. Concurrent native DDL/inserts remain invisible inside
 the pin, and the next session observes the new head, columns and initial defaults.
 No independent RPC BEGIN or implicit retry/COMMIT behavior is introduced.
@@ -87,7 +88,7 @@ relabel earlier full-suite evidence as having used the new driver.
 
 ## Tested scope and deferred native work
 
-The shared three-route contract covers real native fresh/migrated catalogs, scalar
+The original shared three-route qualification covered real native fresh/migrated catalogs, scalar
 initial defaults, nested STRUCT/LIST/MAP evolution, temporal text/nanoseconds/BCE,
 BLOB/JSON/literal NULL preservation, unsigned/decimal values and NULL types,
 raw/decoded CDC row/snapshot identity, rich metadata/hierarchy and real file paths.
@@ -114,7 +115,10 @@ the existing maintained 1.0 tests. R07 rollout also remains separate.
 The original R02–R04 failures remain recorded. On the 2.0.1 candidate the unchanged
 R02 and R04 strict native tasks pass, while R03 interval-flush precision still fails;
 see the [scoped rerun](../dev-docs/UPGRADE-DUCKDB-2.0.1.md). That is not complete
-transport/consumer qualification. No plugin implementation, 1.1 writer, migration or physical cleanup
+transport/consumer qualification. Current 0.19 positive reader matrices cover local
+files, Java Quack and the declared SQL-server subsets; native opt-in refusal is an
+explicit negative contract, while native legacy coverage stays positive.
+No plugin implementation, 1.1 writer, migration or physical cleanup
 is enabled. See [execution evidence](../dev-docs/TODO-DUCKLAKE-1.1-SUPPORT.md).
 
 R07's [guarded library acceptance](../dev-docs/FINAL-1.1-R07-READ-ACCEPTANCE.md) adds

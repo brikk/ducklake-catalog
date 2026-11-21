@@ -22,6 +22,7 @@ import java.nio.file.Path
  * `Spec11` names the DuckLake specification 1.1 format, the one DuckDB's `ducklake` extension
  * writes since 1.1 went final; every `Spec11*` type implements reads of that format. MySQL only
  * serves existing catalogs and a narrower set of scalar inline types.
+ * NATIVE_QUACK is retained for legacy test/route identity; current opt-in readers reject it.
  */
 internal enum class Spec11ReadRoute(val label: String) {
     JAVA_QUACK("java-quack"),
@@ -40,7 +41,12 @@ internal enum class Spec11ReadRoute(val label: String) {
             url.startsWith("jdbc:quack:") -> JAVA_QUACK
             url.startsWith("jdbc:postgresql:") -> POSTGRES
             url.startsWith("jdbc:mysql:") -> MYSQL
-            QuackBackedDuckDbCatalogUrl.matches(url) -> NATIVE_QUACK
+            QuackBackedDuckDbCatalogUrl.matches(url) -> throw DucklakeInvalidOperationException(
+                "The native Quack opt-in reader cannot enforce the READ_ONLY metadata attachment required by " +
+                    "enableFinal11Reads. Use jdbc:quack:// with dev.brikk.duckdb:quack-jdbc instead. " +
+                    "The explicit jdbc:duckdb:quack:// route remains available for legacy 1.0 read/write access " +
+                    "with enableFinal11Reads=false; no read/write fallback was attempted.",
+            )
             url.startsWith("jdbc:duckdb:") -> localDuckDb(url.removePrefix("jdbc:duckdb:"))
             else -> throw DucklakeInvalidOperationException(
                 "Final-1.1 reads require a DuckDB, Quack, PostgreSQL or MySQL JDBC URL; unsupported catalog route",

@@ -25,11 +25,22 @@ Pass Quack tokens in `catalogDatabasePassword`, not shared URLs. The direct Java
 route uses ordinary remote JDBC transactions and does not require embedded DuckDB
 in the client process. Quack serves metadata, not Parquet data access.
 
-**2.0.1 preparation:** native Quack refuses `READ_ONLY` attachments. The opt-in
-final-1.1 native Quack reader keeps that option and fails closed; it does not retry
-read/write. This is separate from the default native Quack 1.0 writable route and
-from the adopted Java Quack JDBC 0.14.0. Existing positive read-route tests remain
-unchanged and are not waived. See the [upgrade blocker](../dev-docs/UPGRADE-DUCKDB-2.0.1.md).
+**0.19 supported-route decision:** use `jdbc:quack://` (our Java driver) for remote
+reads by default. `jdbc:duckdb:quack://` is an explicit native-client opt-in; URLs
+are never silently rewritten or retried through a different client.
+Native Quack cannot enforce the metadata `READ_ONLY` attachment required by
+`enableFinal11Reads=true`. That combination now throws an actionable
+`DucklakeInvalidOperationException` **before opening the pool or connecting**.
+Use Java Quack or another qualified reader instead. The native legacy 0.4/1.0
+read/write route with the flag off remains available and tested.
+
+This is an intentional narrowing of the previously declared optional native reader
+in the unreleased 0.19 candidate, approved by the owner. Its former positive 1.1
+axis is no longer part of the supported matrix; explicit rejection tests replace
+that route contract, not skipped tests or a READ_WRITE fallback. The shared positive
+query/value assertions remain on supported routes, including Java Quack. Both owned
+connectors must review their chosen URL/flag before adopting the new candidate.
+See the [upgrade record](../dev-docs/UPGRADE-DUCKDB-2.0.1.md).
 
 Catalog-owned logs and diagnostic exceptions redact URLs containing user-info or
 options, including their diagnostic URL getters. Options are omitted conservatively,

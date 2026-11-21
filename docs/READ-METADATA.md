@@ -102,11 +102,13 @@ cross-session capability cache or permission to query without an owned session.
 
 ## Native acceptance and consumer handoff
 
-The exact shipped peer still fails the newer pristine `v10_retyped_bounds.test`:
-native migration retains suspect timestamp/float bounds, filters miss matches and
-an exact MIN is wrong. The separate `upstreamR04NativeTest` preserves all original
-SQL/goldens and fails visibly; it is not a JVM metadata-reader pass. The companion
-can expose those raw values, but never declares them qualified typed bounds.
+The original 2.0.0 peer failed pristine `v10_retyped_bounds.test`: migration retained
+suspect timestamp/float bounds. The unchanged strict task now passes on the 2.0.1
+candidate. This does not qualify every stored bound's historical writer/type,
+delete/default semantics or an optimizer algorithm. The companion still exposes
+raw values only; conservative reader tests retain an explicitly authored unconverted
+bound to ensure it never becomes trusted typed pruning. See the
+[current qualification record](../dev-docs/UPGRADE-DUCKDB-2.0.1.md).
 
 Trino/Doris agents must explicitly adopt this optional API and its nullability,
 snapshot and raw-bound semantics before relying on it. Their implementations and

@@ -9,10 +9,10 @@ import java.util.function.Supplier
 
 internal class TestCatalogReadErrors {
     @Nested inner class Local : Contract(Spec11ReadRoute.LOCAL_DUCKDB)
-    @Nested inner class NativeQuack : Contract(Spec11ReadRoute.NATIVE_QUACK)
+    @Nested inner class NativeQuackLegacy : LegacyContract(Spec11ReadRoute.NATIVE_QUACK)
     @Nested inner class JavaQuack : Contract(Spec11ReadRoute.JAVA_QUACK)
 
-    abstract class Contract(private val route: Spec11ReadRoute) {
+    abstract class Contract(route: Spec11ReadRoute) : LegacyContract(route) {
         @Test fun genuinelyMissingCatalogMetadataStillHasInitializationDiagnostic() {
             Spec11DuckDbBackendFixture(route).use { f ->
                 f.native("CREATE TABLE lake.t(i INTEGER)")
@@ -24,6 +24,21 @@ internal class TestCatalogReadErrors {
             }
         }
 
+        @Test
+        fun missingSnapshotColumnIsNotMisreportedAsUninitializedCatalog() {
+            Spec11DuckDbBackendFixture(route, migrate = true).use { f ->
+                f.native("CREATE TABLE lake.t(i INTEGER)")
+                f.metadata("ALTER TABLE ducklake_snapshot RENAME COLUMN snapshot_id TO ducklake_hidden_id")
+                f.reader().use { c ->
+                    assertThatThrownBy { c.readSession(Supplier { c.currentSnapshotId }) }
+                        .isInstanceOf(DataAccessException::class.java)
+                        .isNotInstanceOf(DucklakeCatalogNotInitializedException::class.java)
+                }
+            }
+        }
+    }
+
+    abstract class LegacyContract(protected val route: Spec11ReadRoute) {
         @Test
         fun legacyInlineMissingColumnsPropagateWhileExpectedTableAbsenceStaysEmpty() {
             // First producer call really creates 1.0; no format retag or migration is performed.
@@ -80,18 +95,6 @@ internal class TestCatalogReadErrors {
             }
         }
 
-        @Test
-        fun missingSnapshotColumnIsNotMisreportedAsUninitializedCatalog() {
-            Spec11DuckDbBackendFixture(route, migrate = true).use { f ->
-                f.native("CREATE TABLE lake.t(i INTEGER)")
-                f.metadata("ALTER TABLE ducklake_snapshot RENAME COLUMN snapshot_id TO ducklake_hidden_id")
-                f.reader().use { c ->
-                    assertThatThrownBy { c.readSession(Supplier { c.currentSnapshotId }) }
-                        .isInstanceOf(DataAccessException::class.java)
-                        .isNotInstanceOf(DucklakeCatalogNotInitializedException::class.java)
-                }
-            }
-        }
     }
 
     @Test fun missingRelationReferencedByAnExistingInlineViewIsNotEmptyData() {

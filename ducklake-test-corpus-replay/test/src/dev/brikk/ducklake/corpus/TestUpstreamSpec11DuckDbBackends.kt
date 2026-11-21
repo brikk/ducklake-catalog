@@ -13,11 +13,11 @@ import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.function.Supplier
 
-/** Same pristine sources/goldens, distinct native-Quack mirrors and drained local-file read verification. */
+/** Same pristine sources/goldens, preferred Java-Quack mirrors and drained local-file read verification. */
 class TestUpstreamSpec11DuckDbBackends {
     @Test
-    fun `native Quack mirrors pristine missing column literal defaults`() =
-        native(
+    fun `Java Quack mirrors pristine missing column literal defaults`() =
+        quack(
             "default/add_column_if_not_exists_expression_default.test",
             "3cec752529d12d57dc42891a519eeef9136a5fb69f954b1d1b96075639fe85b9",
             "inline",
@@ -25,8 +25,8 @@ class TestUpstreamSpec11DuckDbBackends {
         )
 
     @Test
-    fun `native Quack mirrors pristine TIME_NS boundaries before flush`() =
-        native(
+    fun `Java Quack mirrors pristine TIME_NS boundaries before flush`() =
+        quack(
             "data_inlining/data_inlining_time_ns.test",
             "f7a58dae210d60604ee9da76fe7615d6513ec1990778d704e21a288a64eda075",
             "inline",
@@ -34,8 +34,8 @@ class TestUpstreamSpec11DuckDbBackends {
         )
 
     @Test
-    fun `native Quack mirrors pristine file and Puffin row group metadata`() =
-        native(
+    fun `Java Quack mirrors pristine file and Puffin row group metadata`() =
+        quack(
             "metadata/row_group_count.test",
             "603a0107ddf93c03a058bed34166bff23ad26c2a6d796d551950baeaee7bf357",
             "metadata",
@@ -43,8 +43,8 @@ class TestUpstreamSpec11DuckDbBackends {
         )
 
     @Test
-    fun `native Quack mirrors pristine nested schema loading and retirement`() =
-        native(
+    fun `Java Quack mirrors pristine nested schema loading and retirement`() =
+        quack(
             "catalog/nested_schema/load_schema_tree.test",
             "928f9604a973b368c94d945e92869e8c837f30554009d81424a4dd672e00be0e",
             "hierarchy",
@@ -75,13 +75,13 @@ class TestUpstreamSpec11DuckDbBackends {
         return SltParser.parse(path, String(bytes, Charsets.UTF_8))
     }
 
-    private fun native(path: String, digest: String, kind: String, required: Int) {
+    private fun quack(path: String, digest: String, kind: String, required: Int) {
         val source = pristine(path, digest)
         TestingDucklakeDuckDbQuackCatalogServer().use { server ->
             val engine = when (kind) {
-                "inline" -> Spec11InlineCorpusMirror(server, mirrorLimit = required, nativeQuack = true)
-                "metadata" -> Spec11MetadataCorpusMirror(server, nativeQuack = true)
-                else -> Spec11HierarchyCorpusMirror(server, nativeQuack = true)
+                "inline" -> Spec11InlineCorpusMirror(server, mirrorLimit = required)
+                "metadata" -> Spec11MetadataCorpusMirror(server)
+                else -> Spec11HierarchyCorpusMirror(server)
             }
             engine.use {
                 val setup = SltStatement(0, "INSTALL quack; LOAD quack; CREATE SECRET(TYPE quack,TOKEN " +
@@ -95,9 +95,9 @@ class TestUpstreamSpec11DuckDbBackends {
                     is Spec11InlineCorpusMirror -> engine.mirrors
                     is Spec11MetadataCorpusMirror -> engine.mirrors
                     is Spec11HierarchyCorpusMirror -> engine.mirrors
-                    else -> error("Unknown native mirror")
+                    else -> error("Unknown Quack mirror")
                 }
-                assertThat(actual).`as`("required native-Quack JVM mirrors: $path").isEqualTo(required)
+                assertThat(actual).`as`("required Java-Quack JVM mirrors: $path").isEqualTo(required)
             }
         }
     }

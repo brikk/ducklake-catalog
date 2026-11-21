@@ -24,10 +24,6 @@ internal class TestSpec11DeletionPages {
         override fun fixture() = ReadAcceptanceFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB)
     }
     @Nested
-    inner class NativeQuack : NativeContract {
-        override fun fixture() = ReadAcceptanceFixture.Duck(Spec11ReadRoute.NATIVE_QUACK)
-    }
-    @Nested
     inner class JavaQuack : NativeContract {
         override fun fixture() = ReadAcceptanceFixture.Duck(Spec11ReadRoute.JAVA_QUACK)
     }

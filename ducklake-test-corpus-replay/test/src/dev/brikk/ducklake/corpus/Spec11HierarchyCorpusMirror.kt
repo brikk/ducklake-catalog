@@ -56,7 +56,8 @@ internal class Spec11HierarchyCorpusMirror(
         c.readSession(
             Supplier {
                 val profile = c.readBackendProfile()
-                if (nativeQuack) assertThat(profile.accessRoute).isEqualTo("native-quack")
+                if (backend == null)
+                    assertThat(profile.accessRoute).isEqualTo(if (nativeQuack) "native-quack" else "java-quack")
                 backend?.let { assertThat(profile.accessRoute).isEqualTo(it.expectedRoute) }
                 assertThat(profile.hierarchyAvailable).isTrue()
                 if (backend == null)
