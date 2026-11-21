@@ -216,3 +216,56 @@ the produced Parquet footer also has two row groups and all 200 rows/sum 19900;
 this is not a fabricated JVM metadata count. The old golden has not been changed,
 skipped or accepted as a pass. Read-matrix closure remains pending that compatibility
 finding and the other separately recorded gates.
+
+## November 21: exact TIME 24:00 recheck — still blocked
+
+The unmodified identity-control test was rerun on JDBC **2.0.1.0**, selecting
+`-Dducklake.corpus.dirs=data_inlining,types`. It discovered 96 files and ran 89:
+**1,471 records passed, six failed**, no record skips; 524 oracle/golden query
+comparisons passed. Seven existing file-level capability exclusions remain
+(three sqlite_scanner requirements, three require-env and one concurrentloop);
+none was added for TIME.
+
+The failures are exactly the original six records:
+
+- `data_inlining/data_inlining_types.test:36`, `:46`, `:53`;
+- `types/all_types.test:32`, `:42`, `:49`.
+
+All fail converting native TIME at row 2, column 10 or 11. This run exits nonzero;
+neither the original-query execution path nor its goldens were changed.
+
+`dev-docs/probes/JdbcTime24PublicProbe.java` is a permanent **strict diagnostic**,
+not a passing regression or a production fallback. Run it with Java 17+ and the
+pinned native JDBC JAR on the classpath. Each case executes one SELECT containing
+the native value and a separate native VARCHAR ground-truth column. It exits 1
+on the current JAR: **six of ten public `getString` cases fail**, while finite
+TIME/TIME_NS, SQL NULL and a literal VARCHAR control pass. The six cover TIME,
+TIME_NS, TIMETZ, LIST, named STRUCT and positional tuple.
+
+Published JDBC sources call `getObject` before formatting `getString`, triggering
+`LocalTime`'s rejection of NanoOfDay 86400000000000. Public `getLazyString` is for
+varlen storage, not a safe fixed-width TIME workaround. No qualified lossless
+JDBC-cell solution was implemented; private vectors/JNI, query re-execution,
+invented values, midnight wrapping and new skips remain prohibited.
+[duckdb-java#448](https://github.com/duckdb/duckdb-java/issues/448) remains open.
+Java Quack's supported finite-time reader qualification is independent of this
+native JDBC corpus-oracle blocker; the library still explicitly rejects TIME 24:00.
+
+Evidence: `/tmp/opencode/read11-closeout/time24/`, including the original corpus
+XML/log and Java 17 public-getter output.
+
+## November 21: row-group profile investigation
+
+The full preceding `row_group_count.test` workload, not just the final two-file
+compaction, matters. A native CLI reproduction using one thread produces one
+actual row group; four threads and the unmodified default produce two. Both footer
+and metadata agree, with 200 rows and SUM 19900 in each case. The smaller isolated
+compaction produces one group at both thread counts.
+
+The inspected runner references do **not** establish a mandatory one-thread
+profile: `result_helper.cpp` sets hardware concurrency only for loading external
+golden CSVs, `sqllogic_command.cpp` limits concurrent test loops, and
+`test_config.cpp` sets one thread when explicitly given `--single-threaded`.
+No replay-wide thread setting or per-test workaround was introduced. The original
+`200,1` golden and its failing default-profile result remain visible as a native/
+corpus physical-layout compatibility boundary, not a JVM count defect or a pass.
