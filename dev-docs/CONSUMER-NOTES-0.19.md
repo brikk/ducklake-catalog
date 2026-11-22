@@ -18,20 +18,32 @@ Quack is preferred; explicit native legacy 1.0 read/write remains available. For
 native 1.1 positive axes are replaced by an explicit unsupported-route contract, not
 assumption skips; shared assertions remain on supported routes. Finish qualification before
 publishing or promoting this snapshot. No 1.1 writes/migration or connector rollout.
-Focused 2.0.1 evidence: 67 catalog and 28 getter/replay cases pass; the unchanged
-R02/R04 native tasks now pass (3/3 and 1/1). Interval precision, MySQL native gates
-and the positive native-Quack READ_ONLY reader remain failing. These are separate
-results, not an all-green upgrade. The Java 17 public-getter smoke passes; complete
-upgrade/consumer qualification remains pending. Java Quack adoption results are
-recorded separately in the linked upgrade report.
-The 0.14.0 adoption passes 20 integrated catalog cases and 95 independent Quack
-cases on actual Java 17, with no embedded DuckDB JDBC in that reading JVM. Driver
-provenance is pinned by SHA-256. No driver implementation or catalog production
-guard changed. Native upgrade fixture setup now reflects repaired producer behavior
-while retaining explicitly authored old-metadata safety regressions; pristine
-upstream goldens remain unchanged. This does not resolve the native READ_ONLY route
-or certify either connector's rollout. Both must review any explicit native URL/
-read-opt-in combination before adopting this intentional 0.19 support narrowing.
+The initial preparation passed 67 catalog and 28 getter/replay cases; the
+unchanged R02/R04 native tasks pass (3/3 and 1/1). The later independent Java Quack
+suite passes **95/95 on both Java 17 and 25**, without native DuckDB JDBC in its
+reading JVM. Driver provenance is pinned by SHA-256; no driver implementation
+change was needed. Native upgrade fixtures retain explicitly authored old-metadata
+safety regressions and all pristine upstream goldens remain unchanged.
+
+Publication now requires exact-revision verification and full-corpus success,
+evaluated root/module/Maven version agreement and a matching release tag. Local
+guard/graph tests pass (14), but no remote workflow or publication was attempted.
+Known failures still block upload: the exact six native JDBC TIME24 records
+remain, and three pristine reader fixtures encounter the same thread-sensitive
+native row-group golden (51/54 tests pass). Interval persistence and deferred native
+MySQL gates also remain open; Java getter smoke controls never qualified TIME24.
+The [candidate report](UPGRADE-DUCKDB-2.0.1.md) records the exact evidence.
+Neither connector's rollout is certified. Both must review explicit native URL/
+read-opt-in combinations before adopting the intentional 0.19 support narrowing.
+
+Current read-side fixes admit the native 2.0.1 MySQL DATETIME(6) metadata and
+TIMESTAMP_S storage without broadening the logical payload scope: scheduling
+microseconds stay exact, while nonzero TIMESTAMP_S fractions still reject before
+raw formatting. PostgreSQL wide numeric promotions now match 2.0.1's direct
+target-mantissa rounding. The broad affected run passed 332/333; its sole new
+test-message assertion was corrected, followed by **27/27 focused passes**.
+Java 17 numeric witnesses pass 2/2; lint and Java 17 bytecode checks pass.
+No all-green full-project or full-corpus run is claimed.
 
 ## Adoption
 
@@ -50,6 +62,9 @@ read-opt-in combination before adopting this intentional 0.19 support narrowing.
   Missing bounds must trigger unknown/fallback behavior, never empty-table or exact MIN/MAX
   answers. Do not automatically repair metadata on reader attach or add dummy bounds for
   DuckDB 1.5 readers. The maintained engine lane remains DuckDB 2.0.
+  Repeated keyed replacements, reader non-mutation, conservative current/historical
+  behavior and explicit CHECKPOINT/legacy ANALYZE boundaries now pass 11 focused
+  cases. This never enables 1.1 ANALYZE or automatic statistics repair.
 
 No record/interface/constructor/JSON changes, no 1.1 writes/migration, no snapshot tags
 and no new physical cleanup permission. Neither Trino nor Doris is changed here; both

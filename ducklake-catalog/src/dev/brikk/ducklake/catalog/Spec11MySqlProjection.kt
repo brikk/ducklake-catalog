@@ -49,7 +49,12 @@ internal class Spec11MySqlProjection(
             val value = Spec11InlineValues.decode(physical, origin.type)
             if (nonFinite(value)) invalid("non-finite floating inline storage is not supported")
             // The select casts FLOAT to DOUBLE, so the raw cell is not the stored float32.
-            return if (decoded || origin.type.type == "float32") value else physical
+            return when {
+                decoded || origin.type.type == "float32" -> value
+                // DATETIME(6) adds zero fraction digits; validate first, then preserve TIMESTAMP_S's raw text.
+                origin.type.type == "timestamp_s" && value != null -> Spec11PostgresText().encode(value, origin.type)
+                else -> physical
+            }
         }
     }
 
@@ -76,11 +81,14 @@ internal class Spec11MySqlProjection(
             table, name,
         ).singleOrNull() ?: invalid("missing/ambiguous physical payload column")
         val expected = storage(origin.type.type)
-        if (row.get(0, String::class.java) != expected) {
+        val actual = row.get(0, String::class.java)
+        val precision = row.get(2, Int::class.javaObjectType)
+        val microsecondStorage = expected == "datetime" && actual == "datetime(6)" && precision == 6
+        if (actual != expected && !microsecondStorage) {
             invalid("physical payload mismatch for $name: expected $expected")
         }
         if (expected == "text" && row.get(1, String::class.java) != "utf8mb4") invalid("inline text requires utf8mb4")
-        if (expected == "datetime" && row.get(2, Int::class.javaObjectType) != 0) {
+        if (expected == "datetime" && !microsecondStorage && precision != 0) {
             invalid("TIMESTAMP_S storage precision mismatch")
         }
         return expected

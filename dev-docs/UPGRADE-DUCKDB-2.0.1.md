@@ -269,3 +269,81 @@ golden CSVs, `sqllogic_command.cpp` limits concurrent test loops, and
 No replay-wide thread setting or per-test workaround was introduced. The original
 `200,1` golden and its failing default-profile result remain visible as a native/
 corpus physical-layout compatibility boundary, not a JVM count defect or a pass.
+
+## November 21: independent transport and pristine reader mirrors
+
+The independent Java Quack suite passes **95/95 on Java 17.0.19+10** and
+**95/95 on Java 25.0.2+10-69**, zero failures/errors/skips. Its reading JVM contains
+no native DuckDB JDBC. The qualification task now selects its actual JVM with
+`-Pducklake.quack.java=17|25` (default 17), logs that runtime, records it in peer
+provenance, and disables result-cache/up-to-date reuse.
+
+The selected complete `TestUpstreamSpec11*` mirror suite runs **54 tests: 51 pass,
+three fail, zero skips**. All three are the unchanged
+`metadata/row_group_count.test:115` default-profile golden above, exercised by
+`TestUpstreamSpec11DuckDbBackends`, `TestUpstreamSpec11ReadMetadata` and
+`TestUpstreamSpec11PostgresMetadata`. They are one underlying native/corpus layout
+finding across fixtures, not three independently diagnosed JVM read defects.
+The MySQL pristine existing-catalog read mirrors pass. Replay Detekt passes with
+the existing advisory policy.
+
+The wide-floating cast comparison and independent mathematical midpoint witness
+also pass **2/2 on actual Java 17.0.19+10**. The temporary helper first stopped
+before tests on included-build configuration, then on discovery of an unrelated
+Java-25-only test dependency; its final run limits discovery to the two intended
+numeric methods. Neither setup failure nor stale XML is counted as a numeric pass.
+
+The original failing runs remain alongside these scoped receipts. This is neither
+a full-corpus success nor project promotion. Evidence:
+`/tmp/opencode/read11-closeout/read-matrix/`.
+
+## November 22: catalog read adaptations and guarded statistics
+
+The first supported-reader selection executed 323 cases: 281 passed, 41 failed
+because the MySQL layout guard rejected native 2.0.1 `DATETIME(6)`, and one failed
+at a wide-integer floating midpoint. These were catalog compatibility findings,
+not waived native failures:
+
+- MySQL metadata admits only the qualified legacy DATETIME(0) and current
+  DATETIME(6) signatures. Stored scheduling microseconds remain intact in UTC,
+  including with a non-UTC JVM default and strict sub-microsecond age cutoffs.
+  DATETIME(3), TIMESTAMP(6) and text masquerading as metadata clocks still reject.
+- Native 2.0.1 stores the already-supported TIMESTAMP_S payload in DATETIME(6).
+  The reader accepts that storage signature, validates the declared whole-second
+  domain before formatting, and retains its original raw whole-second text.
+  Nonzero fractions fail both raw and decoded reads; no rounding/truncation or
+  admission of additional logical timestamp types is introduced.
+- PostgreSQL projection now matches 2.0.1's correctly rounded wide-integer casts,
+  rather than reproducing the old two-half/double-intermediate rounding. Original
+  native bit comparisons remain, augmented with signed/unsigned 128-bit extrema
+  and an independently expected midpoint bit pattern.
+
+The broader follow-up selection executed **333 catalog tests: 332 passed, one
+failed, zero errors/skips**. Its sole failure was the new fraction-rejection test
+looking for cause text in the outer corruption exception's message. Production
+correctly rejected the fraction. Only that assertion's expected outer message was
+corrected; no production behavior or upstream expected value was changed to clear it.
+Catalog Detekt and `checkAbi` passed (7,905 classes across 17 artifacts, all at
+Java 17 bytecode or below). This invocation remains recorded as nonzero, not
+retroactively called an all-green 333-test run.
+
+The final focused rerun passes **27/27** (16 MySQL reader and 11 PostgreSQL
+evolution/value cases), zero failures/errors/skips, with Detekt passing. It
+qualifies the corrected fraction-rejection assertion on both raw and decoded
+reads. The broader matrix was not rerun wholesale after that test-only message
+correction; its original 332/333 receipt remains alongside the final 27/27.
+The PostgreSQL rounding adaptation is committed as `80e7e97`.
+
+`0a22261` adds **11 passing missing-statistics cases**, zero skips: two successive
+native keyed replacements on local files, Java Quack and PostgreSQL retain exact
+current live counts, conservative bounds/pruning and reader non-mutation. The
+legacy local/Java/native-Quack/PostgreSQL contract also exercises native CHECKPOINT
+versus explicit library ANALYZE. Missing globals never mean an empty table; no
+reader attach repairs them and no 1.1 ANALYZE/write capability is enabled.
+
+`50a5227` gates both publishers on exact-revision checks and full-corpus success.
+Fourteen Python guard/graph tests, actionlint on all five changed workflows and the
+actual evaluated Gradle main/SNAPSHOT preflight pass. Recovery promotion by ID is
+disabled without a payload-to-verified-SHA receipt. No remote workflow, upload,
+tag/push or pending-deployment action was performed. The unchanged TIME, row-group,
+native interval and deferred MySQL boundaries above still prevent broad promotion.

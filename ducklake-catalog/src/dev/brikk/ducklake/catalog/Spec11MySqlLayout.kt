@@ -74,7 +74,8 @@ internal object Spec11MySqlLayout {
             "BIGINT" -> actual == "bigint"
             "BOOLEAN" -> actual == "tinyint(1)"
             "VARCHAR", "UUID" -> actual == "text" && charset == "utf8mb4"
-            "TIMESTAMP WITH TIME ZONE" -> actual == "datetime" && precision == 0
+            "TIMESTAMP WITH TIME ZONE" ->
+                (actual == "datetime" && precision == 0) || (actual == "datetime(6)" && precision == 6)
             else -> false
         }
 

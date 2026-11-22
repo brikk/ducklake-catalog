@@ -407,7 +407,9 @@ class TestSpec11MySqlReads {
     fun queueTimestampsStayUtcWithANonUtcJvmDefault() {
         Spec11MySqlFixture().use { f ->
             f.native("CREATE TABLE lake.t(i INTEGER)")
-            f.metadata("INSERT INTO ducklake_files_scheduled_for_deletion VALUES(1,'old',TRUE,'2000-01-01 00:00:00')")
+            f.metadata(
+                "INSERT INTO ducklake_files_scheduled_for_deletion VALUES(1,'old',TRUE,'2000-01-01 00:00:00.123456')"
+            )
             val before = TimeZone.getDefault()
             try {
                 TimeZone.setDefault(TimeZone.getTimeZone("Pacific/Auckland"))
@@ -426,12 +428,36 @@ class TestSpec11MySqlReads {
                                         .scheduleStart
                                         .toInstant()
                                 )
-                                .isEqualTo(Instant.parse("2000-01-01T00:00:00Z"))
+                                .isEqualTo(Instant.parse("2000-01-01T00:00:00.123456Z"))
+                            val hierarchy = c.readHierarchy()
+                            assertThat(hierarchy.listScheduledFiles(Instant.parse("2000-01-01T00:00:00.123456Z"), 1))
+                                .isEmpty()
+                            assertThat(hierarchy.listScheduledFiles(Instant.parse("2000-01-01T00:00:00.123456001Z"), 1))
+                                .hasSize(1)
                         }
                     )
                 }
             } finally {
                 TimeZone.setDefault(before)
+            }
+        }
+    }
+
+    @Test
+    fun metadataClockLayoutsAdmitOnlyQualifiedSecondAndMicrosecondPrecision() {
+        Spec11MySqlFixture().use { f ->
+            f.native("CREATE TABLE lake.t(i INTEGER)")
+            for (type in listOf("DATETIME(6)", "DATETIME")) {
+                f.metadata("ALTER TABLE ducklake_files_scheduled_for_deletion MODIFY COLUMN schedule_start $type")
+                read(f) { c -> assertThat(c.readBackendProfile().accessRoute).isEqualTo("mysql-jdbc") }
+            }
+            for (type in listOf("DATETIME(3)", "TIMESTAMP(6)", "VARCHAR(100)")) {
+                f.metadata("ALTER TABLE ducklake_files_scheduled_for_deletion MODIFY COLUMN schedule_start $type")
+                read(f) { c ->
+                    assertThatThrownBy { c.readBackendProfile() }
+                        .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                        .hasMessageContaining("schedule_start")
+                }
             }
         }
     }
@@ -564,6 +590,9 @@ class TestSpec11MySqlReads {
                 assertThat(raw[6]).isEqualTo("1969-12-31 23:59:59")
                 assertThat(raw[7]).isEqualTo("12:34:56.123456")
             }
+            val physical = f.rows("SELECT table_name FROM ducklake_inlined_data_tables").single().single()!!
+            f.metadata("UPDATE $physical SET ts='1969-12-31 23:59:59.000001'")
+            assertPayloadFailure(f, "Invalid inline value for ts (timestamp_s)", DucklakeCatalogCorruptionException::class.java)
         }
     }
 }

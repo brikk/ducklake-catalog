@@ -206,18 +206,19 @@ not change. See the [consumer handoff](../dev-docs/DUCKLAKE-1.1-CONSUMER-CONTRAC
 
 ## No writes, migration or connector rollout implied
 
-**Shipping-native gaps remain.** The newer strict upstream R02 gates currently fail
+**Shipping-native gaps remain.** The original 2.0.0 strict upstream R02 gates failed
 for legacy STRUCT read/flush, non-literal added-field rejection and a same-transaction
-STRUCT crash. JVM read safeguards do not fix those native writer/maintenance paths.
-See the [R02 execution record](../dev-docs/TODO-DUCKLAKE-1.1-SUPPORT.md) before rollout.
+STRUCT crash. The unchanged task now passes 3/3 on the 2.0.1 candidate; that scoped
+upstream progress does not qualify all native writer/maintenance behavior.
+See the [current candidate record](../dev-docs/UPGRADE-DUCKDB-2.0.1.md) before rollout.
 The separate R03 interval persistence gate also fails: native flush changes
 `1 day 100:00:00.123456` to `5 days 04:00:00.123`, losing sub-millisecond precision
 and changing day/microsecond components. Qualified inline reads do not repair
 native Parquet persistence. Negative/extreme component reader fixtures are not a
 claim that native INSERT/flush accepts them.
-The newer R04 retyped-bounds migration gate also fails: native timestamp/float
-filters lose matches and MIN can be wrong. Rich metadata exposes raw values and
-flags only; it does not fix native migration or enable exact aggregates/pruning.
+The original R04 retyped-bounds migration gate now passes unchanged on 2.0.1 (1/1).
+Rich metadata still exposes raw values and flags only; passing that native case
+does not enable exact aggregates/pruning or certify every historical bound.
 
 All **1.1 mutations remain blocked**, including file registration, DDL, ANALYZE,
 expiry and cleanup acknowledgements. The reader never bootstraps or migrates a

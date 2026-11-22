@@ -68,13 +68,15 @@ are resolved from catalog metadata, not trusted caller descriptors.
 | DECIMAL | Exact native precision/scale; no rounding or approximate intermediate |
 | BLOB | Native BLOB, opaque bytes; no UTF-8 interpretation |
 | DATE | Native DATE, read as validated text before Java decoding |
-| TIMESTAMP_S | Native DATETIME(0), whole-second unzoned text; not inferred micro/nanosecond precision |
+| TIMESTAMP_S | Native DATETIME(0) or 2.0.1 DATETIME(6), validated whole-second unzoned text; nonzero fractions reject |
 | TIME, TIME_NS, TIMETZ, INTERVAL, TIMESTAMPTZ_NS | Native utf8mb4 TEXT retaining clocks/nanoseconds/offsets/interval components; canonical-domain validation applies |
 
 **Rejected inline types:** signed int128/HUGEINT (native storage is DOUBLE and can
 round integers), JSON (native materialization fails), STRUCT/LIST/MAP, TIMESTAMP/
-TIMESTAMP_US/TIMESTAMP_MS/TIMESTAMP_NS and microsecond TIMESTAMPTZ (native DATETIME(0)
-loses their precision), plus other unqualified types. Rejection applies even to a
+TIMESTAMP_US/TIMESTAMP_MS/TIMESTAMP_NS and microsecond TIMESTAMPTZ, plus other
+unqualified types. Older DATETIME(0) writers lost timestamp precision; the newer
+DATETIME(6) mapping alone does not qualify these additional logical types.
+Rejection applies even to a
 missing/NULL-default projection; unsupported values do not turn into fabricated NULL.
 Schema-changing value projections (renames, retypes and missing-column defaults) remain
 unqualified on MySQL: the native mutation path currently fails. Selective reads of
@@ -106,8 +108,11 @@ payload/descriptor APIs remain guarded. File metadata is not a JVM Parquet scan.
 Names fold only ASCII letters; byte comparisons preserve case/Unicode variants in
 paths even under case/accent-insensitive MySQL collations. Scheduled references
 include future/unknown ages and use exact composite cursors. Native scheduling
-metadata is DATETIME(0): the API exposes its actual stored whole-second value in
-UTC, not lost writer microseconds. Age-gated batches remain separate and add no
+metadata may be legacy DATETIME(0) or 2.0.1 DATETIME(6): the API preserves actual
+stored second/microsecond values in UTC, with strict age cutoffs. It does not
+invent microseconds lost by an older writer. Other clock layouts still reject.
+This metadata change does not admit previously unsupported inline timestamp types.
+Age-gated batches remain separate and add no
 acknowledgement, deletion permission or physical-file lease. Query/page/text/depth/
 traversal bounds remain in force; consumers must bound complete enumeration too.
 

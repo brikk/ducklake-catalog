@@ -24,6 +24,15 @@ These are not eleven confirmed JVM bugs. Current reproduced defects are in
 
 ## Remaining read acceptance
 
+November 22 closeout: the supported catalog selection executed 333 cases
+(332 pass, one new test-message assertion corrected), followed by 27/27 focused
+MySQL/PostgreSQL passes. Independent Java Quack passes 95/95 on each of Java 17
+and 25. The pristine reader suite is 51/54: all three failures share the unchanged
+native row-group golden; the original six native JDBC TIME24 failures remain too.
+No new golden/skip or forced single-thread profile was introduced. Publication
+controls and repeated missing-statistics regressions are implemented, not permission
+to promote. See [the detailed receipts](UPGRADE-DUCKDB-2.0.1.md).
+
 - [ ] **R02 — Inline schema evolution.** Map source/target fields by stable IDs,
   implement qualified scalar conversions and nested add/drop/rename/reorder/type
   evolution, and handle physically reordered legacy STRUCTs without positional
