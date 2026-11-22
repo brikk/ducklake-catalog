@@ -214,6 +214,22 @@ class TestSpec11PostgresEvolutionValues {
         }
     }
 
+    @Test
+    fun wideFloatingConversionRoundsOnceAtTheTargetMantissa() {
+        // Just above the midpoint: a double intermediate erases the +1 and incorrectly rounds down.
+        val integer = BigInteger.ONE.shiftLeft(120) + BigInteger.ONE.shiftLeft(96) + BigInteger.ONE
+        for ((source, value) in listOf(
+            "int128" to integer,
+            "uint128" to integer,
+            "decimal(38,0)" to integer.toBigDecimal(),
+        )) {
+            assertThat(Spec11PostgresNumericCasts.floating(value, source, true).toFloat().toRawBits())
+                .`as`(source).isEqualTo(0x7b800001)
+        }
+        assertThat(Spec11PostgresNumericCasts.floating(-integer, "int128", true).toFloat().toRawBits())
+            .isEqualTo((-Float.fromBits(0x7b800001)).toRawBits())
+    }
+
     /** Native SQL type, DuckLake source type and the values cast from it. */
     private fun floatingCastCases(): List<Triple<String, String, List<String>>> {
         val midpoint = BigInteger.ONE.shiftLeft(120) + BigInteger.ONE.shiftLeft(96)
@@ -222,9 +238,13 @@ class TestSpec11PostgresEvolutionValues {
             Triple(
                 "HUGEINT",
                 "int128",
-                wide + wide.map { "-$it" } + listOf("-9007199254740993", "9007199254740993"),
+                wide + wide.map { "-$it" } + listOf(
+                    "-9007199254740993", "9007199254740993",
+                    BigInteger.ONE.shiftLeft(127).negate().toString(),
+                    (BigInteger.ONE.shiftLeft(127) - BigInteger.ONE).toString(),
+                ),
             ),
-            Triple("UHUGEINT", "uint128", wide),
+            Triple("UHUGEINT", "uint128", wide + (BigInteger.ONE.shiftLeft(128) - BigInteger.ONE).toString()),
             Triple("BIGINT", "int64", listOf("16777217", "9007199254740993", "-9007199254740993")),
             Triple("DECIMAL(9,2)", "decimal(9,2)", listOf("0.10", "-0.10", "9999999.99", "-9999999.99")),
             Triple(

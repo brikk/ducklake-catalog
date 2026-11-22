@@ -79,9 +79,10 @@ preserve original row/begin/end snapshot identity. Native 1.0→1.1 fixtures and
 publication tests qualify nested evolution too. Dropped source fields are still
 validated before projection, so discarding them cannot conceal corrupt storage.
 
-Approximate numeric conversions follow the maintained core's cast order, including
-wide-integer double intermediates and correctly rounded nonzero-scale decimal
-conversion. Bit-level native comparisons exercise precision midpoints and extremes;
+Approximate numeric conversions follow the maintained 2.0.1 core's cast order:
+wide integers round directly to the requested floating mantissa, without the old
+double intermediate; decimal conversion is correctly rounded. Bit-level native
+comparisons exercise precision midpoints and signed/unsigned 128-bit extremes;
 finite overflow to floating infinity is explicitly unsupported, not silently
 accepted. Legitimate source values outside a target timestamp domain fail as
 unsupported conversions, not fabricated NULLs or source corruption.
