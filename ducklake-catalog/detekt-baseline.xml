@@ -2,14 +2,7 @@
 <SmellBaseline>
   <ManuallySuppressedIssues/>
   <CurrentIssues>
-    <ID>CyclomaticComplexMethod:InterveningChanges.kt:InterveningChanges.Companion$private fun applyEntry</ID>
-    <ID>CognitiveComplexMethod:JdbcDucklakeCatalog.kt:JdbcDucklakeCatalog$private fun applyInsertFragments</ID>
-    <ID>CognitiveComplexMethod:JdbcDucklakeCatalog.kt:JdbcDucklakeCatalog$private fun attemptWriteTransaction</ID>
-    <ID>CyclomaticComplexMethod:JdbcDucklakeCatalog.kt:JdbcDucklakeCatalog$private fun applyInsertFragments</ID>
     <ID>LargeClass:JdbcDucklakeCatalog.kt:JdbcDucklakeCatalog : DucklakeCatalog</ID>
-    <ID>LongMethod:JdbcDucklakeCatalog.kt:JdbcDucklakeCatalog$private fun applyInsertFragments</ID>
-    <ID>LongMethod:JdbcDucklakeCatalog.kt:JdbcDucklakeCatalog$private fun attemptWriteTransaction</ID>
-    <ID>LongMethod:JdbcDucklakeCatalogTestDataGenerator.kt:JdbcDucklakeCatalogTestDataGenerator$@JvmStatic @Throws(Exception::class) fun generateIsolatedCatalog: IsolatedCatalog</ID>
     <ID>MayBeConstant:ConcurrentWriterHarness.kt:ConcurrentWriterHarness$@JvmField val LOSER_THREAD_NAME: String = "concurrent-writer-harness-loser"</ID>
     <ID>NestedBlockDepth:JdbcDucklakeCatalog.kt:JdbcDucklakeCatalog$private fun attemptWriteTransaction</ID>
     <ID>NestedBlockDepth:QuackJdbcProbeTest.kt:QuackJdbcProbeTest$@Test fun quackRoundTripBetweenTwoEmbeddedConnections</ID>

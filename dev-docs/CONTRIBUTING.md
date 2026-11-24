@@ -40,6 +40,16 @@ The DuckLake corpus is a pinned submodule; preserve its skips and hash unless an
 upgrade is explicitly approved. A corpus pass is not proof of connector coverage
 or of every strict native correctness gate.
 
+### Detekt advisories
+
+Line length (`MaxLineLength`), method length (`LongMethod`), cognitive and
+cyclomatic complexity (`CognitiveComplexMethod`, `CyclomaticComplexMethod`) and
+return count (`ReturnCount`) remain enabled at warning severity. Findings appear
+in Detekt reports but do not fail `detekt` or `check`; all other rule severities
+are unchanged. The existing numeric thresholds are advisory review signals only.
+Prioritize readable, cohesive code rather than refactoring to satisfy these metrics;
+no suppression or baseline entry is required for an advisory.
+
 ## CI lanes
 
 `:ducklake-catalog:quackPreviewTest` tests direct Java Quack against an explicitly

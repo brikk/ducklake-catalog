@@ -10,6 +10,17 @@
   consumers must enforce reasonable traversal budgets before destructive side effects.
    Never fetch an unbounded catalog and apply an in-memory limit afterward.
 
+## Readability and Detekt advisories
+
+- `MaxLineLength`, `LongMethod`, `CognitiveComplexMethod`,
+  `CyclomaticComplexMethod` and `ReturnCount` are advisory warnings, not build
+  gates. Their thresholds are review signals, not mandatory limits.
+- Prefer readable, cohesive code over meeting these metrics. Do not wrap lines,
+  split methods, add indirection or rewrite control flow solely to clear a warning.
+  Extract helpers when they express meaningful responsibilities or remove duplication.
+- These advisories do not require suppressions or baseline entries. Other Detekt
+  rules remain enforced as configured.
+
 ## Consumer compatibility
 
 The known catalog consumers are our own `trino-ducklake` and `doris-ducklake`
