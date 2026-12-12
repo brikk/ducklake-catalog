@@ -47,6 +47,36 @@ internal object FlushInlinedDataValidator {
         val deletedCount: Long,
         val minDeleteSnapshot: Long?,
         val maxDeleteSnapshot: Long?,
+    ) {
+        fun signature(): InlineTableSignature = InlineTableSignature(
+            minRowId = minRowId,
+            recordCount = recordCount,
+            minBeginSnapshot = minBeginSnapshot,
+            maxBeginSnapshot = maxBeginSnapshot,
+            deletedCount = deletedCount,
+            minDeleteSnapshot = minDeleteSnapshot,
+            maxDeleteSnapshot = maxDeleteSnapshot,
+        )
+    }
+
+    private data class InlineTableSignature(
+        val minRowId: Long,
+        val recordCount: Long,
+        val minBeginSnapshot: Long,
+        val maxBeginSnapshot: Long,
+        val deletedCount: Long,
+        val minDeleteSnapshot: Long?,
+        val maxDeleteSnapshot: Long?,
+    )
+
+    private fun FlushedInlinedFile.signature(): InlineTableSignature = InlineTableSignature(
+        minRowId = rowIdStart,
+        recordCount = fragment.recordCount,
+        minBeginSnapshot = beginSnapshot,
+        maxBeginSnapshot = partialMax,
+        deletedCount = deleteFragment?.deleteCount ?: 0L,
+        minDeleteSnapshot = deleteFragment?.embeddedSnapshotMin,
+        maxDeleteSnapshot = deleteFragment?.embeddedSnapshotMax,
     )
 
     private data class InlineAggregate(
@@ -178,14 +208,13 @@ internal object FlushInlinedDataValidator {
     }
 
     /**
-     * Each flushed file's row-id origin must be nonnegative, overflow-free, and strictly ordered
-     * across physical inline tables. When a file has no deleted rows (`deleteFragment == null`),
-     * every row in it is live and carries a distinct row_id so `rowIdStart + recordCount` bounds
-     * the next table's `rowIdStart`. When deleted rows are present, repeated inline UPDATE versions
-     * can share the same row_id (making physical `recordCount` wider than the logical row-ID span),
-     * so pre-transaction validation enforces strictly increasing `rowIdStart` while in-transaction
-     * validation matches every output 1-to-1 against each physical inline table's exact `MIN(row_id)`
-     * and row/delete counts.
+     * Each flushed file must have positive recordCount, nonnegative row_id_start, and no overflow.
+     * When no flushed file carries deleted rows (`deleteFragment == null` on all files), every row
+     * across every physical inline table is live and was allocated monotonically without cross-schema
+     * updates, so physical `[rowIdStart, rowIdStart + recordCount)` ranges cannot overlap. When any
+     * file carries deleted rows, repeated inline UPDATEs and cross-schema UPDATEs can share the same
+     * `row_id` (and even the same `rowIdStart`) across physical inline tables; in-transaction
+     * validation matches outputs 1-to-1 against each physical inline table's validated signature.
      */
     private fun validateFlushedRowIdRanges(files: List<FlushedInlinedFile>) {
         val ordered = files.sortedBy { it.rowIdStart }
@@ -199,14 +228,12 @@ internal object FlushInlinedDataValidator {
                 "flush: row-id range overflows for ${file.fragment.path}"
             }
         }
-        ordered.zipWithNext().forEach { (left, right) ->
-            val leftEnd = if (left.deleteFragment == null) {
-                left.rowIdStart + left.fragment.recordCount
-            } else {
-                left.rowIdStart + 1L
-            }
-            require(right.rowIdStart >= leftEnd) {
-                "flush: row-id ranges overlap for ${left.fragment.path} and ${right.fragment.path}"
+        if (ordered.none { it.deleteFragment != null }) {
+            ordered.zipWithNext().forEach { (left, right) ->
+                val leftEnd = left.rowIdStart + left.fragment.recordCount
+                require(right.rowIdStart >= leftEnd) {
+                    "flush: row-id ranges overlap for ${left.fragment.path} and ${right.fragment.path}"
+                }
             }
         }
     }
@@ -253,23 +280,35 @@ internal object FlushInlinedDataValidator {
         if (expectedTables.isEmpty()) {
             return emptyList()
         }
-        val duplicateStarts = expectedTables.groupBy { it.minRowId }.filterValues { it.size > 1 }
-        if (duplicateStarts.isNotEmpty()) {
-            invalid(
-                "flushInlinedDataWithSnapshots: multiple nonempty physical inline tables share minimum row_id " +
-                    "${duplicateStarts.keys}; cannot disambiguate per-table flush outputs",
-            )
-        }
-        val filesByStart = files.associateBy { it.rowIdStart }
+        // Match supplied outputs 1-to-1 against physical inline tables by full validated signature
+        // (minRowId, recordCount, snapshot bounds, and delete bounds) so cross-schema UPDATEs that
+        // legitimately share the same min(row_id) across schema versions are preserved.
+        val remainingFiles = files.toMutableList()
+        val unmatchedExpected = mutableListOf<ExpectedInlineTable>()
         for (expected in expectedTables) {
-            val supplied = filesByStart[expected.minRowId]
-                ?: invalid(
-                    "flushInlinedDataWithSnapshots: missing output file with rowIdStart=${expected.minRowId} for " +
-                        "${expected.table.name} (supplied rowIdStarts=${files.map { it.rowIdStart }.sorted()})",
-                )
-            validateFileMatchesInlineTable(supplied, expected, readSnapshotId)
+            val expectedSig = expected.signature()
+            val matchIdx = remainingFiles.indexOfFirst { it.signature() == expectedSig }
+            if (matchIdx >= 0) {
+                remainingFiles.removeAt(matchIdx)
+            } else {
+                unmatchedExpected.add(expected)
+            }
         }
-        return expectedTables.map { it.table }
+        if (unmatchedExpected.isEmpty()) {
+            return expectedTables.map { it.table }
+        }
+        val expected = unmatchedExpected.first()
+        val candidate = remainingFiles.firstOrNull {
+            it.rowIdStart == expected.minRowId &&
+                (it.beginSnapshot == expected.minBeginSnapshot || it.partialMax == expected.maxBeginSnapshot)
+        } ?: remainingFiles.firstOrNull { it.rowIdStart == expected.minRowId }
+        if (candidate != null) {
+            validateFileMatchesInlineTable(candidate, expected, readSnapshotId)
+        }
+        invalid(
+            "flushInlinedDataWithSnapshots: missing output file with rowIdStart=${expected.minRowId} for " +
+                "${expected.table.name} (supplied rowIdStarts=${files.map { it.rowIdStart }.sorted()})",
+        )
     }
 
     private fun validateFileMatchesInlineTable(

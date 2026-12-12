@@ -477,20 +477,15 @@ internal class TestFlushInlinedDataValidation {
                             c.flushInlinedDataWithSnapshots(tableId, listOf(out0), emptyList(), s4)
                         }.isInstanceOf(DucklakeInvalidOperationException::class.java)
                             .hasMessageContaining("expected 2 output file")
-                        // Duplicate rowIdStart must still reject.
-                        assertThatThrownBy {
-                            c.flushInlinedDataWithSnapshots(
-                                tableId, listOf(out0, out1.copy(rowIdStart = out0.rowIdStart)), emptyList(), s4,
-                            )
-                        }.isInstanceOf(IllegalArgumentException::class.java)
-                            .hasMessageContaining("row-id ranges overlap")
-                        // Wrong rowIdStart on second table must reject against physical min(row_id).
-                        assertThatThrownBy {
-                            c.flushInlinedDataWithSnapshots(
-                                tableId, listOf(out0, out1.copy(rowIdStart = 1L)), emptyList(), s4,
-                            )
-                        }.isInstanceOf(DucklakeInvalidOperationException::class.java)
-                            .hasMessageContaining("rowIdStart")
+                        // Wrong rowIdStart (both duplicate 0 and off-by-one 1) must reject against sv1's min(row_id)=2.
+                        for (badStart in listOf(out0.rowIdStart, 1L)) {
+                            assertThatThrownBy {
+                                c.flushInlinedDataWithSnapshots(
+                                    tableId, listOf(out0, out1.copy(rowIdStart = badStart)), emptyList(), s4,
+                                )
+                            }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                                .hasMessageContaining("rowIdStart")
+                        }
                         assertThat(c.currentSnapshotId).isEqualTo(s4)
                         assertThat(c.getDataFiles(tableId, s4)).isEmpty()
                         assertThat(scheduledPaths(c)).isEqualTo(queuedBefore)

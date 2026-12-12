@@ -174,5 +174,185 @@ internal class TestFlushInlinedFollowupContract {
                         .containsExactly(listOf("3"), listOf("4"))
                 }
             }
+
+        @Test
+        fun crossSchemaUpdatesSharingRowIdStartFlushOneFilePerPhysicalTablePreservingHistory() =
+            withDir("flush-shared-start-") { root ->
+                fixture().use { f ->
+                    // Native cross-schema UPDATEs produce two physical inline tables BOTH starting at row_id 0:
+                    // sv0 row_ids = [0, 1, 0], sv1 row_ids = [0, 0].
+                    f.native("CREATE TABLE lake.t_shared_start(id INTEGER, v VARCHAR)")
+                    f.native("INSERT INTO lake.t_shared_start VALUES (1, 'a'), (2, 'x')")
+                    val s1 = snap(f)
+                    f.native("UPDATE lake.t_shared_start SET v = 'b' WHERE id = 1")
+                    val s2 = snap(f)
+                    f.native("ALTER TABLE lake.t_shared_start ADD COLUMN extra INTEGER")
+                    f.native("UPDATE lake.t_shared_start SET v = 'c', extra = 10 WHERE id = 1")
+                    val s4 = snap(f)
+                    f.native("UPDATE lake.t_shared_start SET v = 'd', extra = 20 WHERE id = 1")
+                    val s5 = snap(f)
+                    val tableId = f.reader().use { it.getTable("main", "t_shared_start", s5)!!.tableId }
+
+                    val plans = TestFlushInlinedDataValidation.captureAll(f, "t_shared_start")
+                    assertThat(plans).hasSize(2)
+                    assertThat(plans[0].rows.map { it.rowId }).containsExactlyInAnyOrder(0L, 1L, 0L)
+                    assertThat(plans[1].rows.map { it.rowId }).containsExactlyInAnyOrder(0L, 0L)
+                    val out0 = materialize(f, root, "shared-start-sv0", plans[0])
+                    val out1 = materialize(f, root, "shared-start-sv1", plans[1])
+                    assertThat(out0.rowIdStart).isEqualTo(0L)
+                    assertThat(out1.rowIdStart).isEqualTo(0L)
+
+                    f.reader().use { c ->
+                        val queuedBefore = scheduledPaths(c)
+                        // Omitting one physical table must reject atomically.
+                        assertThatThrownBy {
+                            c.flushInlinedDataWithSnapshots(tableId, listOf(out0), emptyList(), s5)
+                        }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            .hasMessageContaining("expected 2 output file")
+                        // Duplicating sv0's signature instead of covering sv1 must reject atomically.
+                        val dupSv0 = out0.copy(
+                            fragment = out0.fragment.copy(path = "dup-sv0.parquet"),
+                            deleteFragment = requireNotNull(out0.deleteFragment).copy(path = "dup-sv0-del.parquet"),
+                        )
+                        assertThatThrownBy {
+                            c.flushInlinedDataWithSnapshots(tableId, listOf(out0, dupSv0), emptyList(), s5)
+                        }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            .hasMessageContaining("recordCount")
+                        assertThat(c.currentSnapshotId).isEqualTo(s5)
+                        assertThat(c.getDataFiles(tableId, s5)).isEmpty()
+                        assertThat(scheduledPaths(c)).isEqualTo(queuedBefore)
+
+                        // Valid flush of both physical tables (both rowIdStart=0) succeeds and drains both tables.
+                        c.flushInlinedDataWithSnapshots(tableId, listOf(out0, out1), emptyList(), s5)
+                        assertThat(c.getDataFiles(tableId, c.currentSnapshotId)).hasSize(2)
+                        assertThat(c.countInlinedRows(tableId, plans[0].schemaVersion, c.currentSnapshotId)).isZero()
+                        assertThat(c.countInlinedRows(tableId, plans[1].schemaVersion, c.currentSnapshotId)).isZero()
+                    }
+                    assertThat(f.native("SELECT id, v FROM lake.t_shared_start AT (VERSION => $s1) ORDER BY id"))
+                        .containsExactly(listOf("1", "a"), listOf("2", "x"))
+                    assertThat(f.native("SELECT id, v FROM lake.t_shared_start AT (VERSION => $s2) ORDER BY id"))
+                        .containsExactly(listOf("1", "b"), listOf("2", "x"))
+                    assertThat(f.native("SELECT id, v, extra FROM lake.t_shared_start AT (VERSION => $s4) ORDER BY id"))
+                        .containsExactly(listOf("1", "c", "10"), listOf("2", "x", null))
+                    assertThat(f.native("SELECT id, v, extra, rowid FROM lake.t_shared_start ORDER BY id"))
+                        .containsExactly(listOf("1", "d", "20", "0"), listOf("2", "x", null, "1"))
+                }
+            }
+
+        @Test
+        fun separatorAliasesAndExternalAncestorSiblingCollisionsRejectAtomicallyPreservingValidOutputs() =
+            withDir("flush-sep-ext-") { root ->
+                fixture().use { f ->
+                    // Part A: sibling table sharing canonical directory with sub//out.parquet and sub//del.parquet.
+                    f.native("CREATE TABLE lake.t_sep(id INTEGER); INSERT INTO lake.t_sep VALUES (1), (2)")
+                    f.native("DELETE FROM lake.t_sep WHERE id = 1")
+                    val s1 = snap(f)
+                    val p1 = capture(f, "t_sep")
+                    val o1 = materialize(f, root, "sep-v1", p1)
+                    f.reader().use { c ->
+                        c.flushInlinedDataWithSnapshots(p1.tableId, listOf(o1), emptyList(), s1)
+                    }
+                    // Register separator-aliased sibling data & delete paths under the dropped table_id.
+                    f.metadata(
+                        "UPDATE ducklake_data_file SET path = 'sub//out.parquet' WHERE table_id = ${p1.tableId}",
+                    )
+                    f.metadata(
+                        "UPDATE ducklake_delete_file SET path = 'sub//del.parquet' WHERE table_id = ${p1.tableId}",
+                    )
+                    f.native("DROP TABLE lake.t_sep")
+                    f.native("CREATE TABLE lake.t_sep(id INTEGER); INSERT INTO lake.t_sep VALUES (10), (20)")
+                    f.native("DELETE FROM lake.t_sep WHERE id = 10")
+                    val s2 = snap(f)
+                    val p2 = capture(f, "t_sep")
+                    val subDir = java.nio.file.Files.createDirectories(p2.tableDir.resolve("sub"))
+                    val o2 = materialize(f, root, "sub/fresh", p2)
+                    val o2Del = requireNotNull(o2.deleteFragment)
+                    assertThat(subDir).exists()
+
+                    f.reader().use { c ->
+                        val queuedBefore = scheduledPaths(c)
+                        assertThatThrownBy {
+                            c.flushInlinedDataWithSnapshots(
+                                p2.tableId,
+                                listOf(o2.copy(fragment = o2.fragment.copy(path = "sub/out.parquet"))),
+                                emptyList(),
+                                s2,
+                            )
+                        }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            .hasMessageContaining("ducklake_data_file")
+                        assertThatThrownBy {
+                            c.flushInlinedDataWithSnapshots(
+                                p2.tableId,
+                                listOf(o2.copy(deleteFragment = o2Del.copy(path = "sub/del.parquet"))),
+                                emptyList(),
+                                s2,
+                            )
+                        }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            .hasMessageContaining("ducklake_delete_file")
+                        assertThat(c.currentSnapshotId).isEqualTo(s2)
+                        assertThat(c.getDataFiles(p2.tableId, s2)).isEmpty()
+                        assertThat(c.countInlinedRows(p2.tableId, p2.schemaVersion, s2)).isEqualTo(1L)
+                        assertThat(scheduledPaths(c)).isEqualTo(queuedBefore)
+
+                        // Valid fresh output in sub/ succeeds.
+                        c.flushInlinedDataWithSnapshots(p2.tableId, listOf(o2), emptyList(), s2)
+                    }
+                    assertThat(f.native("SELECT id FROM lake.t_sep ORDER BY id")).containsExactly(listOf("20"))
+
+                    // Part B: sibling table at external root <root>/external/archive with relative p/out.parquet.
+                    val extArchive = java.nio.file.Files.createDirectories(root.resolve("external/archive/p"))
+                    val extRootStr = root.resolve("external/archive").toAbsolutePath().toString().replace("'", "''")
+                    f.native("CREATE TABLE lake.t_ext_sib(id INTEGER); INSERT INTO lake.t_ext_sib VALUES (1)")
+                    val sibSnap = snap(f)
+                    val sibPlan = capture(f, "t_ext_sib")
+                    val sibOut = materialize(f, root, "ext-sib-tmp", sibPlan)
+                    f.reader().use { c ->
+                        c.flushInlinedDataWithSnapshots(sibPlan.tableId, listOf(sibOut), emptyList(), sibSnap)
+                    }
+                    f.metadata(
+                        "UPDATE ducklake_table SET path = '$extRootStr', path_is_relative = false " +
+                            "WHERE table_id = ${sibPlan.tableId}",
+                    )
+                    f.metadata(
+                        "UPDATE ducklake_data_file SET path = 'p/out.parquet', path_is_relative = true " +
+                            "WHERE table_id = ${sibPlan.tableId}",
+                    )
+
+                    f.native("CREATE TABLE lake.t_ext_target(id INTEGER); INSERT INTO lake.t_ext_target VALUES (42)")
+                    val targetSnap = snap(f)
+                    val targetPlan = capture(f, "t_ext_target")
+                    val freshAbsPath = extArchive.resolve("fresh.parquet")
+                    val baseOut = materialize(f, root, "ext-target-src", targetPlan)
+                    java.nio.file.Files.copy(targetPlan.tableDir.resolve(baseOut.fragment.path), freshAbsPath)
+                    val collidingAbsPath = extArchive.resolve("out.parquet").toAbsolutePath().toString()
+                    val collidingOut = baseOut.copy(
+                        fragment = baseOut.fragment.copy(path = collidingAbsPath, pathIsRelative = false),
+                    )
+                    val freshOut = baseOut.copy(
+                        fragment = baseOut.fragment.copy(
+                            path = freshAbsPath.toAbsolutePath().toString(),
+                            pathIsRelative = false,
+                        ),
+                    )
+
+                    f.reader().use { c ->
+                        val queuedBefore = scheduledPaths(c)
+                        assertThatThrownBy {
+                            c.flushInlinedDataWithSnapshots(targetPlan.tableId, listOf(collidingOut), emptyList(), targetSnap)
+                        }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            .hasMessageContaining("ducklake_data_file")
+                        assertThat(c.currentSnapshotId).isEqualTo(targetSnap)
+                        assertThat(c.getDataFiles(targetPlan.tableId, targetSnap)).isEmpty()
+                        assertThat(c.countInlinedRows(targetPlan.tableId, targetPlan.schemaVersion, targetSnap))
+                            .isEqualTo(1L)
+                        assertThat(scheduledPaths(c)).isEqualTo(queuedBefore)
+
+                        // Fresh absolute path under /external/archive/p/ succeeds and reads cleanly.
+                        c.flushInlinedDataWithSnapshots(targetPlan.tableId, listOf(freshOut), emptyList(), targetSnap)
+                        assertThat(c.getDataFiles(targetPlan.tableId, c.currentSnapshotId)).hasSize(1)
+                    }
+                    assertThat(f.native("SELECT id FROM lake.t_ext_target ORDER BY id")).containsExactly(listOf("42"))
+                }
+            }
     }
 }

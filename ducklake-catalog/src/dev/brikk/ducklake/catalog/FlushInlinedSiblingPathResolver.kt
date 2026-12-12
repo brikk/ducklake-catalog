@@ -13,6 +13,7 @@
  */
 package dev.brikk.ducklake.catalog
 
+import dev.brikk.ducklake.catalog.FlushInlinedDataValidator.PAGE_SIZE
 import dev.brikk.ducklake.catalog.FlushInlinedDataValidator.invalid
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.OutputPath
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.PREVIEW_LENGTH
@@ -66,13 +67,14 @@ internal object FlushInlinedSiblingPathResolver {
         val tab = DUCKLAKE_TABLE.`as`("tab")
         if (!hasRowMatching(ctx, reads, tab, tab.TABLE_ID.ne(tableId))) return
 
-        val fileRelsByAbsDir = LinkedHashMap<String, MutableSet<String>>()
+        val underRootDirs = LinkedHashMap<String, MutableSet<String>>()
+        val externalDirs = LinkedHashMap<String, MutableSet<String>>()
         val fileRelsByRelDir = LinkedHashMap<String, MutableSet<String>>()
-        collectDirectoryCandidates(outputs, pathCtx, fileRelsByAbsDir, fileRelsByRelDir)
-        if (fileRelsByAbsDir.isEmpty() && fileRelsByRelDir.isEmpty()) return
+        collectDirectoryCandidates(outputs, pathCtx, underRootDirs, externalDirs, fileRelsByRelDir)
+        if (underRootDirs.isEmpty() && externalDirs.isEmpty() && fileRelsByRelDir.isEmpty()) return
 
         val sch = DUCKLAKE_SCHEMA.`as`("sch")
-        for ((targetDir, fileRels) in fileRelsByAbsDir) {
+        for ((targetDir, fileRels) in underRootDirs) {
             val dirCond = canonicalAbsDirCondition(tab, sch, targetDir, pathCtx.normDataRoot)
             val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, dirCond, targetDir)
             val siblingIds = matchingSiblingIds(rows) { resolveTableCanonicalDir(it, pathCtx.rawDataRoot) == targetDir }
@@ -80,6 +82,7 @@ internal object FlushInlinedSiblingPathResolver {
                 rejectRegisteredPathsForTables(ctx, reads, siblingIds, fileRels)
             }
         }
+        rejectExternalDirSiblingCollisions(ctx, reads, tab, sch, tableId, pathCtx.rawDataRoot, externalDirs)
         for ((targetRelDir, fileRels) in fileRelsByRelDir) {
             val dirCond = canonicalRelDirCondition(tab, sch, targetRelDir)
             val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, dirCond, targetRelDir.ifEmpty { "<root>" })
@@ -88,35 +91,131 @@ internal object FlushInlinedSiblingPathResolver {
                 rejectRegisteredPathsForTables(ctx, reads, siblingIds, fileRels)
             }
         }
-        rejectNonCanonicalSiblingTableCollisions(ctx, reads, tab, sch, tableId, pathCtx, fileRelsByAbsDir, fileRelsByRelDir)
+        val allAbsDirs = LinkedHashMap<String, Set<String>>(underRootDirs.size + externalDirs.size)
+        allAbsDirs.putAll(underRootDirs)
+        allAbsDirs.putAll(externalDirs)
+        rejectNonCanonicalSiblingTableCollisions(ctx, reads, tab, sch, tableId, pathCtx, allAbsDirs, fileRelsByRelDir)
     }
 
     private fun collectDirectoryCandidates(
         outputs: List<OutputPath>,
         pathCtx: TablePathContext,
-        fileRelsByAbsDir: MutableMap<String, MutableSet<String>>,
+        underRootDirs: MutableMap<String, MutableSet<String>>,
+        externalDirs: MutableMap<String, MutableSet<String>>,
         fileRelsByRelDir: MutableMap<String, MutableSet<String>>,
     ) {
         for (output in outputs) {
-            if (output.pathIsRelative) {
-                if (pathCtx.normTableAbsDir != null) {
-                    val resolved = joinNormalized(pathCtx.normTableAbsDir, output.rawPath)
-                    addDirectoryCandidates(resolved, pathCtx.normDataRoot, pathCtx.normTableAbsDir, fileRelsByAbsDir)
-                    val normRel = normalizePath(output.rawPath)
-                    if (output.rawPath != normRel) {
-                        fileRelsByAbsDir.getOrPut(pathCtx.normTableAbsDir) { LinkedHashSet() }.add(output.rawPath)
-                    }
-                } else {
+            val tableDir = pathCtx.normTableAbsDir
+            when {
+                !output.pathIsRelative ->
+                    addDirectoryCandidates(normalizePath(output.rawPath), pathCtx.normDataRoot, underRootDirs, externalDirs)
+                tableDir == null -> {
                     val baseRel = pathCtx.normTableRelToRoot.orEmpty()
-                    val combined = if (baseRel.isEmpty()) {
-                        normalizePath(output.rawPath)
-                    } else {
-                        joinNormalized(baseRel, output.rawPath)
-                    }
+                    val combined = if (baseRel.isEmpty()) normalizePath(output.rawPath) else joinNormalized(baseRel, output.rawPath)
                     addRelativeDirectoryCandidates(combined, fileRelsByRelDir)
                 }
-            } else {
-                addDirectoryCandidates(normalizePath(output.rawPath), pathCtx.normDataRoot, null, fileRelsByAbsDir)
+                else -> {
+                    val resolved = joinNormalized(tableDir, output.rawPath)
+                    addDirectoryCandidates(resolved, pathCtx.normDataRoot, underRootDirs, externalDirs)
+                    if (output.rawPath != normalizePath(output.rawPath)) {
+                        val bucket = if (isUnderOrEqualRoot(tableDir, pathCtx.normDataRoot)) underRootDirs else externalDirs
+                        bucket.getOrPut(tableDir) { LinkedHashSet() }.add(output.rawPath)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun rejectExternalDirSiblingCollisions(
+        ctx: DSLContext,
+        reads: JdbcDucklakeReadContext,
+        tab: DucklakeTableTable,
+        sch: DucklakeSchemaTable,
+        tableId: Long,
+        rawDataRoot: String?,
+        externalDirs: Map<String, Set<String>>,
+    ) {
+        if (externalDirs.isEmpty()) return
+        val absTab = tab.PATH_IS_RELATIVE.eq(false).or(tab.PATH_IS_RELATIVE.isNull)
+        val absSch = sch.PATH_IS_RELATIVE.eq(false).or(sch.PATH_IS_RELATIVE.isNull)
+        val blankTab = tab.PATH.isNull.or(tab.PATH.eq(""))
+        val allVariants = LinkedHashSet<String>(externalDirs.size * 2)
+        for (dir in externalDirs.keys) {
+            allVariants.addAll(dirVariants(dir))
+        }
+
+        val matchedByDir = LinkedHashMap<String, MutableSet<Long>>()
+        for (chunk in allVariants.chunked(PAGE_SIZE)) {
+            val cond = absTab.and(tab.PATH.`in`(chunk))
+                .or(blankTab.and(absSch).and(sch.PATH.`in`(chunk)))
+            val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, cond, "external ancestor directories")
+            collectResolvedDirMatches(rows, rawDataRoot, externalDirs.keys, matchedByDir)
+        }
+
+        val externalSchemaDirs = LinkedHashMap<Long, String>()
+        for (chunk in allVariants.chunked(PAGE_SIZE)) {
+            val schRows = reads.metadata.fetch(
+                ctx,
+                ctx.selectDistinct(
+                    sch.SCHEMA_ID,
+                    DSL.substring(sch.PATH, 1, DucklakeCleanupLimits.MAX_PATH_LENGTH + 1).`as`("sp"),
+                )
+                    .from(sch)
+                    .where(absSch)
+                    .and(sch.PATH.`in`(chunk))
+                    .limit(SIBLING_LOOKUP_LIMIT + 1),
+            ) { r -> r.get(0, Long::class.javaObjectType) to r.get(1, String::class.java) }
+            if (schRows.size > SIBLING_LOOKUP_LIMIT) {
+                invalid(
+                    "flushInlinedDataWithSnapshots: more than $SIBLING_LOOKUP_LIMIT external schemas match " +
+                        "ancestor directories; cannot safely verify path freshness",
+                )
+            }
+            for ((sid, sp) in schRows) {
+                if (sid == null || sp.isNullOrBlank()) continue
+                if (sp.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {
+                    invalid(
+                        "flushInlinedDataWithSnapshots: oversized path in ducklake_schema; " +
+                            "cannot safely verify path freshness",
+                    )
+                }
+                externalSchemaDirs[sid] = canonicalDir(sp)
+            }
+        }
+        if (externalSchemaDirs.isNotEmpty()) {
+            val relTabVariants = LinkedHashSet<String>()
+            for (schDir in externalSchemaDirs.values) {
+                for (targetDir in externalDirs.keys) {
+                    stripDirectoryPrefix(targetDir, schDir)?.let { relSeg ->
+                        relTabVariants.addAll(dirVariants(relSeg))
+                    }
+                }
+            }
+            for (chunk in relTabVariants.chunked(PAGE_SIZE)) {
+                val cond = tab.SCHEMA_ID.`in`(externalSchemaDirs.keys)
+                    .and(tab.PATH_IS_RELATIVE.eq(true))
+                    .and(tab.PATH.`in`(chunk))
+                val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, cond, "external schema sibling tables")
+                collectResolvedDirMatches(rows, rawDataRoot, externalDirs.keys, matchedByDir)
+            }
+        }
+        for ((dir, siblingIds) in matchedByDir) {
+            rejectRegisteredPathsForTables(ctx, reads, siblingIds.toList(), externalDirs.getValue(dir))
+        }
+    }
+
+    private fun collectResolvedDirMatches(
+        rows: List<SiblingTablePathRow>,
+        rawDataRoot: String?,
+        targetDirs: Set<String>,
+        matchedByDir: MutableMap<String, MutableSet<Long>>,
+    ) {
+        for (row in rows) {
+            val tid = row.tableId ?: continue
+            validateBoundedSiblingRow(row)
+            val resolved = resolveTableCanonicalDir(row, rawDataRoot)
+            if (resolved != null && resolved in targetDirs) {
+                matchedByDir.getOrPut(resolved) { LinkedHashSet() }.add(tid)
             }
         }
     }
@@ -318,13 +417,13 @@ internal object FlushInlinedSiblingPathResolver {
             ctx, reads, DUCKLAKE_DATA_FILE, DUCKLAKE_DATA_FILE.PATH,
             DUCKLAKE_DATA_FILE.TABLE_ID.`in`(tableIds)
                 .and(DUCKLAKE_DATA_FILE.PATH_IS_RELATIVE.eq(true).or(DUCKLAKE_DATA_FILE.PATH_IS_RELATIVE.isNull)),
-            candidates, preflightMultiChunk = false,
+            candidates, preflightMultiChunk = false, checkNonCanonicalAliases = true,
         ) { found -> "flushInlinedDataWithSnapshots: output path $found is already registered in ducklake_data_file" }
         rejectFirstChunkMatch(
             ctx, reads, DUCKLAKE_DELETE_FILE, DUCKLAKE_DELETE_FILE.PATH,
             DUCKLAKE_DELETE_FILE.TABLE_ID.`in`(tableIds)
                 .and(DUCKLAKE_DELETE_FILE.PATH_IS_RELATIVE.eq(true).or(DUCKLAKE_DELETE_FILE.PATH_IS_RELATIVE.isNull)),
-            candidates, preflightMultiChunk = false,
+            candidates, preflightMultiChunk = false, checkNonCanonicalAliases = true,
         ) { found -> "flushInlinedDataWithSnapshots: output path $found is already registered in ducklake_delete_file" }
     }
 
@@ -355,25 +454,22 @@ internal object FlushInlinedSiblingPathResolver {
     private fun addDirectoryCandidates(
         resolvedPath: String,
         normDataRoot: String?,
-        tableAbsDir: String?,
-        target: MutableMap<String, MutableSet<String>>,
+        underRootDirs: MutableMap<String, MutableSet<String>>,
+        externalDirs: MutableMap<String, MutableSet<String>>,
     ) {
         val split = splitAbsPath(resolvedPath) ?: return
         val (prefix, segs) = split
         if (segs.isEmpty()) return
-        val underRoot = normDataRoot != null && stripDirectoryPrefix(resolvedPath, normDataRoot) != null
-        val minDirDepth = if (underRoot) dirSegmentDepth(normDataRoot) else segs.size - 1
-        for (idx in (segs.size - 1) downTo minDirDepth) {
+        for (idx in (segs.size - 1) downTo 0) {
             val dir = canonicalDir(if (idx == 0) prefix else prefix + segs.subList(0, idx).joinToString("/"))
             val rel = segs.subList(idx, segs.size).joinToString("/")
-            target.getOrPut(dir) { LinkedHashSet() }.add(rel)
-        }
-        if (!underRoot && tableAbsDir != null) {
-            stripDirectoryPrefix(resolvedPath, tableAbsDir)?.let { relToTable ->
-                target.getOrPut(canonicalDir(tableAbsDir)) { LinkedHashSet() }.add(relToTable)
-            }
+            val bucket = if (isUnderOrEqualRoot(dir, normDataRoot)) underRootDirs else externalDirs
+            bucket.getOrPut(dir) { LinkedHashSet() }.add(rel)
         }
     }
+
+    private fun isUnderOrEqualRoot(dir: String, normDataRoot: String?): Boolean =
+        normDataRoot != null && (dir == normDataRoot || stripDirectoryPrefix(dir, normDataRoot) != null)
 
     private fun addRelativeDirectoryCandidates(
         combinedRelPath: String,
@@ -405,16 +501,5 @@ internal object FlushInlinedSiblingPathResolver {
             else -> return null
         }
         return prefix to body.split('/').filter { it.isNotEmpty() }
-    }
-
-    private fun dirSegmentDepth(normDir: String): Int {
-        if (normDir == "/") return 0
-        val schemeIdx = normDir.indexOf("://")
-        if (schemeIdx > 0) {
-            val slashAfterAuthority = normDir.indexOf('/', schemeIdx + 3)
-            if (slashAfterAuthority < 0) return 0
-            return normDir.substring(slashAfterAuthority + 1).split('/').count { it.isNotEmpty() }
-        }
-        return normDir.substring(1).split('/').count { it.isNotEmpty() }
     }
 }
