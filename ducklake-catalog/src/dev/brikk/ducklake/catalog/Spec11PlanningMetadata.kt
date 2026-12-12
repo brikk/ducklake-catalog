@@ -32,6 +32,7 @@ import org.jooq.impl.DSL
 
 internal class Spec11PlanningMetadata(
     private val session: () -> DSLContext,
+    private val metadata: MetadataQuery,
     private val inlineRegistryExists: () -> Boolean,
     private val inlineLiveness: (Long, Long, Long) -> Boolean,
     private val validateInlineRegistry: (DSLContext) -> Unit,
@@ -117,6 +118,18 @@ internal class Spec11PlanningMetadata(
         }
     }
 
+    override fun getPartitionFieldsByIdsPage(
+        tableId: Long,
+        partitionIds: Collection<Long>,
+        after: DucklakePartitionFieldCursor?,
+        limit: Int,
+    ): List<DucklakePartitionFieldPageEntry> {
+        JdbcDucklakePartitionByIdQueries.requirePartitionFieldPageArgs(tableId, partitionIds, after, limit)
+        val ctx = session()
+        return JdbcDucklakePartitionByIdQueries(ctx, metadata)
+            .partitionFieldsByIdsPage(tableId, partitionIds, after, limit)
+    }
+
     override fun getFilePartitionValuesPage(
         tableId: Long,
         snapshotId: Long,
@@ -132,13 +145,30 @@ internal class Spec11PlanningMetadata(
             p.DATA_FILE_ID.gt(it.dataFileId)
                 .or(p.DATA_FILE_ID.eq(it.dataFileId).and(p.PARTITION_KEY_INDEX.gt(it.partitionKeyIndex.toLong())))
         } ?: DSL.trueCondition()
-        val rows = ctx.select(p.DATA_FILE_ID, p.PARTITION_KEY_INDEX, value).from(p).join(f)
+        val rows = ctx.select(p.DATA_FILE_ID, f.PARTITION_ID, p.PARTITION_KEY_INDEX, value).from(p).join(f)
             .on(p.DATA_FILE_ID.eq(f.DATA_FILE_ID)).and(p.TABLE_ID.eq(f.TABLE_ID))
             .where(p.TABLE_ID.eq(tableId)).and(active("f", snapshotId)).and(seek)
             .orderBy(p.DATA_FILE_ID, p.PARTITION_KEY_INDEX).limit(limit + 1).fetch()
         return page(rows, limit) { id(it, p.DATA_FILE_ID) to id(it, p.PARTITION_KEY_INDEX) }.map { r ->
-            DucklakeFilePartitionValue(id(r, p.DATA_FILE_ID), index(id(r, p.PARTITION_KEY_INDEX)), r.get(value))
+            DucklakeFilePartitionValue(
+                id(r, p.DATA_FILE_ID),
+                index(id(r, p.PARTITION_KEY_INDEX)),
+                r.get(value),
+                id(r, f.PARTITION_ID),
+            )
         }
+    }
+
+    override fun getFilePartitionValuesByFileIdsPage(
+        tableId: Long,
+        dataFileIds: Collection<Long>,
+        after: DucklakeFilePartitionCursor?,
+        limit: Int,
+    ): List<DucklakeFilePartitionValue> {
+        JdbcDucklakePartitionByIdQueries.requireFilePartitionValuePageArgs(tableId, dataFileIds, after, limit)
+        val ctx = session()
+        return JdbcDucklakePartitionByIdQueries(ctx, metadata)
+            .filePartitionValuesByFileIdsPage(tableId, dataFileIds, after, limit)
     }
 
     override fun getNameMappingPage(

@@ -31,12 +31,44 @@ interface DucklakePlanningMetadata {
         limit: Int,
     ): List<DucklakePartitionFieldPageEntry>
 
+    /**
+     * SQL-bounded keyset page of partition fields for [tableId] matching [partitionIds], regardless
+     * of snapshot liveness (active and retired specs are both returned; no active-at snapshot
+     * filter). Ordered ascending by `(partitionId, partitionKeyIndex)` strictly after [after], with
+     * at most [limit] (`1..1024`) rows and at most `1024` input IDs per call. Missing IDs and IDs
+     * belonging to other tables produce no rows.
+     */
+    fun getPartitionFieldsByIdsPage(
+        tableId: Long,
+        partitionIds: Collection<Long>,
+        after: DucklakePartitionFieldCursor?,
+        limit: Int,
+    ): List<DucklakePartitionFieldPageEntry> =
+        throw UnsupportedOperationException("getPartitionFieldsByIdsPage is not implemented")
+
     fun getFilePartitionValuesPage(
         tableId: Long,
         snapshotId: Long,
         after: DucklakeFilePartitionCursor?,
         limit: Int,
     ): List<DucklakeFilePartitionValue>
+
+    /**
+     * SQL-bounded keyset page of file partition values for [tableId] matching [dataFileIds],
+     * regardless of snapshot liveness (active and retired data files are both returned; no
+     * active-at snapshot filter). Each returned [DucklakeFilePartitionValue] carries its backing
+     * file's [DucklakeFilePartitionValue.partitionId] (spec identity). Ordered ascending by
+     * `(dataFileId, partitionKeyIndex)` strictly after [after], with at most [limit] (`1..1024`)
+     * rows and at most `1024` input IDs per call. Missing IDs, unpartitioned files, and IDs
+     * belonging to other tables produce no rows.
+     */
+    fun getFilePartitionValuesByFileIdsPage(
+        tableId: Long,
+        dataFileIds: Collection<Long>,
+        after: DucklakeFilePartitionCursor?,
+        limit: Int,
+    ): List<DucklakeFilePartitionValue> =
+        throw UnsupportedOperationException("getFilePartitionValuesByFileIdsPage is not implemented")
 
     /** Immutable mapping rows by registry column_id, not target field ID; preserve unknown flags. */
     fun getNameMappingPage(mappingId: Long, afterMappingColumnId: Long?, limit: Int): List<DucklakeNameMappingRow>

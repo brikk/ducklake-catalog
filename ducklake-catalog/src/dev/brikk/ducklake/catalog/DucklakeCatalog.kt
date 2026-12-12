@@ -421,6 +421,16 @@ interface DucklakeCatalog : AutoCloseable {
     fun getPartitionSpecs(tableId: Long, snapshotId: Long): List<DucklakePartitionSpec>
 
     /**
+     * Get partition specs for [tableId] matching [partitionIds], regardless of snapshot liveness
+     * (active and retired specs are both returned; no `begin_snapshot`/`end_snapshot` active-at
+     * filter). Missing IDs and IDs belonging to other tables are omitted. Returned specs are
+     * ordered ascending by `partitionId`, with each spec's fields ordered ascending by
+     * `partitionKeyIndex`.
+     */
+    fun getPartitionSpecsByIds(tableId: Long, partitionIds: Collection<Long>): List<DucklakePartitionSpec> =
+        throw UnsupportedOperationException("getPartitionSpecsByIds is not implemented")
+
+    /**
      * Read the table's sort spec at the given snapshot, ordered by
      * `sort_key_index`. Returns an empty list when the table has no
      * `ducklake_sort_info` row active at the snapshot (which is the
@@ -461,6 +471,20 @@ interface DucklakeCatalog : AutoCloseable {
      * Get partition values for all active data files of a table at the given snapshot
      */
     fun getFilePartitionValues(tableId: Long, snapshotId: Long): Map<Long, List<DucklakeFilePartitionValue>>
+
+    /**
+     * Get partition values for [tableId] matching [dataFileIds], regardless of snapshot liveness
+     * (active and retired data files are both returned; no `begin_snapshot`/`end_snapshot`
+     * active-at filter). Each returned [DucklakeFilePartitionValue] carries its backing file's
+     * [DucklakeFilePartitionValue.partitionId] (spec identity) so callers can resolve
+     * `partitionKeyIndex` against the exact spec under which the file was written. Missing IDs,
+     * unpartitioned files, and IDs belonging to other tables are omitted.
+     */
+    fun getFilePartitionValuesByFileIds(
+        tableId: Long,
+        dataFileIds: Collection<Long>,
+    ): Map<Long, List<DucklakeFilePartitionValue>> =
+        throw UnsupportedOperationException("getFilePartitionValuesByFileIds is not implemented")
 
     /**
      * List inlined data table descriptors for a table at the given snapshot.

@@ -83,6 +83,10 @@ internal class TestCatalogFormatAdmission {
                 refused { c.listTableVersionsPage(0, 0, 0, null, 1) }
                 refused { c.listSchemaVersionsPage(0, 0, 0, null, 1) }
                 refused { c.listColumnVersionsPage(0, 0, 0, null, 1) }
+                refused { c.getPartitionSpecsByIds(0, emptyList()) }
+                refused { c.getFilePartitionValuesByFileIds(0, emptyList()) }
+                refused { c.getPartitionFieldsByIdsPage(0, emptyList(), null, 1) }
+                refused { c.getFilePartitionValuesByFileIdsPage(0, emptyList(), null, 1) }
                 assertThatThrownBy { session(c) { c.currentSnapshotId } }
                     .hasMessageContaining("stored format 1.1").hasMessageContaining("enableFinal11Reads")
                 assertThat(c.getSpecVersion()).isEqualTo("1.1")
@@ -132,6 +136,10 @@ internal class TestCatalogFormatAdmission {
                 refused { c.listTableVersionsPage(0, 0, 0, null, 1) }
                 refused { c.listSchemaVersionsPage(0, 0, 0, null, 1) }
                 refused { c.listColumnVersionsPage(0, 0, 0, null, 1) }
+                refused { c.getPartitionSpecsByIds(0, emptyList()) }
+                refused { c.getFilePartitionValuesByFileIds(0, emptyList()) }
+                refused { c.getPartitionFieldsByIdsPage(0, emptyList(), null, 1) }
+                refused { c.getFilePartitionValuesByFileIdsPage(0, emptyList(), null, 1) }
                 assertThat(c.getSpecVersion()).isEqualTo("2.0-dev1")
             }
         }

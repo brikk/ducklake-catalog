@@ -562,6 +562,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             reads.requirePlanningLayout(ctx)
             ctx
         },
+        metadata,
         { reads.dynamicTableExists(dsl, "ducklake_inlined_data_tables") },
         ::hasInlinedRows,
         { ctx ->
@@ -1053,11 +1054,79 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     override fun getPartitionSpecs(tableId: Long, snapshotId: Long): List<DucklakePartitionSpec> =
         layout.getPartitionSpecs(tableId, snapshotId)
 
+    override fun getPartitionSpecsByIds(tableId: Long, partitionIds: Collection<Long>): List<DucklakePartitionSpec> {
+        require(tableId >= 0 && partitionIds.all { it >= 0 }) {
+            "Partition-spec lookup requires nonnegative table and partition IDs"
+        }
+        readSessionControl.get()?.checkActive()
+        val ctx = guardInitialized { dsl }
+        if (reads.readsSpec11Catalog(ctx)) reads.requirePlanningLayout(ctx)
+        return layout.getPartitionSpecsByIds(ctx, tableId, partitionIds)
+    }
+
+    /**
+     * SQL-bounded keyset page of partition fields for [tableId] matching [partitionIds], regardless
+     * of snapshot liveness (active and retired specs are both returned; no active-at snapshot
+     * filter). Admits maintained legacy (0.4/1.0) catalogs and opt-in final-1.1 catalogs (which
+     * require an owned [readSession]).
+     */
+    fun getPartitionFieldsByIdsPage(
+        tableId: Long,
+        partitionIds: Collection<Long>,
+        after: DucklakePartitionFieldCursor?,
+        limit: Int,
+    ): List<DucklakePartitionFieldPageEntry> {
+        JdbcDucklakePartitionByIdQueries.requirePartitionFieldPageArgs(tableId, partitionIds, after, limit)
+        readSessionControl.get()?.checkActive()
+        val ctx = guardInitialized { dsl }
+        if (reads.readsSpec11Catalog(ctx)) {
+            return readPlanningMetadata().getPartitionFieldsByIdsPage(tableId, partitionIds, after, limit)
+        }
+        return JdbcDucklakePartitionByIdQueries(ctx, metadata)
+            .partitionFieldsByIdsPage(tableId, partitionIds, after, limit)
+    }
+
     override fun getSortKeys(tableId: Long, snapshotId: Long): List<DucklakeSortKey> =
         layout.getSortKeys(tableId, snapshotId)
 
     override fun getFilePartitionValues(tableId: Long, snapshotId: Long): Map<Long, List<DucklakeFilePartitionValue>> =
         layout.getFilePartitionValues(tableId, snapshotId)
+
+    override fun getFilePartitionValuesByFileIds(
+        tableId: Long,
+        dataFileIds: Collection<Long>,
+    ): Map<Long, List<DucklakeFilePartitionValue>> {
+        require(tableId >= 0 && dataFileIds.all { it >= 0 }) {
+            "File-partition-value lookup requires nonnegative table and data file IDs"
+        }
+        readSessionControl.get()?.checkActive()
+        val ctx = guardInitialized { dsl }
+        if (reads.readsSpec11Catalog(ctx)) reads.requirePlanningLayout(ctx)
+        return layout.getFilePartitionValuesByFileIds(ctx, tableId, dataFileIds)
+    }
+
+    /**
+     * SQL-bounded keyset page of file partition values for [tableId] matching [dataFileIds],
+     * regardless of snapshot liveness (active and retired data files are both returned; no
+     * active-at snapshot filter). Each returned [DucklakeFilePartitionValue] carries its backing
+     * file's [DucklakeFilePartitionValue.partitionId] (spec identity). Admits maintained legacy
+     * (0.4/1.0) catalogs and opt-in final-1.1 catalogs (which require an owned [readSession]).
+     */
+    fun getFilePartitionValuesByFileIdsPage(
+        tableId: Long,
+        dataFileIds: Collection<Long>,
+        after: DucklakeFilePartitionCursor?,
+        limit: Int,
+    ): List<DucklakeFilePartitionValue> {
+        JdbcDucklakePartitionByIdQueries.requireFilePartitionValuePageArgs(tableId, dataFileIds, after, limit)
+        readSessionControl.get()?.checkActive()
+        val ctx = guardInitialized { dsl }
+        if (reads.readsSpec11Catalog(ctx)) {
+            return readPlanningMetadata().getFilePartitionValuesByFileIdsPage(tableId, dataFileIds, after, limit)
+        }
+        return JdbcDucklakePartitionByIdQueries(ctx, metadata)
+            .filePartitionValuesByFileIdsPage(tableId, dataFileIds, after, limit)
+    }
 
     override fun getNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> = layout.getNameMaps(mappingIds)
 
