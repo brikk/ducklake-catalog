@@ -124,10 +124,16 @@ internal class JdbcDucklakeStatistics(
     fun recomputeTableStats(ctx: DSLContext, tableId: Long, snapshotId: Long, schemaVersion: Long) {
         val tabstats = DUCKLAKE_TABLE_STATS.`as`("tabstats")
         val file = DUCKLAKE_DATA_FILE.`as`("file")
+        // Non-partial files allocate contiguous [row_id_start, row_id_start + record_count);
+        // partial (flushed) files can carry multiple physical UPDATE versions of the same row_id,
+        // so only row_id_start + 1 (when nonempty) is a safe lower bound on next_row_id.
+        val knownActiveEnd = DSL.`when`(file.PARTIAL_MAX.isNull, file.ROW_ID_START.plus(file.RECORD_COUNT))
+            .`when`(file.RECORD_COUNT.gt(0L), file.ROW_ID_START.plus(1L))
+            .otherwise(DSL.castNull(Long::class.javaObjectType))
         val counts = ctx.select(
             DSL.sum(file.RECORD_COUNT),
             DSL.sum(file.FILE_SIZE_BYTES),
-            DSL.max(file.ROW_ID_START.plus(file.RECORD_COUNT)),
+            DSL.max(knownActiveEnd),
         )
             .from(file)
             .where(file.TABLE_ID.eq(tableId))

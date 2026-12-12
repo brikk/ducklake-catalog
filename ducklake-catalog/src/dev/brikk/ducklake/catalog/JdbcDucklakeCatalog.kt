@@ -60,6 +60,7 @@ import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import java.util.Locale
+import java.util.TreeMap
 import java.util.TreeSet
 import javax.sql.DataSource
 
@@ -2267,6 +2268,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         )
         if (existingStats != null) {
             checkExistingStatsOverflow(tableId, existingStats, batchRecords, batchFileSize, countRecords = true)
+            if (mode == InsertMode.INSERT) {
+                TableRowIdAllocator.assertAllocatorNotBelowActiveFiles(ctx, tableId, baseNextRowId)
+            }
         }
         if (mode == InsertMode.INSERT && batchRecords > Long.MAX_VALUE - baseNextRowId) {
             invalidOperation(
@@ -2425,7 +2429,12 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         executeWriteTransaction("rewrite data files for table $tableId", registersFiles = true) { tx ->
             assertValidReadSnapshot(tx, readSnapshotId, "rewrite data files for table $tableId")
             assertActiveDataFilesVisibleAtRead(
-                tx, tableId, sourceDataFileIds, readSnapshotId, "rewrite data files for table $tableId",
+                tx,
+                tableId,
+                sourceDataFileIds,
+                readSnapshotId,
+                "rewrite data files for table $tableId",
+                checkPartialMax = true,
             )
             assertNoNewerDeleteOnRewriteSources(tx, sourceDataFileIds, readSnapshotId)
             val inlined = "ducklake_inlined_delete_$tableId"
@@ -2553,6 +2562,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         validatePartialOutputPaths(ctx, tableId, sources, mergedFiles)
     }
 
+    private data class PartialOutputDemand(val begin: Long, val end: Long, val remaining: Long)
+
     private fun validatePartialOutputRangesAndCardinalities(
         tableId: Long,
         mergedFiles: List<PartialMergedFile>,
@@ -2579,27 +2590,55 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                         "[${merged.beginSnapshot}, ${merged.partialMax}] requires at least 2 rows, got $count",
                 )
             }
-            val maxRowsInInterval = rowsBySourceBegin.entries
-                .filter { it.key in merged.beginSnapshot..merged.partialMax }
-                .sumOf { it.value }
-            if (count > maxRowsInInterval) {
-                invalidOperation(
-                    "Partial rewrite output ${merged.fragment.path}: recordCount ($count) exceeds source rows " +
-                        "($maxRowsInInterval) within [${merged.beginSnapshot}, ${merged.partialMax}]",
-                )
+        }
+        if (nonEmptyBegins.isEmpty()) return
+
+        val supply = TreeMap<Long, Long>()
+        for ((begin, rows) in rowsBySourceBegin) {
+            if (rows > 0L) supply[begin] = rows
+        }
+        val demands = ArrayList<PartialOutputDemand>(mergedFiles.size)
+        for (merged in mergedFiles) {
+            val endpoints = if (merged.beginSnapshot == merged.partialMax) 1L else 2L
+            reserveEndpointSupply(tableId, supply, merged.beginSnapshot)
+            if (endpoints == 2L) {
+                reserveEndpointSupply(tableId, supply, merged.partialMax)
+            }
+            val remaining = merged.fragment.recordCount - endpoints
+            if (remaining > 0L) {
+                demands.add(PartialOutputDemand(merged.beginSnapshot, merged.partialMax, remaining))
             }
         }
-        for ((begin, requiredRows) in rowsBySourceBegin) {
-            if (requiredRows <= 0L) continue
-            val coveringRows = mergedFiles
-                .filter { begin in it.beginSnapshot..it.partialMax }
-                .sumOf { it.fragment.recordCount }
-            if (coveringRows < requiredRows) {
+        demands.sortWith(compareBy<PartialOutputDemand>({ it.end }, { it.begin }))
+        for (demand in demands) {
+            consumeSupplyForInterval(tableId, supply, demand)
+        }
+    }
+
+    private fun reserveEndpointSupply(tableId: Long, supply: TreeMap<Long, Long>, endpoint: Long) {
+        val available = supply[endpoint] ?: 0L
+        if (available < 1L) {
+            invalidOperation(
+                "Partial rewrite for table $tableId: insufficient source rows at begin_snapshot $endpoint " +
+                    "to satisfy output endpoints",
+            )
+        }
+        if (available == 1L) supply.remove(endpoint) else supply[endpoint] = available - 1L
+    }
+
+    private fun consumeSupplyForInterval(tableId: Long, supply: TreeMap<Long, Long>, demand: PartialOutputDemand) {
+        var need = demand.remaining
+        while (need > 0L) {
+            val entry = supply.ceilingEntry(demand.begin)
+            if (entry == null || entry.key > demand.end) {
                 invalidOperation(
-                    "Partial rewrite for table $tableId does not cover nonempty source begin_snapshot $begin " +
-                        "(covered rows=$coveringRows, required>=$requiredRows)",
+                    "Partial rewrite for table $tableId: output intervals cannot be feasibly assigned " +
+                        "from source row counts (unmet demand in [${demand.begin}, ${demand.end}])",
                 )
             }
+            val take = minOf(need, entry.value)
+            need -= take
+            if (take == entry.value) supply.remove(entry.key) else supply[entry.key] = entry.value - take
         }
     }
 
@@ -2910,11 +2949,12 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         dataFileIds: Set<Long>,
         readSnapshotId: Long,
         operation: String,
+        checkPartialMax: Boolean = false,
     ) {
         if (dataFileIds.isEmpty()) return
         val file = DUCKLAKE_DATA_FILE.`as`("file")
         for (chunk in dataFileIds.asSequence().chunked(256)) {
-            val rows = tx.dsl().select(file.DATA_FILE_ID, file.BEGIN_SNAPSHOT)
+            val rows = tx.dsl().select(file.DATA_FILE_ID, file.BEGIN_SNAPSHOT, file.PARTIAL_MAX)
                 .from(file)
                 .where(file.TABLE_ID.eq(tableId))
                 .and(file.DATA_FILE_ID.`in`(chunk))
@@ -2931,6 +2971,21 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                         "Failed to $operation: data_file_id $id begin_snapshot ($begin) exceeds " +
                             "planning readSnapshotId $readSnapshotId",
                     )
+                }
+                if (checkPartialMax) {
+                    val partialMax = row.value3()
+                    if (partialMax != null && partialMax < begin) {
+                        corrupt(
+                            "Invalid partial_max ($partialMax < begin_snapshot $begin) " +
+                                "on data_file_id $id for table $tableId",
+                        )
+                    }
+                    if (partialMax != null && partialMax > readSnapshotId) {
+                        invalidOperation(
+                            "Failed to $operation: partial source data_file_id $id partial_max ($partialMax) " +
+                                "exceeds planning readSnapshotId $readSnapshotId",
+                        )
+                    }
                 }
             }
         }
@@ -3147,6 +3202,13 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             }
         }
         val newBegin = fragment.embeddedSnapshotMin ?: commitSnapshotId
+        if (maxEndedSnapshot != null && fragment.hasEmbeddedSnapshots && requireCommitSnapshotMatch) {
+            invalidOperation(
+                "Delete file ${fragment.path}: cannot promote delete file at begin_snapshot ($newBegin) " +
+                    "to snapshot-tagged format when ended delete-file history exists (ended at $maxEndedSnapshot) " +
+                    "for data_file_id ${fragment.dataFileId}",
+            )
+        }
         if (maxEndedSnapshot != null && maxEndedSnapshot > newBegin) {
             invalidOperation(
                 "Delete file ${fragment.path}: begin_snapshot ($newBegin) intersects ended delete-file " +

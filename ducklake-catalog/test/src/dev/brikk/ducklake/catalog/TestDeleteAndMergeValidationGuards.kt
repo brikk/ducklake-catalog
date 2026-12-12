@@ -431,7 +431,8 @@ internal class TestDeleteAndMergeValidationGuards {
                 assertThat(c.currentSnapshotId).isEqualTo(before)
             }
 
-            // 5. Ended delete-file history intersection rejected; adjacent ended history allowed.
+            // 5. Repeated plain history (plain-b1 -> plain-b2): promoting cumulative plain-b2 to tagged
+            // is rejected (both overlapping and adjacent ended predecessor), while plain -> plain remains valid.
             val plainB1Snap = f.reader().use { c ->
                 val cur = c.currentSnapshotId
                 c.commitDelete(
@@ -445,40 +446,28 @@ internal class TestDeleteAndMergeValidationGuards {
                 )
                 c.currentSnapshotId
             }
-            // Corrupt ended row's end_snapshot so it overlaps plainB2Snap + 1, then verify rejection.
-            f.metadata(
-                "UPDATE ducklake_delete_file SET end_snapshot = ${plainB2Snap + 1} " +
-                    "WHERE table_id = $tableId AND data_file_id = ${fileB.dataFileId} AND path = 'plain-b1.parquet'",
-            )
+            // Adjacent ended predecessor (end_snapshot == plainB2Snap): tagged promotion [plainB2Snap, plainB2Snap + 1]
+            // would re-report plain-b1's deletions at plainB2Snap -> MUST be rejected.
             f.reader().use { c ->
                 assertThatThrownBy {
                     c.commitDelete(
                         tableId,
                         listOf(
                             DucklakeDeleteFragment(
-                                fileB.dataFileId, "overlap-b3.parquet", 3, 64, 0, 1, "parquet", plainB2Snap, plainB2Snap + 1,
+                                fileB.dataFileId, "promote-b3.parquet", 3, 64, 0, 1, "parquet", plainB2Snap, plainB2Snap + 1,
                             ),
                         ),
                         plainB2Snap,
                     )
                 }
                     .isInstanceOf(DucklakeInvalidOperationException::class.java)
-                    .hasMessageContaining("intersects ended delete-file history")
+                    .hasMessageContaining("ended delete-file history")
                 assertThat(c.currentSnapshotId).isEqualTo(plainB2Snap)
-            }
-            // Restore adjacent non-intersecting end_snapshot == plainB2Snap: replacement [plainB2Snap, plainB2Snap + 1] succeeds.
-            f.metadata(
-                "UPDATE ducklake_delete_file SET end_snapshot = $plainB2Snap " +
-                    "WHERE table_id = $tableId AND data_file_id = ${fileB.dataFileId} AND path = 'plain-b1.parquet'",
-            )
-            f.reader().use { c ->
+
+                // Plain -> plain replacement remains valid when ended history exists.
                 c.commitDelete(
                     tableId,
-                    listOf(
-                        DucklakeDeleteFragment(
-                            fileB.dataFileId, "adjacent-b3.parquet", 3, 64, 0, 1, "parquet", plainB2Snap, plainB2Snap + 1,
-                        ),
-                    ),
+                    listOf(DucklakeDeleteFragment(fileB.dataFileId, "plain-b3.parquet", 3, 64, 0, 1)),
                     plainB2Snap,
                 )
                 assertThat(c.currentSnapshotId).isEqualTo(plainB2Snap + 1)

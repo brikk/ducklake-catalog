@@ -17,6 +17,7 @@ import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DATA_FILE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_INLINED_DATA_TABLES
 import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeTableStatsRecord
 import org.jooq.DSLContext
+import org.jooq.impl.DSL
 
 /**
  * Shared fail-closed validation for `ducklake_table_stats.next_row_id` across inserts, rewrites,
@@ -35,6 +36,34 @@ internal object TableRowIdAllocator {
         }
         val inlined = DUCKLAKE_INLINED_DATA_TABLES.`as`("inlined")
         return ctx.fetchExists(ctx.selectOne().from(inlined).where(inlined.TABLE_ID.eq(tableId)))
+    }
+
+    /**
+     * Bounded active-file `EXISTS` check proving [nextRowId] does not collide with any active
+     * file's known `row_id_start` range. For partial (flushed) files, repeated inlined UPDATE
+     * versions can duplicate row IDs so only `row_id_start` (not `row_id_start + record_count`)
+     * is treated as a lower bound.
+     */
+    fun assertAllocatorNotBelowActiveFiles(ctx: DSLContext, tableId: Long, nextRowId: Long) {
+        val file = DUCKLAKE_DATA_FILE.`as`("file")
+        val staleNonPartial = file.PARTIAL_MAX.isNull
+            .and(file.ROW_ID_START.lt(nextRowId))
+            .and(file.RECORD_COUNT.gt(DSL.inline(nextRowId).minus(file.ROW_ID_START)))
+        val hasStaleActive = ctx.fetchExists(
+            ctx.selectOne().from(file)
+                .where(file.TABLE_ID.eq(tableId))
+                .and(file.END_SNAPSHOT.isNull)
+                .and(file.ROW_ID_START.isNotNull)
+                .and(file.ROW_ID_START.ge(0L))
+                .and(file.RECORD_COUNT.gt(0L))
+                .and(file.ROW_ID_START.ge(nextRowId).or(staleNonPartial)),
+        )
+        if (hasStaleActive) {
+            corrupt(
+                "Cannot insert into table $tableId: next_row_id allocator ($nextRowId) is below " +
+                    "an active data file's allocated row-ID range",
+            )
+        }
     }
 
     /**
