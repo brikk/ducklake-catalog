@@ -294,6 +294,226 @@ internal class TestJdbcDucklakeCatalogExpiredInlinedDeleteLedger {
         }
     }
 
+    @Test
+    fun postgresSearchPathShadowLedgersAreNeverDeletedAndActualCatalogLedgerIsQualified(@TempDir directory: Path) {
+        TestingDucklakePostgreSqlCatalogServer().use { server ->
+            // Create three schemas in one database:
+            // - shadow_before: ahead of the catalog on search_path, holds unrelated shadow ledgers
+            // - cat_schema: owns the actual DuckLake metadata tables (ducklake_data_file, etc.)
+            // - shadow_after: behind the catalog on search_path, holds unrelated shadow ledgers
+            DriverManager.getConnection(server.getJdbcUrl(), server.getUser(), server.getPassword()).use { c ->
+                c.createStatement().use { st ->
+                    st.execute("CREATE SCHEMA shadow_before")
+                    st.execute("CREATE SCHEMA cat_schema")
+                    st.execute("CREATE SCHEMA shadow_after")
+                }
+            }
+
+            // Bootstrap DuckLake metadata tables inside cat_schema (not public).
+            NativeDucklake(
+                server.getDuckDbAttachUri(),
+                directory.resolve("data"),
+                version = "1.0",
+                options = listOf("METADATA_SCHEMA 'cat_schema'"),
+            ).withConnection { }
+
+            fun pgScalar(sql: String): Long =
+                DriverManager.getConnection(server.getJdbcUrl(), server.getUser(), server.getPassword()).use { c ->
+                    c.createStatement().use { st -> st.executeQuery(sql).use { rs -> rs.next(); rs.getLong(1) } }
+                }
+
+            fun pgExec(sql: String) {
+                DriverManager.getConnection(server.getJdbcUrl(), server.getUser(), server.getPassword()).use { c ->
+                    c.createStatement().use { st -> st.execute(sql) }
+                }
+            }
+
+            // Configure catalog connections with search_path = shadow_before,cat_schema,shadow_after.
+            val sep = if (server.getJdbcUrl().contains("?")) "&" else "?"
+            val searchPathUrl = "${server.getJdbcUrl()}${sep}options=-c%20search_path%3Dshadow_before,cat_schema,shadow_after"
+            val config = DucklakeCatalogConfig().apply {
+                catalogDatabaseUrl = searchPathUrl
+                catalogDatabaseUser = server.getUser()
+                catalogDatabasePassword = server.getPassword()
+                maxCatalogConnections = 2
+            }
+
+            JdbcDucklakeCatalog(config).use { catalog ->
+                catalog.createSchema("app")
+                catalog.createTable("app", "no_ledger", listOf(TableColumnSpec.leaf("id", "int64", true)), null, null)
+                catalog.createTable("app", "shadow_after_only", listOf(TableColumnSpec.leaf("id", "int64", true)), null, null)
+                catalog.createTable("app", "real_ledger", listOf(TableColumnSpec.leaf("id", "int64", true)), null, null)
+                val tNoLedger = catalog.getTable("app", "no_ledger", catalog.currentSnapshotId)!!.tableId
+                val tShadowAfterOnly = catalog.getTable("app", "shadow_after_only", catalog.currentSnapshotId)!!.tableId
+                val tRealLedger = catalog.getTable("app", "real_ledger", catalog.currentSnapshotId)!!.tableId
+
+                // Sub-case 1: tNoLedger has NO ledger in cat_schema, but shadow_before and shadow_after both do.
+                catalog.commitInsert(tNoLedger, listOf(DucklakeWriteFragment("f1.parquet", 100L, 10L, 10L, emptyList())))
+                val s1 = catalog.currentSnapshotId
+                val f1Id = catalog.getDataFiles(tNoLedger, s1).single().dataFileId
+                catalog.truncateTable("app", "no_ledger")
+
+                pgExec("CREATE TABLE shadow_before.ducklake_inlined_delete_$tNoLedger (file_id BIGINT, row_id BIGINT, begin_snapshot BIGINT)")
+                pgExec("INSERT INTO shadow_before.ducklake_inlined_delete_$tNoLedger VALUES ($f1Id, 0, 1)")
+                pgExec("CREATE TABLE shadow_after.ducklake_inlined_delete_$tNoLedger (file_id BIGINT, row_id BIGINT, begin_snapshot BIGINT)")
+                pgExec("INSERT INTO shadow_after.ducklake_inlined_delete_$tNoLedger VALUES ($f1Id, 0, 1)")
+
+                // Sub-case 2: tShadowAfterOnly has NO ledger in cat_schema or shadow_before, only a fallback shadow in shadow_after.
+                catalog.commitInsert(tShadowAfterOnly, listOf(DucklakeWriteFragment("f1b.parquet", 100L, 10L, 10L, emptyList())))
+                val s1b = catalog.currentSnapshotId
+                val f1bId = catalog.getDataFiles(tShadowAfterOnly, s1b).single().dataFileId
+                catalog.truncateTable("app", "shadow_after_only")
+
+                pgExec("CREATE TABLE shadow_after.ducklake_inlined_delete_$tShadowAfterOnly (file_id BIGINT, row_id BIGINT, begin_snapshot BIGINT)")
+                pgExec("INSERT INTO shadow_after.ducklake_inlined_delete_$tShadowAfterOnly VALUES ($f1bId, 0, 1)")
+
+                // Sub-case 3: tRealLedger HAS a ledger in cat_schema AND shadow_before/shadow_after also have shadow ledgers.
+                catalog.commitInsert(tRealLedger, listOf(DucklakeWriteFragment("f2.parquet", 100L, 10L, 10L, emptyList())))
+                val s2 = catalog.currentSnapshotId
+                val f2Id = catalog.getDataFiles(tRealLedger, s2).single().dataFileId
+                catalog.truncateTable("app", "real_ledger")
+                catalog.commitInsert(tRealLedger, listOf(DucklakeWriteFragment("f3-live.parquet", 100L, 10L, 10L, emptyList())))
+                val s3 = catalog.currentSnapshotId
+                val f3Id = catalog.getDataFiles(tRealLedger, s3).single().dataFileId
+
+                pgExec("CREATE TABLE cat_schema.ducklake_inlined_delete_$tRealLedger (file_id BIGINT, row_id BIGINT, begin_snapshot BIGINT)")
+                pgExec("INSERT INTO cat_schema.ducklake_inlined_delete_$tRealLedger VALUES ($f2Id, 7, $s2), ($f3Id, 9, $s3)")
+                pgExec("CREATE TABLE shadow_before.ducklake_inlined_delete_$tRealLedger (file_id BIGINT, row_id BIGINT, begin_snapshot BIGINT)")
+                pgExec("INSERT INTO shadow_before.ducklake_inlined_delete_$tRealLedger VALUES ($f2Id, 999, 1)")
+                pgExec("CREATE TABLE shadow_after.ducklake_inlined_delete_$tRealLedger (file_id BIGINT, row_id BIGINT, begin_snapshot BIGINT)")
+                pgExec("INSERT INTO shadow_after.ducklake_inlined_delete_$tRealLedger VALUES ($f2Id, 888, 1)")
+
+                // Expire snapshots with 0 budget first, then run ExpiredObjectCollector with RecordingMetadata to inspect SQL.
+                val expirable = catalog.listExpirableSnapshots(null, null).filter { it < s3 }.toSet()
+                assertThat(catalog.expireSnapshots(expirable, 0).cleanupComplete).isFalse()
+
+                val tx = object : MaintenanceTransactions {
+                    override fun <T> inTransaction(operation: String, action: (DSLContext) -> T): T =
+                        DriverManager.getConnection(searchPathUrl, server.getUser(), server.getPassword()).use { conn ->
+                            conn.autoCommit = false
+                            val ctx = catalog.forConnection(conn)
+                            try {
+                                action(ctx).also { conn.commit() }
+                            } catch (e: Exception) {
+                                conn.rollback()
+                                throw e
+                            }
+                        }
+
+                    override fun autocommit(action: (DSLContext) -> Unit) {
+                        DriverManager.getConnection(searchPathUrl, server.getUser(), server.getPassword()).use { conn ->
+                            conn.autoCommit = true
+                            action(catalog.forConnection(conn))
+                        }
+                    }
+                }
+                val recorder = RecordingMetadata(DirectMetadataQuery())
+                assertThat(ExpiredObjectCollector(10, null, tx, recorder).runCatalogWide()).isTrue()
+
+                // Dead data files removed from cat_schema; live file preserved.
+                assertThat(catalog.getDataFiles(tNoLedger, s3)).isEmpty()
+                assertThat(catalog.getDataFiles(tShadowAfterOnly, s3)).isEmpty()
+                assertThat(catalog.getDataFiles(tRealLedger, s3).map { it.dataFileId }).containsExactly(f3Id)
+
+                // Sub-case 1 & 2: none of the shadow ledgers for tables lacking a cat_schema ledger were touched.
+                assertThat(pgScalar("SELECT count(*) FROM shadow_before.ducklake_inlined_delete_$tNoLedger")).isEqualTo(1L)
+                assertThat(pgScalar("SELECT count(*) FROM shadow_after.ducklake_inlined_delete_$tNoLedger")).isEqualTo(1L)
+                assertThat(pgScalar("SELECT count(*) FROM shadow_after.ducklake_inlined_delete_$tShadowAfterOnly"))
+                    .isEqualTo(1L)
+
+                // Sub-case 3: ONLY cat_schema's dead f2 row was deleted; live f3 row and both shadows survived intact.
+                assertThat(pgScalar("SELECT count(*) FROM cat_schema.ducklake_inlined_delete_$tRealLedger WHERE file_id = $f2Id"))
+                    .isZero()
+                assertThat(pgScalar("SELECT count(*) FROM cat_schema.ducklake_inlined_delete_$tRealLedger WHERE file_id = $f3Id"))
+                    .isEqualTo(1L)
+                assertThat(pgScalar("SELECT count(*) FROM shadow_before.ducklake_inlined_delete_$tRealLedger")).isEqualTo(1L)
+                assertThat(pgScalar("SELECT count(*) FROM shadow_after.ducklake_inlined_delete_$tRealLedger")).isEqualTo(1L)
+
+                // Verify jOOQ rendered the actual schema qualification on DELETE (not stripped by withRenderSchema(false)).
+                assertThat(
+                    recorder.mutations.any {
+                        it.contains("\"cat_schema\".\"ducklake_inlined_delete_$tRealLedger\"")
+                    },
+                ).isTrue()
+                assertThat(recorder.mutations.none { it.contains("ducklake_inlined_delete_$tNoLedger") }).isTrue()
+                assertThat(recorder.mutations.none { it.contains("ducklake_inlined_delete_$tShadowAfterOnly") }).isTrue()
+            }
+        }
+    }
+
+    @Test
+    fun duckDbSearchPathShadowLedgersAreNeverDeletedAndActualCatalogLedgerIsQualified(@TempDir directory: Path) {
+        val file = directory.resolve("lake.db")
+        NativeDucklake("ducklake:$file", directory.resolve("data"), version = "1.0").withConnection { }
+        val url = "jdbc:duckdb:$file"
+        JdbcDucklakeCatalog(DucklakeCatalogConfig().apply { catalogDatabaseUrl = url }).use { catalog ->
+            exec(url, "CREATE SCHEMA shadow_before")
+            exec(url, "CREATE SCHEMA shadow_after")
+            exec(
+                url,
+                "INSERT INTO ducklake_snapshot (snapshot_id, snapshot_time, schema_version, next_catalog_id, next_file_id) " +
+                    "SELECT range, CURRENT_TIMESTAMP, 0, 100, 100 FROM range(1, 11)",
+            )
+            exec(
+                url,
+                "INSERT INTO ducklake_table (table_id, schema_id, begin_snapshot, end_snapshot, path, path_is_relative) " +
+                    "VALUES (20, 0, 1, NULL, 't20/', true), (21, 0, 1, NULL, 't21/', true)",
+            )
+            exec(
+                url,
+                "INSERT INTO ducklake_data_file (data_file_id, table_id, begin_snapshot, end_snapshot, path, path_is_relative, file_format) VALUES " +
+                    "(1, 20, 1, 5, 'd1.parquet', true, 'parquet'), " +
+                    "(2, 21, 1, 5, 'd2.parquet', true, 'parquet')",
+            )
+            // Table 20 has NO ledger in main, only shadow ledgers before and after main on search_path.
+            exec(url, "CREATE TABLE shadow_before.ducklake_inlined_delete_20 (file_id BIGINT, row_id BIGINT, begin_snapshot BIGINT)")
+            exec(url, "INSERT INTO shadow_before.ducklake_inlined_delete_20 VALUES (1, 0, 2)")
+            exec(url, "CREATE TABLE shadow_after.ducklake_inlined_delete_20 (file_id BIGINT, row_id BIGINT, begin_snapshot BIGINT)")
+            exec(url, "INSERT INTO shadow_after.ducklake_inlined_delete_20 VALUES (1, 0, 2)")
+
+            // Table 21 HAS a real ledger in main AND a shadow ledger ahead of main on search_path.
+            exec(url, "CREATE TABLE main.ducklake_inlined_delete_21 (file_id BIGINT, row_id BIGINT, begin_snapshot BIGINT)")
+            exec(url, "INSERT INTO main.ducklake_inlined_delete_21 VALUES (2, 7, 2)")
+            exec(url, "CREATE TABLE shadow_before.ducklake_inlined_delete_21 (file_id BIGINT, row_id BIGINT, begin_snapshot BIGINT)")
+            exec(url, "INSERT INTO shadow_before.ducklake_inlined_delete_21 VALUES (2, 999, 2)")
+
+            assertThat(catalog.expireSnapshots((1L..9L).toSet(), 0).cleanupComplete).isFalse()
+
+            val tx = object : MaintenanceTransactions {
+                override fun <T> inTransaction(operation: String, action: (DSLContext) -> T): T =
+                    DriverManager.getConnection(url).use { conn ->
+                        conn.createStatement().use { it.execute("SET search_path = 'shadow_before,main,shadow_after'") }
+                        conn.autoCommit = false
+                        val ctx = catalog.forConnection(conn)
+                        try {
+                            action(ctx).also { conn.commit() }
+                        } catch (e: Exception) {
+                            conn.rollback()
+                            throw e
+                        }
+                    }
+
+                override fun autocommit(action: (DSLContext) -> Unit) {
+                    DriverManager.getConnection(url).use { conn ->
+                        conn.autoCommit = true
+                        action(catalog.forConnection(conn))
+                    }
+                }
+            }
+            val recorder = RecordingMetadata(DirectMetadataQuery())
+            assertThat(ExpiredObjectCollector(10, null, tx, recorder).runCatalogWide()).isTrue()
+
+            assertThat(scalar(url, "SELECT count(*) FROM shadow_before.ducklake_inlined_delete_20")).isEqualTo(1L)
+            assertThat(scalar(url, "SELECT count(*) FROM shadow_after.ducklake_inlined_delete_20")).isEqualTo(1L)
+            assertThat(scalar(url, "SELECT count(*) FROM main.ducklake_inlined_delete_21")).isZero()
+            assertThat(scalar(url, "SELECT count(*) FROM shadow_before.ducklake_inlined_delete_21")).isEqualTo(1L)
+            assertThat(
+                recorder.mutations.any { it.contains("\"main\".\"ducklake_inlined_delete_21\"") },
+            ).isTrue()
+            assertThat(recorder.mutations.none { it.contains("ducklake_inlined_delete_20") }).isTrue()
+        }
+    }
+
     private fun exec(url: String, sql: String) {
         DriverManager.getConnection(url).use { c ->
             c.createStatement().use { it.execute(sql) }
