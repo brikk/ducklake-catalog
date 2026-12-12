@@ -55,7 +55,8 @@ internal object FlushInlinedDeleteValidator {
 
     private data class ActiveDeleteMeta(
         val dataFileId: Long,
-        val tableId: Long?,
+        val activeCount: Long,
+        val foreignTableCount: Long,
         val beginSnapshot: Long?,
         val partialMax: Long?,
         val deleteCount: Long?,
@@ -240,7 +241,7 @@ internal object FlushInlinedDeleteValidator {
     ) {
         assertNoDeleteNewerThanRead(ctx, metadata, fileIds, readSnapshotId)
         val dataFiles = loadDataFileMeta(ctx, metadata, tableId, fileIds)
-        val activeDeletesGrouped = loadActiveDeleteMeta(ctx, metadata, fileIds)
+        val activeDeletesByFileId = loadActiveDeleteMeta(ctx, metadata, tableId, fileIds)
         val endedDeletesByFileId = loadEndedDeleteMeta(ctx, metadata, tableId, fileIds, readSnapshotId)
 
         for (id in fileIds) {
@@ -256,14 +257,15 @@ internal object FlushInlinedDeleteValidator {
                         "for data_file_id $id",
                 )
             }
-            val activeDeletes = activeDeletesGrouped[id].orEmpty()
-            if (activeDeletes.any { it.tableId != tableId }) {
-                corrupt("Active delete file for data_file_id $id belongs to a foreign table instead of $tableId")
+            val prior = activeDeletesByFileId[id]
+            if (prior != null) {
+                if (prior.foreignTableCount > 0L) {
+                    corrupt("Active delete file for data_file_id $id belongs to a foreign table instead of $tableId")
+                }
+                if (prior.activeCount > 1L) {
+                    corrupt("Multiple active delete files found for data_file_id $id on table $tableId")
+                }
             }
-            if (activeDeletes.size > 1) {
-                corrupt("Multiple active delete files found for data_file_id $id on table $tableId")
-            }
-            val prior = activeDeletes.singleOrNull()
             val rep = suppliedByFileId.getValue(id)
             val repMin = rep.embeddedSnapshotMin!!
             val repMax = rep.embeddedSnapshotMax!!
@@ -307,19 +309,30 @@ internal object FlushInlinedDeleteValidator {
         fileIds: List<Long>,
     ): Map<Long, DataFileMeta> {
         val file = DUCKLAKE_DATA_FILE.`as`("file")
-        return metadata.fetch(
-            ctx,
-            ctx.select(file.DATA_FILE_ID, file.BEGIN_SNAPSHOT, file.END_SNAPSHOT, file.RECORD_COUNT)
-                .from(file)
-                .where(file.TABLE_ID.eq(tableId))
-                .and(file.DATA_FILE_ID.`in`(fileIds)),
-        ) { r ->
+        val query = ctx.select(
+            file.DATA_FILE_ID.`as`("fid"),
+            DSL.count().cast(Long::class.javaObjectType).`as`("row_count"),
+            DSL.min(file.BEGIN_SNAPSHOT).`as`("begin_snapshot"),
+            DSL.min(file.END_SNAPSHOT).`as`("end_snapshot"),
+            DSL.min(file.RECORD_COUNT).`as`("record_count"),
+        )
+            .from(file)
+            .where(file.TABLE_ID.eq(tableId))
+            .and(file.DATA_FILE_ID.`in`(fileIds))
+            .groupBy(file.DATA_FILE_ID)
+            .orderBy(file.DATA_FILE_ID)
+            .limit(fileIds.size)
+        return metadata.fetch(ctx, query) { r ->
             val id = r.get(0, Long::class.javaObjectType) ?: corrupt("NULL data_file_id in ducklake_data_file")
+            val rowCount = r.get(1, Long::class.javaObjectType) ?: 0L
+            if (rowCount > 1L) {
+                corrupt("Multiple ducklake_data_file rows found for data_file_id $id on table $tableId")
+            }
             DataFileMeta(
                 dataFileId = id,
-                beginSnapshot = r.get(1, Long::class.javaObjectType),
-                endSnapshot = r.get(2, Long::class.javaObjectType),
-                recordCount = r.get(3, Long::class.javaObjectType),
+                beginSnapshot = r.get(2, Long::class.javaObjectType),
+                endSnapshot = r.get(3, Long::class.javaObjectType),
+                recordCount = r.get(4, Long::class.javaObjectType),
             )
         }.associateBy { it.dataFileId }
     }
@@ -327,31 +340,37 @@ internal object FlushInlinedDeleteValidator {
     private fun loadActiveDeleteMeta(
         ctx: DSLContext,
         metadata: MetadataQuery,
+        tableId: Long,
         fileIds: List<Long>,
-    ): Map<Long, List<ActiveDeleteMeta>> {
+    ): Map<Long, ActiveDeleteMeta> {
         val delfile = DUCKLAKE_DELETE_FILE.`as`("delfile")
-        return metadata.fetch(
-            ctx,
-            ctx.select(
-                delfile.DATA_FILE_ID,
-                delfile.TABLE_ID,
-                delfile.BEGIN_SNAPSHOT,
-                delfile.PARTIAL_MAX,
-                delfile.DELETE_COUNT,
-            )
-                .from(delfile)
-                .where(delfile.DATA_FILE_ID.`in`(fileIds))
-                .and(delfile.END_SNAPSHOT.isNull),
-        ) { r ->
+        val foreignTable = delfile.TABLE_ID.isNull.or(delfile.TABLE_ID.ne(tableId))
+        val one = DSL.inline(1)
+        val query = ctx.select(
+            delfile.DATA_FILE_ID.`as`("fid"),
+            DSL.count().cast(Long::class.javaObjectType).`as`("active_count"),
+            DSL.count(DSL.`when`(foreignTable, one)).cast(Long::class.javaObjectType).`as`("foreign_table_count"),
+            DSL.min(delfile.BEGIN_SNAPSHOT).`as`("begin_snapshot"),
+            DSL.min(delfile.PARTIAL_MAX).`as`("partial_max"),
+            DSL.min(delfile.DELETE_COUNT).`as`("delete_count"),
+        )
+            .from(delfile)
+            .where(delfile.DATA_FILE_ID.`in`(fileIds))
+            .and(delfile.END_SNAPSHOT.isNull)
+            .groupBy(delfile.DATA_FILE_ID)
+            .orderBy(delfile.DATA_FILE_ID)
+            .limit(fileIds.size)
+        return metadata.fetch(ctx, query) { r ->
             val id = r.get(0, Long::class.javaObjectType) ?: corrupt("NULL data_file_id in ducklake_delete_file")
             ActiveDeleteMeta(
                 dataFileId = id,
-                tableId = r.get(1, Long::class.javaObjectType),
-                beginSnapshot = r.get(2, Long::class.javaObjectType),
-                partialMax = r.get(3, Long::class.javaObjectType),
-                deleteCount = r.get(4, Long::class.javaObjectType),
+                activeCount = r.get(1, Long::class.javaObjectType) ?: 0L,
+                foreignTableCount = r.get(2, Long::class.javaObjectType) ?: 0L,
+                beginSnapshot = r.get(3, Long::class.javaObjectType),
+                partialMax = r.get(4, Long::class.javaObjectType),
+                deleteCount = r.get(5, Long::class.javaObjectType),
             )
-        }.groupBy { it.dataFileId }
+        }.associateBy { it.dataFileId }
     }
 
     private fun loadEndedDeleteMeta(
@@ -379,6 +398,8 @@ internal object FlushInlinedDeleteValidator {
             .where(delfile.DATA_FILE_ID.`in`(fileIds))
             .and(delfile.END_SNAPSHOT.isNotNull)
             .groupBy(delfile.DATA_FILE_ID)
+            .orderBy(delfile.DATA_FILE_ID)
+            .limit(fileIds.size)
         return metadata.fetch(ctx, query) { r ->
             val id = r.get(0, Long::class.javaObjectType) ?: corrupt("NULL data_file_id in ducklake_delete_file")
             EndedDeleteMeta(
@@ -590,10 +611,12 @@ internal object FlushInlinedDeleteValidator {
         val delfile = DUCKLAKE_DELETE_FILE.`as`("delfile")
         val contended = metadata.fetch(
             ctx,
-            ctx.select(delfile.DATA_FILE_ID)
+            ctx.selectDistinct(delfile.DATA_FILE_ID)
                 .from(delfile)
                 .where(delfile.DATA_FILE_ID.`in`(dataFileIds))
-                .and(delfile.BEGIN_SNAPSHOT.gt(readSnapshotId).or(delfile.PARTIAL_MAX.gt(readSnapshotId))),
+                .and(delfile.BEGIN_SNAPSHOT.gt(readSnapshotId).or(delfile.PARTIAL_MAX.gt(readSnapshotId)))
+                .orderBy(delfile.DATA_FILE_ID)
+                .limit(dataFileIds.size),
         ) { it.get(0, Long::class.javaObjectType) }.filterNotNull().toSet()
         if (contended.isNotEmpty()) {
             conflict(

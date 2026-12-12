@@ -38,17 +38,18 @@ import org.jooq.impl.DSL
  * so SQL transfer stays bounded regardless of catalog size.
  */
 internal object FlushInlinedPathValidator {
-    private const val PREVIEW_LENGTH = 256
-    private const val SIBLING_LOOKUP_LIMIT = 64
+    internal const val PREVIEW_LENGTH = 256
     private const val NON_CANONICAL_QUEUE_BUDGET = 64
 
-    private data class OutputPath(val rawPath: String, val pathIsRelative: Boolean)
+    internal data class OutputPath(val rawPath: String, val pathIsRelative: Boolean)
 
-    private data class TablePathContext(
+    internal data class TablePathContext(
+        val rawDataRoot: String?,
         val normDataRoot: String?,
         val rawTableAbsDir: String?,
         val normTableAbsDir: String?,
         val rawTableRelToRoot: String?,
+        val normTableRelToRoot: String?,
     )
 
     private sealed interface CanonicalIdentity {
@@ -108,12 +109,8 @@ internal object FlushInlinedPathValidator {
         val candidateTableRelPaths = LinkedHashSet<String>()
         val candidateAbsPaths = LinkedHashSet<String>()
         val candidateRootRelPaths = LinkedHashSet<String>()
-        val absoluteUnderOtherTable = LinkedHashSet<String>()
         for (output in outputs) {
-            addCandidatePaths(
-                output, pathCtx, candidateTableRelPaths, candidateAbsPaths,
-                candidateRootRelPaths, absoluteUnderOtherTable,
-            )
+            addCandidatePaths(output, pathCtx, candidateTableRelPaths, candidateAbsPaths, candidateRootRelPaths)
         }
 
         rejectExistingTableFilePaths(
@@ -126,9 +123,7 @@ internal object FlushInlinedPathValidator {
             DUCKLAKE_DELETE_FILE.PATH, DUCKLAKE_DELETE_FILE.PATH_IS_RELATIVE,
             "ducklake_delete_file", candidateTableRelPaths, candidateAbsPaths,
         )
-        if (absoluteUnderOtherTable.isNotEmpty()) {
-            rejectSiblingTableRelativeCollisions(ctx, reads, tableId, absoluteUnderOtherTable)
-        }
+        FlushInlinedSiblingPathResolver.rejectSiblingTableRelativeCollisions(ctx, reads, tableId, outputs, pathCtx)
         rejectScheduledDeletionPaths(ctx, reads, candidateAbsPaths, candidateRootRelPaths)
     }
 
@@ -172,7 +167,6 @@ internal object FlushInlinedPathValidator {
         candidateTableRelPaths: MutableSet<String>,
         candidateAbsPaths: MutableSet<String>,
         candidateRootRelPaths: MutableSet<String>,
-        absoluteUnderOtherTable: MutableSet<String>,
     ) {
         val raw = output.rawPath
         val norm = normalizePath(raw)
@@ -203,11 +197,7 @@ internal object FlushInlinedPathValidator {
             if (!tableRel.startsWith("..")) candidateTableRelPaths.add("./$tableRel")
         }
         stripDirectoryPrefix(raw, pathCtx.rawTableAbsDir)?.let { candidateTableRelPaths.add(it) }
-        val rootRel = stripDirectoryPrefix(norm, pathCtx.normDataRoot)
-        if (rootRel != null) {
-            candidateRootRelPaths.add(rootRel)
-            if (tableRel == null) absoluteUnderOtherTable.add(rootRel)
-        }
+        stripDirectoryPrefix(norm, pathCtx.normDataRoot)?.let { candidateRootRelPaths.add(it) }
     }
 
     private fun rejectExistingTableFilePaths(
@@ -234,85 +224,28 @@ internal object FlushInlinedPathValidator {
         ) { found -> "flushInlinedDataWithSnapshots: output path $found is already registered in $tableLabel" }
     }
 
-    /**
-     * Checks the common DuckLake `<data_path>/<schema.path>/<table.path>/<file>` (and empty-schema
-     * `<data_path>/<table.path>/<file>`) layouts when an absolute output under the catalog root
-     * points outside this table's directory, without scanning all tables globally.
-     */
-    private fun rejectSiblingTableRelativeCollisions(
-        ctx: DSLContext,
-        reads: JdbcDucklakeReadContext,
-        tableId: Long,
-        rootRelPaths: Set<String>,
-    ) {
-        val bySchemaTable = LinkedHashMap<Pair<String, String>, MutableSet<String>>()
-        val byDirectTable = LinkedHashMap<String, MutableSet<String>>()
-        for (rootRel in rootRelPaths) {
-            val parts = rootRel.split('/')
-            if (parts.size >= 3) {
-                bySchemaTable.getOrPut(parts[0] to parts[1]) { LinkedHashSet() }
-                    .add(parts.drop(2).joinToString("/"))
-            }
-            if (parts.size >= 2) {
-                byDirectTable.getOrPut(parts[0]) { LinkedHashSet() }
-                    .add(parts.drop(1).joinToString("/"))
-            }
+    internal fun canonicalDir(path: String): String {
+        val norm = normalizePath(path)
+        if (norm == "/") return "/"
+        val schemeIdx = norm.indexOf("://")
+        if (schemeIdx > 0) {
+            val slashAfterAuthority = norm.indexOf('/', schemeIdx + 3)
+            if (slashAfterAuthority == norm.length - 1) return norm.substring(0, slashAfterAuthority)
         }
-        val sch = DUCKLAKE_SCHEMA.`as`("sch")
-        val tab = DUCKLAKE_TABLE.`as`("tab")
-        for ((key, fileRels) in bySchemaTable) {
-            val (schemaSeg, tableSeg) = key
-            val schemaIds = reads.metadata.fetch(
-                ctx,
-                ctx.selectDistinct(sch.SCHEMA_ID).from(sch)
-                    .where(sch.PATH.`in`(listOf(schemaSeg, "$schemaSeg/")))
-                    .limit(SIBLING_LOOKUP_LIMIT),
-            ) { it.get(0, Long::class.javaObjectType) }.filterNotNull()
-            if (schemaIds.isEmpty()) continue
-            val siblingIds = reads.metadata.fetch(
-                ctx,
-                ctx.selectDistinct(tab.TABLE_ID).from(tab)
-                    .where(tab.SCHEMA_ID.`in`(schemaIds)).and(tab.TABLE_ID.ne(tableId))
-                    .and(tab.PATH.`in`(listOf(tableSeg, "$tableSeg/")))
-                    .limit(SIBLING_LOOKUP_LIMIT),
-            ) { it.get(0, Long::class.javaObjectType) }.filterNotNull()
-            if (siblingIds.isNotEmpty()) rejectRegisteredPathsForTables(ctx, reads, siblingIds, fileRels)
-        }
-        for ((tableSeg, fileRels) in byDirectTable) {
-            val siblingIds = reads.metadata.fetch(
-                ctx,
-                ctx.selectDistinct(tab.TABLE_ID).from(tab)
-                    .where(tab.TABLE_ID.ne(tableId))
-                    .and(tab.PATH.`in`(listOf(tableSeg, "$tableSeg/")))
-                    .limit(SIBLING_LOOKUP_LIMIT),
-            ) { it.get(0, Long::class.javaObjectType) }.filterNotNull()
-            if (siblingIds.isNotEmpty()) rejectRegisteredPathsForTables(ctx, reads, siblingIds, fileRels)
-        }
+        return norm.trimEnd('/')
     }
 
-    private fun rejectRegisteredPathsForTables(
-        ctx: DSLContext,
-        reads: JdbcDucklakeReadContext,
-        tableIds: List<Long>,
-        fileRels: Set<String>,
-    ) {
-        val candidates = LinkedHashSet<String>(fileRels.size * 2)
-        for (rel in fileRels) {
-            candidates.add(rel)
-            candidates.add("./$rel")
-        }
-        rejectFirstChunkMatch(
-            ctx, reads, DUCKLAKE_DATA_FILE, DUCKLAKE_DATA_FILE.PATH,
-            DUCKLAKE_DATA_FILE.TABLE_ID.`in`(tableIds)
-                .and(DUCKLAKE_DATA_FILE.PATH_IS_RELATIVE.eq(true).or(DUCKLAKE_DATA_FILE.PATH_IS_RELATIVE.isNull)),
-            candidates, preflightMultiChunk = false,
-        ) { found -> "flushInlinedDataWithSnapshots: output path $found is already registered in ducklake_data_file" }
-        rejectFirstChunkMatch(
-            ctx, reads, DUCKLAKE_DELETE_FILE, DUCKLAKE_DELETE_FILE.PATH,
-            DUCKLAKE_DELETE_FILE.TABLE_ID.`in`(tableIds)
-                .and(DUCKLAKE_DELETE_FILE.PATH_IS_RELATIVE.eq(true).or(DUCKLAKE_DELETE_FILE.PATH_IS_RELATIVE.isNull)),
-            candidates, preflightMultiChunk = false,
-        ) { found -> "flushInlinedDataWithSnapshots: output path $found is already registered in ducklake_delete_file" }
+    internal fun nonCanonicalPathCondition(pathField: Field<String?>): Condition {
+        val schemeStripped = DSL.replace(pathField, DSL.inline("://"), DSL.inline("_"))
+        return pathField.like("%/../%")
+            .or(pathField.like("%/./%"))
+            .or(pathField.like("./%"))
+            .or(pathField.like("../%"))
+            .or(pathField.like("%/."))
+            .or(pathField.like("%/.."))
+            .or(pathField.eq("."))
+            .or(pathField.eq(".."))
+            .or(schemeStripped.like("%//%"))
     }
 
     /** Rewrites and deletes supply both raw and table-resolved paths. Queue paths are relative to the lake root. */
@@ -358,7 +291,7 @@ internal object FlushInlinedPathValidator {
         rejectNonCanonicalScheduledAliases(ctx, reads, candidateAbsPaths, candidateRootRelPaths)
     }
 
-    private fun rejectFirstChunkMatch(
+    internal fun rejectFirstChunkMatch(
         ctx: DSLContext,
         reads: JdbcDucklakeReadContext,
         table: Table<*>,
@@ -398,12 +331,7 @@ internal object FlushInlinedPathValidator {
         candidateRootRelPaths: Set<String>,
     ) {
         val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION.`as`("sched")
-        val schemeStripped = DSL.replace(sched.PATH, DSL.inline("://"), DSL.inline("_"))
-        val nonCanonical = sched.PATH.like("%/../%")
-            .or(sched.PATH.like("%/./%"))
-            .or(sched.PATH.like("./%"))
-            .or(sched.PATH.like("../%"))
-            .or(schemeStripped.like("%//%"))
+        val nonCanonical = nonCanonicalPathCondition(sched.PATH)
         val boundedPath = DSL.substring(sched.PATH, 1, DucklakeCleanupLimits.MAX_PATH_LENGTH + 1).`as`("p")
         val rows = reads.metadata.fetch(
             ctx,
@@ -438,7 +366,7 @@ internal object FlushInlinedPathValidator {
         }
     }
 
-    private fun hasRowMatching(
+    internal fun hasRowMatching(
         ctx: DSLContext,
         reads: JdbcDucklakeReadContext,
         table: Table<*>,
@@ -472,7 +400,7 @@ internal object FlushInlinedPathValidator {
         ) { r -> Triple(r.get(0, Long::class.javaObjectType), r.get(1, String::class.java), r.get(2, Boolean::class.javaObjectType)) }
             .firstOrNull()
         if (tableRow == null) {
-            return TablePathContext(dataRoot?.let(::normalizePath), null, null, null)
+            return TablePathContext(dataRoot, dataRoot?.let(::canonicalDir), null, null, null, null)
         }
         val (schemaId, tablePath, tablePathRel) = tableRow
         val sch = DUCKLAKE_SCHEMA.`as`("sch")
@@ -489,20 +417,22 @@ internal object FlushInlinedPathValidator {
         val rawTableAbsDir = resolveScoped(tablePath, tablePathRel, rawSchemaAbsDir)
         val rawTableRelToRoot = computeRelativeToRoot(schemaRow?.first, schemaRow?.second, tablePath, tablePathRel)
         return TablePathContext(
-            normDataRoot = dataRoot?.let(::normalizePath),
+            rawDataRoot = dataRoot,
+            normDataRoot = dataRoot?.let(::canonicalDir),
             rawTableAbsDir = rawTableAbsDir,
-            normTableAbsDir = rawTableAbsDir?.let(::normalizePath),
+            normTableAbsDir = rawTableAbsDir?.let(::canonicalDir),
             rawTableRelToRoot = rawTableRelToRoot,
+            normTableRelToRoot = rawTableRelToRoot?.let(::normalizePath),
         )
     }
 
-    private fun resolveScoped(path: String?, isRelative: Boolean?, parent: String?): String? = when {
+    internal fun resolveScoped(path: String?, isRelative: Boolean?, parent: String?): String? = when {
         path.isNullOrBlank() -> parent
         isRelative == true -> parent?.let { joinPaths(it, path) }
         else -> path
     }
 
-    private fun computeRelativeToRoot(
+    internal fun computeRelativeToRoot(
         schemaPath: String?,
         schemaRel: Boolean?,
         tablePath: String?,
@@ -520,7 +450,7 @@ internal object FlushInlinedPathValidator {
         }
     }
 
-    private fun stripDirectoryPrefix(path: String, dir: String?): String? {
+    internal fun stripDirectoryPrefix(path: String, dir: String?): String? {
         if (dir.isNullOrEmpty()) return null
         val prefix = if (dir.endsWith("/")) dir else "$dir/"
         return if (path.startsWith(prefix) && path.length > prefix.length) path.substring(prefix.length) else null

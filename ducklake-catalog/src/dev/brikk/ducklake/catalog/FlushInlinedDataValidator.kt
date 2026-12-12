@@ -177,7 +177,16 @@ internal object FlushInlinedDataValidator {
         }
     }
 
-    /** Each flushed file's row-id range must be positive, nonnegative, overflow-free and non-overlapping. */
+    /**
+     * Each flushed file's row-id origin must be nonnegative, overflow-free, and strictly ordered
+     * across physical inline tables. When a file has no deleted rows (`deleteFragment == null`),
+     * every row in it is live and carries a distinct row_id so `rowIdStart + recordCount` bounds
+     * the next table's `rowIdStart`. When deleted rows are present, repeated inline UPDATE versions
+     * can share the same row_id (making physical `recordCount` wider than the logical row-ID span),
+     * so pre-transaction validation enforces strictly increasing `rowIdStart` while in-transaction
+     * validation matches every output 1-to-1 against each physical inline table's exact `MIN(row_id)`
+     * and row/delete counts.
+     */
     private fun validateFlushedRowIdRanges(files: List<FlushedInlinedFile>) {
         val ordered = files.sortedBy { it.rowIdStart }
         ordered.forEach { file ->
@@ -191,7 +200,11 @@ internal object FlushInlinedDataValidator {
             }
         }
         ordered.zipWithNext().forEach { (left, right) ->
-            val leftEnd = left.rowIdStart + left.fragment.recordCount
+            val leftEnd = if (left.deleteFragment == null) {
+                left.rowIdStart + left.fragment.recordCount
+            } else {
+                left.rowIdStart + 1L
+            }
             require(right.rowIdStart >= leftEnd) {
                 "flush: row-id ranges overlap for ${left.fragment.path} and ${right.fragment.path}"
             }
