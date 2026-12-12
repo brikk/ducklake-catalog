@@ -2315,6 +2315,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         }
 
         executeWriteTransaction("merge into table $tableId", registersFiles = true) { tx ->
+            assertValidReadSnapshot(tx, readSnapshotId, "merge into table $tableId")
             if (deleteFragments.isNotEmpty()) {
                 applyDeleteFragments(tx, tableId, deleteFragments, readSnapshotId)
                 tx.recordChange(WriteChange.DeletedFromTable(tableId, referencedDataFileIds(deleteFragments)))
@@ -2640,12 +2641,23 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
      * global min/max are exact" and folds SELECT MIN/MAX to them; decrementing here would keep that
      * equality true after the row holding a bound was deleted -> wrong MIN/MAX in DuckDB.
      */
+    private fun assertValidReadSnapshot(tx: DucklakeWriteTransaction, readSnapshotId: Long, operation: String) {
+        val current = tx.getCurrentSnapshotId()
+        if (readSnapshotId < 0 || readSnapshotId > current) {
+            throw DucklakeInvalidOperationException(
+                "Failed to $operation: readSnapshotId $readSnapshotId is outside committed snapshot range 0..$current",
+            )
+        }
+    }
+
     private fun applyDeleteFragments(
         tx: DucklakeWriteTransaction,
         tableId: Long,
         deleteFragments: List<DucklakeDeleteFragment>,
         readSnapshotId: Long,
     ) {
+        assertValidReadSnapshot(tx, readSnapshotId, "delete from table $tableId")
+        validateDeleteFragments(deleteFragments, tx.getNewSnapshotId(), requireCommitSnapshotMatch = false)
         val ctx = tx.dsl()
         val touchedDataFileIds: Set<Long> = deleteFragments.mapTo(HashSet()) { it.dataFileId }
         assertNoDeleteNewerThanRead(ctx, touchedDataFileIds, readSnapshotId)
@@ -2658,6 +2670,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         deleteFragments: List<DucklakeDeleteFragment>,
         requireCommitSnapshotMatch: Boolean,
     ) {
+        validateDeleteFragments(deleteFragments, tx.getNewSnapshotId(), requireCommitSnapshotMatch)
         val ctx = tx.dsl()
         val delfile = DUCKLAKE_DELETE_FILE.`as`("delfile")
         // DuckLake's invariant is <=1 active delete file per data_file_id per snapshot; the sink
@@ -2692,11 +2705,75 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         if (plain.isNotEmpty()) {
             metadata.execute(ctx, ctx.update(delfile)
                 .set(delfile.END_SNAPSHOT, tx.getNewSnapshotId())
-                .where(delfile.DATA_FILE_ID.`in`(plain.mapTo(HashSet()) { it.dataFileId }))
+                .where(delfile.TABLE_ID.eq(tableId))
+                .and(delfile.DATA_FILE_ID.`in`(plain.mapTo(HashSet()) { it.dataFileId }))
                 .and(delfile.END_SNAPSHOT.isNull)
                 )
         }
         insertDeleteFileRows(tx, tableId, deleteFragments, requireCommitSnapshotMatch)
+    }
+
+    private fun validateDeleteFragments(
+        deleteFragments: List<DucklakeDeleteFragment>,
+        commitSnapshotId: Long,
+        requireCommitSnapshotMatch: Boolean,
+    ) {
+        val seenTargets = HashSet<Long>(deleteFragments.size)
+        val duplicateTargets = linkedSetOf<Long>()
+        for (fragment in deleteFragments) {
+            if (!seenTargets.add(fragment.dataFileId)) {
+                duplicateTargets.add(fragment.dataFileId)
+            }
+        }
+        if (duplicateTargets.isNotEmpty()) {
+            throw DucklakeInvalidOperationException(
+                "Duplicate delete fragments for data_file_id(s) $duplicateTargets: " +
+                    "at most one delete file per data file may be committed per snapshot",
+            )
+        }
+        for (fragment in deleteFragments) {
+            validateDeleteFragment(fragment, commitSnapshotId, requireCommitSnapshotMatch)
+        }
+    }
+
+    private fun invalidOperation(message: String): Nothing =
+        throw DucklakeInvalidOperationException(message)
+
+    private fun validateDeleteFragment(
+        fragment: DucklakeDeleteFragment,
+        commitSnapshotId: Long,
+        requireCommitSnapshotMatch: Boolean,
+    ) {
+        if (fragment.deleteCount < 0 || fragment.fileSizeBytes < 0 || fragment.footerSize < 0) {
+            invalidOperation(
+                "Delete file ${fragment.path}: deleteCount (${fragment.deleteCount}), " +
+                    "fileSizeBytes (${fragment.fileSizeBytes}) and footerSize (${fragment.footerSize}) " +
+                    "must be nonnegative",
+            )
+        }
+        val min = fragment.embeddedSnapshotMin
+        val max = fragment.embeddedSnapshotMax
+        if ((min == null) != (max == null)) {
+            invalidOperation(
+                "Delete file ${fragment.path}: embeddedSnapshotMin ($min) and embeddedSnapshotMax ($max) " +
+                    "must both be set or both be null",
+            )
+        }
+        if (min != null && max != null) {
+            if (min < 0 || min > max || max > commitSnapshotId) {
+                invalidOperation(
+                    "Delete file ${fragment.path}: embedded snapshot range [$min, $max] is invalid " +
+                        "for commit snapshot $commitSnapshotId",
+                )
+            }
+            if (requireCommitSnapshotMatch && max != commitSnapshotId) {
+                throw LogicalConflictException(
+                    "Delete file ${fragment.path} tags its new deletions with snapshot $max but this commit " +
+                        "lands at snapshot $commitSnapshotId (another writer committed in between). " +
+                        "The file must be rewritten from a fresh read; this conflict is not retried.",
+                )
+            }
+        }
     }
 
     /**
@@ -2717,23 +2794,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         val delfile = DUCKLAKE_DELETE_FILE.`as`("delfile")
         val deleteFileRecords: MutableList<DucklakeDeleteFileRecord> = mutableListOf()
         for (fragment in deleteFragments) {
-            if (fragment.hasEmbeddedSnapshots) {
-                val min = fragment.embeddedSnapshotMin!!
-                val max = fragment.embeddedSnapshotMax!!
-                if (min > max || max > tx.getNewSnapshotId()) {
-                    throw DucklakeInvalidOperationException(
-                        "Delete file ${fragment.path}: embedded snapshot range [$min, $max] is invalid " +
-                            "for commit snapshot ${tx.getNewSnapshotId()}",
-                    )
-                }
-                if (requireCommitSnapshotMatch && max != tx.getNewSnapshotId()) {
-                    throw LogicalConflictException(
-                        "Delete file ${fragment.path} tags its new deletions with snapshot $max but this commit " +
-                            "lands at snapshot ${tx.getNewSnapshotId()} (another writer committed in between). " +
-                            "The file must be rewritten from a fresh read; this conflict is not retried.",
-                    )
-                }
-            }
+            validateDeleteFragment(fragment, tx.getNewSnapshotId(), requireCommitSnapshotMatch)
             val r = ctx.newRecord(delfile)
             r.setDeleteFileId(tx.allocateFileId())
             r.setTableId(tableId)

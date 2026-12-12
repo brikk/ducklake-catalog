@@ -69,6 +69,21 @@ data class DucklakeDeleteFragment @JvmOverloads constructor(
     /** MAX `_ducklake_internal_snapshot_id` in the file (3-column shape) — must equal the commit snapshot. */
     val embeddedSnapshotMax: Long? = null,
 ) {
+    init {
+        require((embeddedSnapshotMin == null) == (embeddedSnapshotMax == null)) {
+            "embeddedSnapshotMin and embeddedSnapshotMax must both be set or both be null " +
+                "(got min=$embeddedSnapshotMin, max=$embeddedSnapshotMax)"
+        }
+        if (embeddedSnapshotMin != null && embeddedSnapshotMax != null) {
+            require(embeddedSnapshotMin >= 0) {
+                "embeddedSnapshotMin must be nonnegative (got $embeddedSnapshotMin)"
+            }
+            require(embeddedSnapshotMin <= embeddedSnapshotMax) {
+                "embeddedSnapshotMin ($embeddedSnapshotMin) must be <= embeddedSnapshotMax ($embeddedSnapshotMax)"
+            }
+        }
+    }
+
     /** True for the upstream 3-column shape (see the class comment). */
     val hasEmbeddedSnapshots: Boolean
         @com.fasterxml.jackson.annotation.JsonIgnore get() = embeddedSnapshotMin != null && embeddedSnapshotMax != null
