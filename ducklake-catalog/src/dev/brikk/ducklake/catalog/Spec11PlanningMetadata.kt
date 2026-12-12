@@ -183,6 +183,60 @@ internal class Spec11PlanningMetadata(
         }
     }
 
+    override fun listTableVersionsPage(
+        tableId: Long,
+        fromSnapshot: Long,
+        toSnapshot: Long,
+        afterBeginSnapshot: Long?,
+        limit: Int,
+    ): List<DucklakeTable> {
+        JdbcDucklakeVersionHistoryQueries.requireRangeAndLimit(tableId, fromSnapshot, toSnapshot, limit)
+        JdbcDucklakeVersionHistoryQueries.requireBeginCursor(afterBeginSnapshot)
+        val ctx = versionContext(toSnapshot)
+        return JdbcDucklakeVersionHistoryQueries(ctx)
+            .tableVersionsPage(tableId, fromSnapshot, toSnapshot, afterBeginSnapshot, limit)
+    }
+
+    override fun listSchemaVersionsPage(
+        schemaId: Long,
+        fromSnapshot: Long,
+        toSnapshot: Long,
+        afterBeginSnapshot: Long?,
+        limit: Int,
+    ): List<DucklakeSchema> {
+        JdbcDucklakeVersionHistoryQueries.requireRangeAndLimit(schemaId, fromSnapshot, toSnapshot, limit)
+        JdbcDucklakeVersionHistoryQueries.requireBeginCursor(afterBeginSnapshot)
+        val ctx = versionContext(toSnapshot)
+        return JdbcDucklakeVersionHistoryQueries(ctx)
+            .schemaVersionsPage(schemaId, fromSnapshot, toSnapshot, afterBeginSnapshot, limit)
+    }
+
+    override fun listColumnVersionsPage(
+        tableId: Long,
+        fromSnapshot: Long,
+        toSnapshot: Long,
+        after: DucklakeColumnVersionCursor?,
+        limit: Int,
+    ): List<DucklakeColumn> {
+        JdbcDucklakeVersionHistoryQueries.requireRangeAndLimit(tableId, fromSnapshot, toSnapshot, limit)
+        JdbcDucklakeVersionHistoryQueries.requireColumnCursor(after)
+        val ctx = versionContext(toSnapshot)
+        return JdbcDucklakeVersionHistoryQueries(ctx)
+            .columnVersionsPage(tableId, fromSnapshot, toSnapshot, after, limit)
+    }
+
+    private fun versionContext(toSnapshot: Long): DSLContext {
+        val ctx = session()
+        val s = DUCKLAKE_SNAPSHOT
+        val head = ctx.select(DSL.max(s.SNAPSHOT_ID)).from(s).fetchOne(0, Long::class.javaObjectType)
+            ?: throw DucklakeInvalidOperationException("Metadata page snapshot is not visible in this owned view")
+        if (head < 0) corrupt("Negative metadata page identity")
+        if (toSnapshot > head) {
+            throw DucklakeInvalidOperationException("Metadata page snapshot exceeds this owned view head")
+        }
+        return ctx
+    }
+
     private fun context(snapshot: Long?, scopeId: Long, after: Long?, limit: Int): DSLContext {
         require(limit in 1..MAX_PAGE_SIZE && scopeId >= 0 && (after == null || after >= 0)) {
             "Invalid metadata page scope/cursor/limit"

@@ -51,7 +51,55 @@ interface DucklakePlanningMetadata {
         afterSchemaVersion: Long?,
         limit: Int,
     ): List<DucklakeInlinedDataInfo>
+
+    /**
+     * Table versions for [tableId] whose non-empty `[beginSnapshot, endSnapshot)` lifetime overlaps
+     * inclusive `[fromSnapshot, toSnapshot]`, ordered ascending by `beginSnapshot`.
+     * [toSnapshot] must not exceed the owned session's head snapshot, and may refer to an expired
+     * snapshot gap below head.
+     */
+    fun listTableVersionsPage(
+        tableId: Long,
+        fromSnapshot: Long,
+        toSnapshot: Long,
+        afterBeginSnapshot: Long?,
+        limit: Int,
+    ): List<DucklakeTable> = throw UnsupportedOperationException("listTableVersionsPage is not implemented")
+
+    /**
+     * Schema versions for the logical schema identified by any version [schemaId] (resolved via its
+     * stable `schemaUuid`, returning each version's stored `schemaId`) whose non-empty
+     * `[beginSnapshot, endSnapshot)` lifetime overlaps inclusive `[fromSnapshot, toSnapshot]`,
+     * ordered ascending by `beginSnapshot`.
+     * [toSnapshot] must not exceed the owned session's head snapshot, and may refer to an expired
+     * snapshot gap below head.
+     */
+    fun listSchemaVersionsPage(
+        schemaId: Long,
+        fromSnapshot: Long,
+        toSnapshot: Long,
+        afterBeginSnapshot: Long?,
+        limit: Int,
+    ): List<DucklakeSchema> = throw UnsupportedOperationException("listSchemaVersionsPage is not implemented")
+
+    /**
+     * Column versions for [tableId] (including nested child rows, preserving `parentColumn` and
+     * stored `columnType`) whose non-empty `[beginSnapshot, endSnapshot)` lifetime overlaps
+     * inclusive `[fromSnapshot, toSnapshot]`, ordered ascending by `(beginSnapshot, columnId)`.
+     * [toSnapshot] must not exceed the owned session's head snapshot, and may refer to an expired
+     * snapshot gap below head.
+     */
+    fun listColumnVersionsPage(
+        tableId: Long,
+        fromSnapshot: Long,
+        toSnapshot: Long,
+        after: DucklakeColumnVersionCursor?,
+        limit: Int,
+    ): List<DucklakeColumn> = throw UnsupportedOperationException("listColumnVersionsPage is not implemented")
 }
+
+@JvmRecord
+data class DucklakeColumnVersionCursor(val beginSnapshot: Long, val columnId: Long)
 
 @JvmRecord
 data class DucklakePartitionFieldCursor(val partitionId: Long, val partitionKeyIndex: Int)
