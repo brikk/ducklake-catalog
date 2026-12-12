@@ -346,6 +346,88 @@ internal class TestRowIdAllocatorEdgeCases {
                 }
             }
 
+        @Test
+        fun rejectsCollisionsWithRetainedEndedHistoricalFileRangesInInsertAndAnalyze(): Unit =
+            fixture().use { f ->
+                f.seed()
+                // 1. Ended [0, 10) + active [10, 12): stale next = 5 (or 9 or 10) MUST fail closed
+                // in both INSERT ([5, 6)) and ANALYZE, even though active file alone has count 2 and start 10.
+                val (histId, histCol) = f.reader().use { c ->
+                    c.createTable("main", "retained_hist", listOf(TableColumnSpec.leaf("id", "int32", true)), null, null)
+                    val s = c.currentSnapshotId
+                    val tid = c.getTable("main", "retained_hist", s)!!.tableId
+                    val cid = c.getTableColumns(tid, s).single().columnId
+                    c.commitInsert(tid, listOf(frag("ended-10.parquet", cid, 10L)))
+                    c.truncateTable("main", "retained_hist")
+                    c.commitInsert(tid, listOf(frag("active-2.parquet", cid, 2L)))
+                    tid to cid
+                }
+                assertThat(nextRowId(f, histId)).isEqualTo("12")
+
+                for (badNext in listOf("5", "9", "10")) {
+                    f.metadata("UPDATE ducklake_table_stats SET next_row_id = $badNext WHERE table_id = $histId")
+                    assertInsertAndAnalyzeCorrupt(f, histId, histCol, "reuse-$badNext.parquet")
+                }
+
+                // Restoring valid next = 12 allows both ANALYZE and INSERT.
+                f.metadata("UPDATE ducklake_table_stats SET next_row_id = 12 WHERE table_id = $histId")
+                f.reader().use { c ->
+                    c.analyzeTable(histId)
+                    assertThat(nextRowId(f, histId)).isEqualTo("12")
+                    c.commitInsert(histId, listOf(frag("valid-12.parquet", histCol, 1L)))
+                    val added = c.getDataFiles(histId, c.currentSnapshotId).single { it.path == "valid-12.parquet" }
+                    assertThat(added.rowIdStart).isEqualTo(12L)
+                }
+                assertThat(nextRowId(f, histId)).isEqualTo("13")
+
+                // 2. Truncated table with ONLY ended [0, 10) (no active files): stale next = 5 fails closed
+                // in both INSERT and ANALYZE, while valid next = 10 succeeds.
+                val (truncId, truncCol) = f.reader().use { c ->
+                    c.createTable("main", "retained_trunc", listOf(TableColumnSpec.leaf("id", "int32", true)), null, null)
+                    val s = c.currentSnapshotId
+                    val tid = c.getTable("main", "retained_trunc", s)!!.tableId
+                    val cid = c.getTableColumns(tid, s).single().columnId
+                    c.commitInsert(tid, listOf(frag("tr-10.parquet", cid, 10L)))
+                    c.truncateTable("main", "retained_trunc")
+                    tid to cid
+                }
+                f.metadata("UPDATE ducklake_table_stats SET next_row_id = 5 WHERE table_id = $truncId")
+                assertInsertAndAnalyzeCorrupt(f, truncId, truncCol, "tr-reuse.parquet")
+
+                f.metadata("UPDATE ducklake_table_stats SET next_row_id = 10 WHERE table_id = $truncId")
+                f.reader().use { c ->
+                    c.analyzeTable(truncId)
+                    assertThat(nextRowId(f, truncId)).isEqualTo("10")
+                    c.commitInsert(truncId, listOf(frag("tr-after.parquet", truncCol, 1L)))
+                    val added = c.getDataFiles(truncId, c.currentSnapshotId).single { it.path == "tr-after.parquet" }
+                    assertThat(added.rowIdStart).isEqualTo(10L)
+                }
+                assertThat(nextRowId(f, truncId)).isEqualTo("11")
+
+                // 3. Proposed allocation crossing into a higher retained ended range [20, 25) fails closed,
+                // while exact exclusive end [18, 20) succeeds and subsequent ANALYZE/INSERT at 20 fails closed.
+                val endedFileId = f.native(
+                    "SELECT data_file_id FROM ${f.nativeMetadataName}.ducklake_data_file " +
+                        "WHERE table_id = $truncId AND end_snapshot IS NOT NULL",
+                ).single().single()!!.toLong()
+                f.metadata(
+                    "UPDATE ducklake_data_file SET row_id_start = 20, record_count = 5 " +
+                        "WHERE data_file_id = $endedFileId",
+                )
+                f.metadata("UPDATE ducklake_table_stats SET next_row_id = 18 WHERE table_id = $truncId")
+                f.reader().use { c ->
+                    val before = c.currentSnapshotId
+                    assertThatThrownBy { c.commitInsert(truncId, listOf(frag("cross-ended.parquet", truncCol, 3L))) }
+                        .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                        .hasMessageContaining("next_row_id")
+                    assertThat(c.currentSnapshotId).isEqualTo(before)
+
+                    c.commitInsert(truncId, listOf(frag("exact-ended.parquet", truncCol, 2L)))
+                    assertThat(nextRowId(f, truncId)).isEqualTo("20")
+                }
+                assertInsertAndAnalyzeCorrupt(f, truncId, truncCol, "at-ended-20.parquet")
+            }
+
         private fun assertInsertAndAnalyzeCorrupt(
             f: LegacyWriteFixture,
             tableId: Long,

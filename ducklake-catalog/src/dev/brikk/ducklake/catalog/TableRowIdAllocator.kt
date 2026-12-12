@@ -115,34 +115,44 @@ internal object TableRowIdAllocator {
     }
 
     /**
-     * Bounded active-file check proving the proposed allocation interval `[nextRowId, nextRowId +
-     * batchRecords)` (or `[nextRowId, nextRowId + 1)` when [batchRecords] is `0`, as in ANALYZE)
-     * does not conflict with any active data file.
+     * Bounded check over retained `ducklake_data_file` rows (both active and ended) proving the
+     * proposed allocation interval `[nextRowId, nextRowId + batchRecords)` (or
+     * `[nextRowId, nextRowId + 1)` when [batchRecords] is `0`, as in ANALYZE) does not conflict
+     * with any known retained data file's allocated row IDs.
      *
-     * - Independent count floor: any non-empty active non-partial file (`partial_max IS NULL`)
+     * - Independent count floor: any non-empty retained non-partial file (`partial_max IS NULL`)
      *   contains `record_count` distinct row IDs, so `next_row_id` must be at least
      *   `record_count`; any non-empty partial file requires `next_row_id >= 1` (repeated inlined
      *   UPDATE versions can duplicate row IDs, so `record_count` is not a valid floor there).
      * - Claimed contiguous range intersection: a non-partial file claims `[row_id_start,
      *   row_id_start + record_count)` and a partial file conservatively claims `[row_id_start,
-     *   row_id_start + 1)`. Any active file whose claimed range intersects or is straddled by the
-     *   proposed allocation interval is rejected without overlap exemptions. A start strictly
-     *   above the proposed last allocated ID cannot collide now and may be an overridden
-     *   embedded-lineage hint rather than proof of stale state.
+     *   row_id_start + 1)`. Any retained active or ended file whose claimed range intersects or is
+     *   straddled by the proposed allocation interval is rejected in a single flat `LIMIT 1` query
+     *   without self-joins or overlap exemptions. A start strictly above the proposed last
+     *   allocated ID cannot collide now and may be an overridden embedded-lineage hint rather than
+     *   proof of stale state.
+     *
+     * Metadata-layer limitations (cannot be proven from catalog SQL alone):
+     * - Expired history: ended `ducklake_data_file` rows already purged by snapshot expiry/cleanup
+     *   are no longer present in catalog metadata and cannot be checked here.
+     * - Embedded Parquet row IDs: the catalog does not inspect Parquet files, so arbitrary
+     *   embedded `_ducklake_internal_row_id` values (when `row_id_start` is `NULL` or overridden
+     *   by a synthetic start strictly above the proposed interval) cannot be proven beyond the
+     *   per-file count floor.
      */
-    fun assertAllocatorNotBelowActiveFiles(
+    fun assertAllocatorNotConflictingWithKnownFiles(
         ctx: DSLContext,
         reads: JdbcDucklakeReadContext,
         tableId: Long,
         nextRowId: Long,
         batchRecords: Long = 0L,
         operation: String = "insert into",
-        activeAtSnapshotId: Long? = null,
+        asOfSnapshotId: Long? = null,
     ) {
         require(batchRecords >= 0L) { "batchRecords must be nonnegative ($batchRecords)" }
         val file = DUCKLAKE_DATA_FILE.`as`("file")
-        val fileActive = activeCondition(file, activeAtSnapshotId)
-        val fileSpan = activeRangeSpan(file)
+        val retainedScope = retainedFileCondition(file, asOfSnapshotId)
+        val fileSpan = fileRangeSpan(file)
         val allocStart = DSL.inline(nextRowId)
         val allocSpan = DSL.inline(if (batchRecords > 0L) batchRecords else 1L)
 
@@ -156,23 +166,23 @@ internal object TableRowIdAllocator {
             ctx.selectOne()
                 .from(file)
                 .where(file.TABLE_ID.eq(tableId))
-                .and(fileActive)
+                .and(retainedScope)
                 .and(file.RECORD_COUNT.gt(0L))
                 .and(fileSpan.gt(nextRowId).or(rangeConflicts))
                 .limit(1),
         ) != null
         if (hasConflict) {
             corrupt(
-                "Cannot $operation table $tableId: next_row_id allocator ($nextRowId) is below " +
-                    "an active data file's allocated row-ID range",
+                "Cannot $operation table $tableId: next_row_id allocator ($nextRowId) conflicts with " +
+                    "a retained data file's allocated row-ID range",
             )
         }
     }
 
-    private fun activeCondition(file: DucklakeDataFileTable, activeAtSnapshotId: Long?): Condition =
-        if (activeAtSnapshotId == null) file.END_SNAPSHOT.isNull else SnapshotRange.activeAt(file, activeAtSnapshotId)
+    private fun retainedFileCondition(file: DucklakeDataFileTable, asOfSnapshotId: Long?): Condition =
+        if (asOfSnapshotId == null) DSL.noCondition() else file.BEGIN_SNAPSHOT.le(asOfSnapshotId)
 
-    private fun activeRangeSpan(file: DucklakeDataFileTable): Field<Long?> =
+    private fun fileRangeSpan(file: DucklakeDataFileTable): Field<Long?> =
         DSL.`when`(file.PARTIAL_MAX.isNull, file.RECORD_COUNT).otherwise(DSL.inline(1L))
 
     /**

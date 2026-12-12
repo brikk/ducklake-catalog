@@ -167,8 +167,8 @@ internal class JdbcDucklakeStatistics(
                         "active row-ID high-water mark ($minRequiredInlinedNextRowId)",
                 )
             }
-            TableRowIdAllocator.assertAllocatorNotBelowActiveFiles(
-                ctx, reads, tableId, nextRowId, batchRecords = 0L, operation = "analyze", activeAtSnapshotId = snapshotId,
+            TableRowIdAllocator.assertAllocatorNotConflictingWithKnownFiles(
+                ctx, reads, tableId, nextRowId, batchRecords = 0L, operation = "analyze", asOfSnapshotId = snapshotId,
             )
             metadata.execute(
                 ctx,

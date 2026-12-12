@@ -2462,7 +2462,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         if (existingStats != null) {
             checkExistingStatsOverflow(tableId, existingStats, batchRecords, batchFileSize, countRecords = true)
             if (mode == InsertMode.INSERT) {
-                TableRowIdAllocator.assertAllocatorNotBelowActiveFiles(
+                TableRowIdAllocator.assertAllocatorNotConflictingWithKnownFiles(
                     ctx, reads, tableId, baseNextRowId, batchRecords = batchRecords,
                 )
             }
