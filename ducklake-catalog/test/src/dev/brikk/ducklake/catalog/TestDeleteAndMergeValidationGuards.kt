@@ -261,6 +261,230 @@ internal class TestDeleteAndMergeValidationGuards {
                 .containsExactly(listOf("3"), listOf("6"))
         }
 
+        @Test
+        fun rejectsTaggedHistoryResurrectionEndedOverlapTargetBeginAfterReadAndPathReuse() = fixture().use { f ->
+            f.native(
+                "CALL lake.set_option('data_inlining_row_limit', 0); " +
+                    "CREATE TABLE lake.del_hist(id INTEGER); " +
+                    "INSERT INTO lake.del_hist VALUES (1), (2), (3)",
+            )
+            val sA = f.reader().use { it.currentSnapshotId }
+            f.native("INSERT INTO lake.del_hist VALUES (4), (5), (6)")
+            val sB = f.reader().use { it.currentSnapshotId }
+
+            val (tableId, colId, files) = f.reader().use { c ->
+                val tid = c.getTable("main", "del_hist", sB)!!.tableId
+                val cid = c.getTableColumns(tid, sB).single().columnId
+                Triple(tid, cid, c.getDataFiles(tid, sB).sortedBy { it.beginSnapshot })
+            }
+            val fileA = files[0]
+            val fileB = files[1]
+            val tableDir = f.reader().use { c ->
+                val table = c.getTable("main", "del_hist", sB)!!
+                val schema = c.listSchemas(sB).single { it.schemaId == table.schemaId }
+                Path.of(requireNotNull(c.getDataPath())).resolve(schema.path).resolve(table.path)
+            }
+            val pathA = tableDir.resolve(fileA.path).toString()
+
+            // 1. Target begin_snapshot > readSnapshotId rejected on commitDelete and commitMerge.
+            f.reader().use { c ->
+                val ins = DucklakeWriteFragment(
+                    "m-ins.parquet", 64L, 0L, 1L,
+                    listOf(DucklakeFileColumnStats(colId, 4L, 1L, 0L, "9", "9", false)),
+                )
+                assertThatThrownBy {
+                    c.commitDelete(tableId, listOf(DucklakeDeleteFragment(fileB.dataFileId, "d-early.parquet", 1, 64, 0, 1)), sA)
+                }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("begin_snapshot")
+                assertThatThrownBy {
+                    c.commitMerge(
+                        tableId,
+                        listOf(DucklakeDeleteFragment(fileB.dataFileId, "m-early.parquet", 1, 64, 0, 1)),
+                        listOf(ins),
+                        sA,
+                    )
+                }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("begin_snapshot")
+                assertThat(c.currentSnapshotId).isEqualTo(sB)
+            }
+
+            // 2. First tagged delete (no prior active row) must have min == commitSnapshot (cannot backdate).
+            f.reader().use { c ->
+                val commitSnap = c.currentSnapshotId + 1
+                val backdatedFirst = DucklakeDeleteFragment(
+                    fileB.dataFileId, "backdated-first.parquet", 1, 64, 0, 1, "parquet", sA, commitSnap,
+                )
+                assertThatThrownBy { c.commitDelete(tableId, listOf(backdatedFirst), sB) }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("no prior active delete file")
+                assertThat(c.currentSnapshotId).isEqualTo(sB)
+            }
+
+            // 3. Sol's repro: plain delete at sDel1, bump at sBump, tagged replacement [sCommit, sCommit] MUST fail
+            // (otherwise deleting prior row resurrects sDel1..sBump). Tagged [sDel1, sCommit] succeeds.
+            val delA1Size = writePlainDeleteFile(f, tableDir.resolve("plain-a1.parquet"), pathA, listOf(0L))
+            val (sDel1, sBump) = f.reader().use { c ->
+                c.commitDelete(
+                    tableId,
+                    listOf(DucklakeDeleteFragment(fileA.dataFileId, "plain-a1.parquet", 1, delA1Size, 0, 1)),
+                    sB,
+                )
+                val firstDelSnap = c.currentSnapshotId
+                c.createSchema("bump_after_plain_del")
+                firstDelSnap to c.currentSnapshotId
+            }
+            f.reader().use { c ->
+                val commitSnap = sBump + 1
+                // Duplicate path across two distinct targets rejected.
+                assertThatThrownBy {
+                    c.commitDelete(
+                        tableId,
+                        listOf(
+                            DucklakeDeleteFragment(fileA.dataFileId, "same-path.parquet", 2, 64, 0, 1),
+                            DucklakeDeleteFragment(fileB.dataFileId, "same-path.parquet", 1, 64, 0, 1),
+                        ),
+                        sBump,
+                    )
+                }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("Duplicate delete file path")
+
+                // Reusing superseded active delete path rejected.
+                assertThatThrownBy {
+                    c.commitDelete(
+                        tableId,
+                        listOf(
+                            DucklakeDeleteFragment(
+                                fileA.dataFileId, "plain-a1.parquet", 2, 64, 0, 1, "parquet", sDel1, commitSnap,
+                            ),
+                        ),
+                        sBump,
+                    )
+                }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("superseded")
+
+                // Tagged min == commitSnap != prior active begin (sDel1) rejected!
+                assertThatThrownBy {
+                    c.commitDelete(
+                        tableId,
+                        listOf(
+                            DucklakeDeleteFragment(
+                                fileA.dataFileId, "resurrect.parquet", 2, 64, 0, 1, "parquet", commitSnap, commitSnap,
+                            ),
+                        ),
+                        sBump,
+                    )
+                }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("must match prior active delete begin_snapshot")
+                assertThat(c.currentSnapshotId).isEqualTo(sBump)
+            }
+            // Prior delete row at sDel1 still intact across sDel1 and sBump.
+            assertThat(f.native("SELECT id FROM lake.del_hist AT(VERSION=>$sDel1) ORDER BY id"))
+                .containsExactly(listOf("2"), listOf("3"), listOf("4"), listOf("5"), listOf("6"))
+            assertThat(f.native("SELECT id FROM lake.del_hist AT(VERSION=>$sBump) ORDER BY id"))
+                .containsExactly(listOf("2"), listOf("3"), listOf("4"), listOf("5"), listOf("6"))
+
+            // Valid tagged replacement [sDel1, sBump + 1] succeeds and schedules plain-a1.parquet.
+            val sTagged = sBump + 1
+            val taggedSize = writeTaggedDeleteFile(
+                f, tableDir.resolve("tagged-a2.parquet"), pathA, mapOf(0L to sDel1, 1L to sTagged),
+            )
+            f.reader().use { c ->
+                c.commitDelete(
+                    tableId,
+                    listOf(
+                        DucklakeDeleteFragment(
+                            fileA.dataFileId, "tagged-a2.parquet", 2, taggedSize, 0, 1, "parquet", sDel1, sTagged,
+                        ),
+                    ),
+                    sBump,
+                )
+                assertThat(c.currentSnapshotId).isEqualTo(sTagged)
+            }
+            assertThat(f.native("SELECT id FROM lake.del_hist AT(VERSION=>$sDel1) ORDER BY id"))
+                .containsExactly(listOf("2"), listOf("3"), listOf("4"), listOf("5"), listOf("6"))
+            assertThat(f.native("SELECT id FROM lake.del_hist AT(VERSION=>$sBump) ORDER BY id"))
+                .containsExactly(listOf("2"), listOf("3"), listOf("4"), listOf("5"), listOf("6"))
+            assertThat(f.native("SELECT id FROM lake.del_hist AT(VERSION=>$sTagged) ORDER BY id"))
+                .containsExactly(listOf("3"), listOf("4"), listOf("5"), listOf("6"))
+
+            // 4. Reusing plain-a1.parquet (now in ducklake_files_scheduled_for_deletion) is rejected!
+            f.reader().use { c ->
+                val before = c.currentSnapshotId
+                assertThatThrownBy {
+                    c.commitDelete(
+                        tableId,
+                        listOf(
+                            DucklakeDeleteFragment(
+                                fileB.dataFileId, "plain-a1.parquet", 1, 64, 0, 1, "parquet", before + 1, before + 1,
+                            ),
+                        ),
+                        before,
+                    )
+                }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("already scheduled for deletion")
+                assertThat(c.currentSnapshotId).isEqualTo(before)
+            }
+
+            // 5. Ended delete-file history intersection rejected; adjacent ended history allowed.
+            val plainB1Snap = f.reader().use { c ->
+                val cur = c.currentSnapshotId
+                c.commitDelete(
+                    tableId, listOf(DucklakeDeleteFragment(fileB.dataFileId, "plain-b1.parquet", 1, 64, 0, 1)), cur,
+                )
+                c.currentSnapshotId
+            }
+            val plainB2Snap = f.reader().use { c ->
+                c.commitDelete(
+                    tableId, listOf(DucklakeDeleteFragment(fileB.dataFileId, "plain-b2.parquet", 2, 64, 0, 1)), plainB1Snap,
+                )
+                c.currentSnapshotId
+            }
+            // Corrupt ended row's end_snapshot so it overlaps plainB2Snap + 1, then verify rejection.
+            f.metadata(
+                "UPDATE ducklake_delete_file SET end_snapshot = ${plainB2Snap + 1} " +
+                    "WHERE table_id = $tableId AND data_file_id = ${fileB.dataFileId} AND path = 'plain-b1.parquet'",
+            )
+            f.reader().use { c ->
+                assertThatThrownBy {
+                    c.commitDelete(
+                        tableId,
+                        listOf(
+                            DucklakeDeleteFragment(
+                                fileB.dataFileId, "overlap-b3.parquet", 3, 64, 0, 1, "parquet", plainB2Snap, plainB2Snap + 1,
+                            ),
+                        ),
+                        plainB2Snap,
+                    )
+                }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("intersects ended delete-file history")
+                assertThat(c.currentSnapshotId).isEqualTo(plainB2Snap)
+            }
+            // Restore adjacent non-intersecting end_snapshot == plainB2Snap: replacement [plainB2Snap, plainB2Snap + 1] succeeds.
+            f.metadata(
+                "UPDATE ducklake_delete_file SET end_snapshot = $plainB2Snap " +
+                    "WHERE table_id = $tableId AND data_file_id = ${fileB.dataFileId} AND path = 'plain-b1.parquet'",
+            )
+            f.reader().use { c ->
+                c.commitDelete(
+                    tableId,
+                    listOf(
+                        DucklakeDeleteFragment(
+                            fileB.dataFileId, "adjacent-b3.parquet", 3, 64, 0, 1, "parquet", plainB2Snap, plainB2Snap + 1,
+                        ),
+                    ),
+                    plainB2Snap,
+                )
+                assertThat(c.currentSnapshotId).isEqualTo(plainB2Snap + 1)
+            }
+        }
+
         private fun deleteFileRows(f: LegacyWriteFixture, tableId: Long): List<List<String?>> =
             f.native(
                 "SELECT delete_file_id, path, begin_snapshot, end_snapshot, partial_max " +

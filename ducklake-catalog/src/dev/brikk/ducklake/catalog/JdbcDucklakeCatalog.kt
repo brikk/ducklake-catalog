@@ -21,6 +21,7 @@ import dev.brikk.ducklake.catalog.SnapshotRange.activeAt
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_COLUMN_TAG
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DATA_FILE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DELETE_FILE
+import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILES_SCHEDULED_FOR_DELETION
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILE_COLUMN_STATS
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILE_PARTITION_VALUE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILE_VARIANT_STATS
@@ -2423,6 +2424,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         }
         executeWriteTransaction("rewrite data files for table $tableId", registersFiles = true) { tx ->
             assertValidReadSnapshot(tx, readSnapshotId, "rewrite data files for table $tableId")
+            assertActiveDataFilesVisibleAtRead(
+                tx, tableId, sourceDataFileIds, readSnapshotId, "rewrite data files for table $tableId",
+            )
             assertNoNewerDeleteOnRewriteSources(tx, sourceDataFileIds, readSnapshotId)
             val inlined = "ducklake_inlined_delete_$tableId"
             if (reads.dynamicTableExists(tx.dsl(), inlined)) {
@@ -2468,7 +2472,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             if (reads.dynamicTableExists(ctx, inlined)) {
                 RewriteInlinedDeleteGuard.check(ctx, metadata, inlined, sourceDataFileIds, readSnapshotId)
             }
-            assertPartialRewriteSourcesEligible(tx, tableId, sourceDataFileIds, readSnapshotId)
+            val eligibleSources = assertPartialRewriteSourcesEligible(tx, tableId, sourceDataFileIds, readSnapshotId)
+            validatePartialRewriteOutputs(ctx, tableId, eligibleSources, mergedFiles)
             val retired = sumActiveSourceStats(tx, tableId, sourceDataFileIds)
 
             for (merged in mergedFiles) {
@@ -2512,16 +2517,133 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         }
     }
 
+    private data class PartialSourceInfo(
+        val dataFileId: Long,
+        val beginSnapshot: Long,
+        val recordCount: Long,
+        val path: String,
+        val pathIsRelative: Boolean,
+    )
+
+    private fun validatePartialRewriteOutputs(
+        ctx: DSLContext,
+        tableId: Long,
+        sources: List<PartialSourceInfo>,
+        mergedFiles: List<PartialMergedFile>,
+    ) {
+        var sourceTotalRecords = 0L
+        val rowsBySourceBegin = linkedMapOf<Long, Long>()
+        for (source in sources) {
+            if (source.recordCount > Long.MAX_VALUE - sourceTotalRecords) {
+                corrupt("Source record_count overflows Long.MAX_VALUE for table $tableId")
+            }
+            sourceTotalRecords += source.recordCount
+            rowsBySourceBegin[source.beginSnapshot] = (rowsBySourceBegin[source.beginSnapshot] ?: 0L) + source.recordCount
+        }
+        val outputTotalRecords = mergedFiles.sumOf { it.fragment.recordCount }
+        if (outputTotalRecords != sourceTotalRecords) {
+            invalidOperation(
+                "Partial rewrite for table $tableId: output record count ($outputTotalRecords) must equal " +
+                    "source record count ($sourceTotalRecords)",
+            )
+        }
+        val nonEmptyBegins = rowsBySourceBegin.filterValues { it > 0L }.keys
+        val allowedEndpoints = if (nonEmptyBegins.isNotEmpty()) nonEmptyBegins else rowsBySourceBegin.keys
+        validatePartialOutputRangesAndCardinalities(tableId, mergedFiles, rowsBySourceBegin, nonEmptyBegins, allowedEndpoints)
+        validatePartialOutputPaths(ctx, tableId, sources, mergedFiles)
+    }
+
+    private fun validatePartialOutputRangesAndCardinalities(
+        tableId: Long,
+        mergedFiles: List<PartialMergedFile>,
+        rowsBySourceBegin: Map<Long, Long>,
+        nonEmptyBegins: Set<Long>,
+        allowedEndpoints: Set<Long>,
+    ) {
+        for (merged in mergedFiles) {
+            val count = merged.fragment.recordCount
+            if (nonEmptyBegins.isNotEmpty() && count <= 0L) {
+                invalidOperation(
+                    "Partial rewrite output ${merged.fragment.path}: recordCount ($count) must be positive",
+                )
+            }
+            if (merged.beginSnapshot !in allowedEndpoints || merged.partialMax !in allowedEndpoints) {
+                invalidOperation(
+                    "Partial rewrite output ${merged.fragment.path}: snapshot endpoints " +
+                        "[${merged.beginSnapshot}, ${merged.partialMax}] must derive from source begin_snapshots $allowedEndpoints",
+                )
+            }
+            if (merged.beginSnapshot < merged.partialMax && count < 2L) {
+                invalidOperation(
+                    "Partial rewrite output ${merged.fragment.path}: multi-snapshot range " +
+                        "[${merged.beginSnapshot}, ${merged.partialMax}] requires at least 2 rows, got $count",
+                )
+            }
+            val maxRowsInInterval = rowsBySourceBegin.entries
+                .filter { it.key in merged.beginSnapshot..merged.partialMax }
+                .sumOf { it.value }
+            if (count > maxRowsInInterval) {
+                invalidOperation(
+                    "Partial rewrite output ${merged.fragment.path}: recordCount ($count) exceeds source rows " +
+                        "($maxRowsInInterval) within [${merged.beginSnapshot}, ${merged.partialMax}]",
+                )
+            }
+        }
+        for ((begin, requiredRows) in rowsBySourceBegin) {
+            if (requiredRows <= 0L) continue
+            val coveringRows = mergedFiles
+                .filter { begin in it.beginSnapshot..it.partialMax }
+                .sumOf { it.fragment.recordCount }
+            if (coveringRows < requiredRows) {
+                invalidOperation(
+                    "Partial rewrite for table $tableId does not cover nonempty source begin_snapshot $begin " +
+                        "(covered rows=$coveringRows, required>=$requiredRows)",
+                )
+            }
+        }
+    }
+
+    private fun validatePartialOutputPaths(
+        ctx: DSLContext,
+        tableId: Long,
+        sources: List<PartialSourceInfo>,
+        mergedFiles: List<PartialMergedFile>,
+    ) {
+        val tableDataPath = resolveTableDataPathSafe(ctx, tableId)
+        val sourceCandidates = sources
+            .flatMap { candidateFilePaths(it.path, it.pathIsRelative, tableDataPath) }
+            .toSet()
+        val seenOutputs = linkedSetOf<String>()
+        for (merged in mergedFiles) {
+            val candidates = candidateFilePaths(merged.fragment.path, merged.fragment.pathIsRelative, tableDataPath)
+            if (candidates.any { it in sourceCandidates }) {
+                invalidOperation("Partial rewrite output ${merged.fragment.path} reuses a retired source path")
+            }
+            if (candidates.any { it in seenOutputs }) {
+                invalidOperation("Duplicate partial rewrite output path ${merged.fragment.path}")
+            }
+            seenOutputs.addAll(candidates)
+        }
+        assertNoScheduledPathReuse(ctx, seenOutputs, "Partial rewrite output")
+    }
+
     /** Partial output replaces all source history, so its sources must be active, non-partial and delete-free. */
     private fun assertPartialRewriteSourcesEligible(
         tx: DucklakeWriteTransaction,
         tableId: Long,
         sourceDataFileIds: Set<Long>,
         readSnapshotId: Long,
-    ) {
+    ): List<PartialSourceInfo> {
         val ctx = tx.dsl()
         val file = DUCKLAKE_DATA_FILE.`as`("file")
-        val sources = ctx.select(file.DATA_FILE_ID, file.BEGIN_SNAPSHOT, file.PARTIAL_MAX)
+        val sources = ctx.select(
+            file.DATA_FILE_ID,
+            file.BEGIN_SNAPSHOT,
+            file.PARTIAL_MAX,
+            file.RECORD_COUNT,
+            file.PATH,
+            file.PATH_IS_RELATIVE,
+        )
             .from(file)
             .where(file.TABLE_ID.eq(tableId))
             .and(file.DATA_FILE_ID.`in`(sourceDataFileIds))
@@ -2534,14 +2656,20 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                 "Failed to partial-rewrite data files for table $tableId: source data_file_id(s) $missing " +
                     "are no longer active (a concurrent DROP/compaction removed them). Not retried.")
         }
-        val sourceBegins = sources.map {
-            val begin = it.get(file.BEGIN_SNAPSHOT)
+        val sourceInfos = sources.map { row ->
+            val id = row.get(file.DATA_FILE_ID) ?: corrupt("Missing data_file_id on partial-rewrite source")
+            val begin = row.get(file.BEGIN_SNAPSHOT)
             if (begin == null || begin < 0) {
-                corrupt("Invalid begin_snapshot ($begin) on partial-rewrite source for table $tableId")
+                corrupt("Invalid begin_snapshot ($begin) on partial-rewrite source $id for table $tableId")
             }
-            begin
+            val records = row.get(file.RECORD_COUNT)
+            if (records == null || records < 0) {
+                corrupt("Invalid record_count ($records) on partial-rewrite source $id for table $tableId")
+            }
+            val path = row.get(file.PATH) ?: corrupt("Missing path on partial-rewrite source $id for table $tableId")
+            PartialSourceInfo(id, begin, records, path, row.get(file.PATH_IS_RELATIVE) == true)
         }
-        if (sourceBegins.any { it > readSnapshotId }) {
+        if (sourceInfos.any { it.beginSnapshot > readSnapshotId }) {
             invalidOperation(
                 "Cannot partial-rewrite table $tableId: source data file begin_snapshot exceeds " +
                     "planning readSnapshotId $readSnapshotId",
@@ -2563,11 +2691,12 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             else -> null
         }
         if (ineligibleReason != null) {
-            throw DucklakeInvalidOperationException(
+            invalidOperation(
                 "Cannot partial-rewrite table $tableId: $ineligibleReason. " +
                     "Use rewriteDataFiles instead to preserve snapshot history.",
             )
         }
+        return sourceInfos
     }
 
     /**
@@ -2775,6 +2904,77 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         }
     }
 
+    private fun assertActiveDataFilesVisibleAtRead(
+        tx: DucklakeWriteTransaction,
+        tableId: Long,
+        dataFileIds: Set<Long>,
+        readSnapshotId: Long,
+        operation: String,
+    ) {
+        if (dataFileIds.isEmpty()) return
+        val file = DUCKLAKE_DATA_FILE.`as`("file")
+        for (chunk in dataFileIds.asSequence().chunked(256)) {
+            val rows = tx.dsl().select(file.DATA_FILE_ID, file.BEGIN_SNAPSHOT)
+                .from(file)
+                .where(file.TABLE_ID.eq(tableId))
+                .and(file.DATA_FILE_ID.`in`(chunk))
+                .and(activeAt(file, tx.getCurrentSnapshotId()))
+                .fetch()
+            for (row in rows) {
+                val id = row.value1() ?: corrupt("Missing data_file_id in ducklake_data_file for table $tableId")
+                val begin = row.value2() ?: corrupt("Missing begin_snapshot on data_file_id $id for table $tableId")
+                if (begin < 0) {
+                    corrupt("Negative begin_snapshot ($begin) on data_file_id $id for table $tableId")
+                }
+                if (begin > readSnapshotId) {
+                    invalidOperation(
+                        "Failed to $operation: data_file_id $id begin_snapshot ($begin) exceeds " +
+                            "planning readSnapshotId $readSnapshotId",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun resolveTableDataPathSafe(ctx: DSLContext, tableId: Long): String? {
+        val root = reads.globalMetadataValue("data_path", ctx) ?: return null
+        val tab = DUCKLAKE_TABLE.`as`("tab")
+        val tableRow = ctx.select(tab.SCHEMA_ID, tab.PATH, tab.PATH_IS_RELATIVE).from(tab)
+            .where(tab.TABLE_ID.eq(tableId)).orderBy(tab.BEGIN_SNAPSHOT.desc()).limit(1).fetchOne()
+            ?: return null
+        val sch = DUCKLAKE_SCHEMA.`as`("sch")
+        val schemaRow = ctx.select(sch.PATH, sch.PATH_IS_RELATIVE).from(sch)
+            .where(sch.SCHEMA_ID.eq(tableRow.value1())).orderBy(sch.BEGIN_SNAPSHOT.desc()).limit(1).fetchOne()
+        val schemaPath = resolveRelativePath(schemaRow?.value1(), schemaRow?.value2(), root)
+        return resolveRelativePath(tableRow.value2(), tableRow.value3(), schemaPath)
+    }
+
+    private fun resolveRelativePath(path: String?, isRelative: Boolean?, parentPath: String): String {
+        if (path.isNullOrBlank()) return parentPath
+        return if (isRelative == true) joinPath(parentPath, path) else path
+    }
+
+    private fun joinPath(parent: String, child: String): String =
+        if (parent.endsWith("/")) "$parent$child" else "$parent/$child"
+
+    private fun candidateFilePaths(path: String, pathIsRelative: Boolean, tableDataPath: String?): Set<String> =
+        if (pathIsRelative && tableDataPath != null) linkedSetOf(path, joinPath(tableDataPath, path))
+        else linkedSetOf(path)
+
+    private fun assertNoScheduledPathReuse(ctx: DSLContext, candidatePaths: Set<String>, kind: String) {
+        if (candidatePaths.isEmpty()) return
+        val queue = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION.`as`("queue")
+        for (chunk in candidatePaths.asSequence().chunked(256)) {
+            val reused = metadata.fetchOne(
+                ctx,
+                ctx.select(queue.PATH).from(queue).where(queue.PATH.`in`(chunk)).limit(1),
+            )?.value1()
+            if (reused != null) {
+                invalidOperation("$kind path $reused is already scheduled for deletion")
+            }
+        }
+    }
+
     private fun applyDeleteFragments(
         tx: DucklakeWriteTransaction,
         tableId: Long,
@@ -2785,6 +2985,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         validateDeleteFragments(deleteFragments, tx.getNewSnapshotId(), requireCommitSnapshotMatch = false)
         val ctx = tx.dsl()
         val touchedDataFileIds: Set<Long> = deleteFragments.mapTo(HashSet()) { it.dataFileId }
+        assertActiveDataFilesVisibleAtRead(
+            tx, tableId, touchedDataFileIds, readSnapshotId, "delete from table $tableId",
+        )
         assertNoDeleteNewerThanRead(ctx, touchedDataFileIds, readSnapshotId)
         val inlined = "ducklake_inlined_delete_$tableId"
         if (reads.dynamicTableExists(ctx, inlined)) {
@@ -2802,6 +3005,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         validateDeleteFragments(deleteFragments, tx.getNewSnapshotId(), requireCommitSnapshotMatch)
         val ctx = tx.dsl()
         val delfile = DUCKLAKE_DELETE_FILE.`as`("delfile")
+        val activeByFile = validateDeleteHistoryAndPaths(tx, tableId, deleteFragments, requireCommitSnapshotMatch)
         // DuckLake's invariant is <=1 active delete file per data_file_id per snapshot; the sink
         // unions the prior-active positions with this commit's new positions into the new file, so
         // superseding the prior is correct PROVIDED the prior is the one the caller unioned (the
@@ -2810,11 +3014,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         if (tagged.isNotEmpty()) {
             // Upstream DeleteOverwrittenDeleteFiles: drop the superseded rows outright and schedule
             // their files — the new back-dated file carries their positions with their snapshots.
-            val superseded = ctx.selectFrom(delfile)
-                .where(delfile.TABLE_ID.eq(tableId))
-                .and(delfile.DATA_FILE_ID.`in`(tagged.mapTo(HashSet()) { it.dataFileId }))
-                .and(delfile.END_SNAPSHOT.isNull)
-                .fetch()
+            val superseded = tagged.mapNotNull { activeByFile[it.dataFileId] }
             if (superseded.isNotEmpty()) {
                 val cache = HashMap<Long, String?>()
                 val cleanup = JdbcDucklakeCleanupQueries(ctx, metadata)
@@ -2842,6 +3042,119 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         insertDeleteFileRows(tx, tableId, deleteFragments, requireCommitSnapshotMatch)
     }
 
+    private fun validateDeleteHistoryAndPaths(
+        tx: DucklakeWriteTransaction,
+        tableId: Long,
+        deleteFragments: List<DucklakeDeleteFragment>,
+        requireCommitSnapshotMatch: Boolean,
+    ): Map<Long, DucklakeDeleteFileRecord> {
+        val ctx = tx.dsl()
+        val delfile = DUCKLAKE_DELETE_FILE.`as`("delfile")
+        val touchedIds = deleteFragments.mapTo(HashSet()) { it.dataFileId }
+        val activeRows = ctx.selectFrom(delfile)
+            .where(delfile.TABLE_ID.eq(tableId))
+            .and(delfile.DATA_FILE_ID.`in`(touchedIds))
+            .and(delfile.END_SNAPSHOT.isNull)
+            .fetch()
+        val activeByFile = linkedMapOf<Long, DucklakeDeleteFileRecord>()
+        for (row in activeRows) {
+            val fid = row.dataFileId ?: corrupt("Missing data_file_id on active delete file for table $tableId")
+            if (activeByFile.put(fid, row) != null) {
+                corrupt("Multiple active delete files exist for data_file_id $fid on table $tableId")
+            }
+        }
+        val maxEndedByFile = loadMaxEndedDeleteSnapshots(ctx, tableId, touchedIds)
+        val tableDataPath = resolveTableDataPathSafe(ctx, tableId)
+        val supersededPaths = activeByFile.values
+            .flatMap { candidateFilePaths(it.path ?: "", it.pathIsRelative == true, tableDataPath) }
+            .toSet()
+        val replacementCandidates = linkedSetOf<String>()
+        val commitSnapshotId = tx.getNewSnapshotId()
+        for (fragment in deleteFragments) {
+            val priorActive = activeByFile[fragment.dataFileId]
+            validateDeleteHistoryBounds(fragment, priorActive, maxEndedByFile[fragment.dataFileId], commitSnapshotId, requireCommitSnapshotMatch)
+            val candidates = candidateFilePaths(fragment.path, pathIsRelative = true, tableDataPath)
+            if (candidates.any { it in supersededPaths }) {
+                invalidOperation("Delete file ${fragment.path} reuses a superseded delete-file path")
+            }
+            replacementCandidates.addAll(candidates)
+        }
+        assertNoScheduledPathReuse(ctx, replacementCandidates, "Delete file")
+        return activeByFile
+    }
+
+    private fun loadMaxEndedDeleteSnapshots(
+        ctx: DSLContext,
+        tableId: Long,
+        touchedIds: Set<Long>,
+    ): Map<Long, Long> {
+        val delfile = DUCKLAKE_DELETE_FILE.`as`("delfile")
+        val badEnded = ctx.fetchExists(
+            ctx.selectOne().from(delfile)
+                .where(delfile.TABLE_ID.eq(tableId))
+                .and(delfile.DATA_FILE_ID.`in`(touchedIds))
+                .and(delfile.END_SNAPSHOT.isNotNull)
+                .and(
+                    delfile.BEGIN_SNAPSHOT.isNull
+                        .or(delfile.BEGIN_SNAPSHOT.lt(0L))
+                        .or(delfile.END_SNAPSHOT.lt(delfile.BEGIN_SNAPSHOT)),
+                ),
+        )
+        if (badEnded) {
+            corrupt("Invalid ended delete-file interval for table $tableId")
+        }
+        return ctx.select(delfile.DATA_FILE_ID, DSL.max(delfile.END_SNAPSHOT))
+            .from(delfile)
+            .where(delfile.TABLE_ID.eq(tableId))
+            .and(delfile.DATA_FILE_ID.`in`(touchedIds))
+            .and(delfile.END_SNAPSHOT.isNotNull)
+            .groupBy(delfile.DATA_FILE_ID)
+            .fetch()
+            .associate { r ->
+                val fid = r.value1() ?: corrupt("Missing data_file_id on ended delete file for table $tableId")
+                val maxEnd = r.value2() ?: corrupt("Missing end_snapshot on ended delete file for data_file_id $fid")
+                if (maxEnd < 0) corrupt("Negative end_snapshot ($maxEnd) on ended delete file for data_file_id $fid")
+                fid to maxEnd
+            }
+    }
+
+    private fun validateDeleteHistoryBounds(
+        fragment: DucklakeDeleteFragment,
+        priorActive: DucklakeDeleteFileRecord?,
+        maxEndedSnapshot: Long?,
+        commitSnapshotId: Long,
+        requireCommitSnapshotMatch: Boolean,
+    ) {
+        if (fragment.hasEmbeddedSnapshots && requireCommitSnapshotMatch) {
+            val min = fragment.embeddedSnapshotMin!!
+            if (priorActive != null) {
+                val priorBegin = priorActive.beginSnapshot
+                if (priorBegin == null || priorBegin < 0) {
+                    corrupt("Invalid begin_snapshot ($priorBegin) on active delete file for data_file_id ${fragment.dataFileId}")
+                }
+                if (min != priorBegin) {
+                    invalidOperation(
+                        "Delete file ${fragment.path}: embeddedSnapshotMin ($min) must match prior active " +
+                            "delete begin_snapshot ($priorBegin) for data_file_id ${fragment.dataFileId}",
+                    )
+                }
+            }
+            else if (min != commitSnapshotId) {
+                invalidOperation(
+                    "Delete file ${fragment.path}: embeddedSnapshotMin ($min) must equal commit snapshot " +
+                        "($commitSnapshotId) when data_file_id ${fragment.dataFileId} has no prior active delete file",
+                )
+            }
+        }
+        val newBegin = fragment.embeddedSnapshotMin ?: commitSnapshotId
+        if (maxEndedSnapshot != null && maxEndedSnapshot > newBegin) {
+            invalidOperation(
+                "Delete file ${fragment.path}: begin_snapshot ($newBegin) intersects ended delete-file " +
+                    "history ending at $maxEndedSnapshot for data_file_id ${fragment.dataFileId}",
+            )
+        }
+    }
+
     private fun validateDeleteFragments(
         deleteFragments: List<DucklakeDeleteFragment>,
         commitSnapshotId: Long,
@@ -2849,16 +3162,24 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     ) {
         val seenTargets = HashSet<Long>(deleteFragments.size)
         val duplicateTargets = linkedSetOf<Long>()
+        val seenPaths = HashSet<String>(deleteFragments.size)
+        val duplicatePaths = linkedSetOf<String>()
         for (fragment in deleteFragments) {
             if (!seenTargets.add(fragment.dataFileId)) {
                 duplicateTargets.add(fragment.dataFileId)
             }
+            if (!seenPaths.add(fragment.path)) {
+                duplicatePaths.add(fragment.path)
+            }
         }
         if (duplicateTargets.isNotEmpty()) {
-            throw DucklakeInvalidOperationException(
+            invalidOperation(
                 "Duplicate delete fragments for data_file_id(s) $duplicateTargets: " +
                     "at most one delete file per data file may be committed per snapshot",
             )
+        }
+        if (duplicatePaths.isNotEmpty()) {
+            invalidOperation("Duplicate delete file path(s) $duplicatePaths in delete batch")
         }
         for (fragment in deleteFragments) {
             validateDeleteFragment(fragment, commitSnapshotId, requireCommitSnapshotMatch)

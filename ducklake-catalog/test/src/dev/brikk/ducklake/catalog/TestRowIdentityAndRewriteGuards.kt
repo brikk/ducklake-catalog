@@ -336,7 +336,12 @@ internal class TestRowIdentityAndRewriteGuards {
                 }
                     .isInstanceOf(DucklakeInvalidOperationException::class.java)
                     .hasMessageContaining("planning readSnapshotId")
-                // Source fileB (created at sB) cannot be rewritten using an earlier planning snapshot sA.
+                // Source fileB (created at sB) cannot be rewritten (ordinary or partial) using earlier planning snapshot sA.
+                assertThatThrownBy {
+                    c.rewriteDataFiles(tableId, setOf(fileB.dataFileId), listOf(frag("ord-early.parquet", colId, 2L)), sA)
+                }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("begin_snapshot")
                 assertThatThrownBy {
                     c.rewriteDataFilesPartial(
                         tableId, setOf(fileB.dataFileId), listOf(PartialMergedFile(outFrag, sA, sA)), sA,
