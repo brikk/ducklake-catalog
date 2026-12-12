@@ -314,6 +314,7 @@ internal class JdbcDucklakeDeletionReads(
             previous?.format,
             previous?.footerSize,
             previous?.partialMax,
+            dataFile.dataFileId,
         )
     }
 }

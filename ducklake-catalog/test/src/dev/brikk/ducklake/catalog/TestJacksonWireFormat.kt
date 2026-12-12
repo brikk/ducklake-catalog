@@ -13,6 +13,7 @@
  */
 package dev.brikk.ducklake.catalog
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import io.airlift.json.JsonCodec
 import io.airlift.json.JsonCodecFactory
 import org.assertj.core.api.Assertions.assertThat
@@ -458,5 +459,112 @@ class TestJacksonWireFormat {
         )
         assertRoundTrip(DucklakeView::class.java, instance)
         assertThat(instance.comment).isNull()
+    }
+
+    @Test
+    fun changeFeedDeletionPreservesLegacyWireAndConstructorsWithTrailingDataFileId() {
+        val legacyPositional = DucklakeChangeFeedDeletion(
+            5L, 2L, "data.parquet", true, "parquet", 128L, 2048L, 10L, 100L, false,
+            "del2.parquet", true, "parquet", 64L, 5L,
+            "del1.parquet", true, "parquet", 32L, 3L,
+        )
+        val legacyNamed = DucklakeChangeFeedDeletion(
+            snapshotId = 5L,
+            dataFileBeginSnapshot = 2L,
+            dataFilePath = "data.parquet",
+            dataFilePathIsRelative = true,
+            dataFileFormat = "parquet",
+            dataFileFooterSize = 128L,
+            dataFileSizeBytes = 2048L,
+            rowIdStart = 10L,
+            recordCount = 100L,
+            fullFileDelete = false,
+            currentDeletePath = "del2.parquet",
+            currentDeletePathIsRelative = true,
+            currentDeleteFormat = "parquet",
+            currentDeleteFooterSize = 64L,
+            currentDeletePartialMax = 5L,
+            previousDeletePath = "del1.parquet",
+            previousDeletePathIsRelative = true,
+            previousDeleteFormat = "parquet",
+            previousDeleteFooterSize = 32L,
+            previousDeletePartialMax = 3L,
+        )
+        assertThat(legacyPositional).isEqualTo(legacyNamed)
+        assertThat(legacyPositional.dataFileId).isNull()
+
+        val legacyGolden =
+            """{"snapshotId":5,"dataFileBeginSnapshot":2,"dataFilePath":"data.parquet",""" +
+                """"dataFilePathIsRelative":true,"dataFileFormat":"parquet","dataFileFooterSize":128,""" +
+                """"dataFileSizeBytes":2048,"rowIdStart":10,"recordCount":100,"fullFileDelete":false,""" +
+                """"currentDeletePath":"del2.parquet","currentDeletePathIsRelative":true,""" +
+                """"currentDeleteFormat":"parquet","currentDeleteFooterSize":64,"currentDeletePartialMax":5,""" +
+                """"previousDeletePath":"del1.parquet","previousDeletePathIsRelative":true,""" +
+                """"previousDeleteFormat":"parquet","previousDeleteFooterSize":32,"previousDeletePartialMax":3}"""
+        assertJson(DucklakeChangeFeedDeletion::class.java, legacyPositional, legacyGolden)
+        assertRoundTrip(DucklakeChangeFeedDeletion::class.java, legacyPositional)
+
+        val airlift = codec(DucklakeChangeFeedDeletion::class.java)
+        val jackson = ObjectMapper()
+        assertThat(jackson.writeValueAsString(legacyPositional)).isEqualTo(legacyGolden)
+        assertThat(jackson.readValue(legacyGolden, DucklakeChangeFeedDeletion::class.java))
+            .isEqualTo(legacyPositional)
+        val explicitNullJson = legacyGolden.removeSuffix("}") + ""","dataFileId":null}"""
+        assertThat(airlift.fromJson(explicitNullJson)).isEqualTo(legacyPositional)
+        assertThat(jackson.readValue(explicitNullJson, DucklakeChangeFeedDeletion::class.java))
+            .isEqualTo(legacyPositional)
+
+        for (id in listOf(0L, 42L)) {
+            val withId = legacyPositional.copy(dataFileId = id)
+            val withIdGolden = legacyGolden.removeSuffix("}") + ""","dataFileId":$id}"""
+            assertJson(DucklakeChangeFeedDeletion::class.java, withId, withIdGolden)
+            assertRoundTrip(DucklakeChangeFeedDeletion::class.java, withId)
+            assertThat(jackson.writeValueAsString(withId)).isEqualTo(withIdGolden)
+            assertThat(jackson.readValue(withIdGolden, DucklakeChangeFeedDeletion::class.java)).isEqualTo(withId)
+            assertThat(withId.copy(snapshotId = 9L).dataFileId).isEqualTo(id)
+        }
+
+        // Java binary compatibility: both the 20-arg compatibility constructor and 21-arg canonical record constructor exist.
+        val legacyParamTypes = arrayOf<Class<*>>(
+            Long::class.javaPrimitiveType!!,
+            Long::class.javaPrimitiveType!!,
+            String::class.java,
+            Boolean::class.javaPrimitiveType!!,
+            String::class.java,
+            Long::class.javaPrimitiveType!!,
+            Long::class.javaPrimitiveType!!,
+            Long::class.javaObjectType,
+            Long::class.javaPrimitiveType!!,
+            Boolean::class.javaPrimitiveType!!,
+            String::class.java,
+            Boolean::class.javaObjectType,
+            String::class.java,
+            Long::class.javaObjectType,
+            Long::class.javaObjectType,
+            String::class.java,
+            Boolean::class.javaObjectType,
+            String::class.java,
+            Long::class.javaObjectType,
+            Long::class.javaObjectType,
+        )
+        val legacyCtor = DucklakeChangeFeedDeletion::class.java.getConstructor(*legacyParamTypes)
+        val canonicalCtor =
+            DucklakeChangeFeedDeletion::class.java.getConstructor(*legacyParamTypes, Long::class.javaObjectType)
+        val fromLegacyJava = legacyCtor.newInstance(
+            5L, 2L, "data.parquet", true, "parquet", 128L, 2048L, 10L, 100L, false,
+            "del2.parquet", true, "parquet", 64L, 5L,
+            "del1.parquet", true, "parquet", 32L, 3L,
+        )
+        val fromCanonicalJava = canonicalCtor.newInstance(
+            5L, 2L, "data.parquet", true, "parquet", 128L, 2048L, 10L, 100L, false,
+            "del2.parquet", true, "parquet", 64L, 5L,
+            "del1.parquet", true, "parquet", 32L, 3L,
+            99L,
+        )
+        assertThat(fromLegacyJava).isEqualTo(legacyPositional)
+        assertThat(fromCanonicalJava).isEqualTo(legacyPositional.copy(dataFileId = 99L))
+        assertThat(DucklakeChangeFeedDeletion::class.java.recordComponents.map { it.name })
+            .hasSize(21)
+            .endsWith("previousDeletePartialMax", "dataFileId")
     }
 }
