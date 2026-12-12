@@ -190,12 +190,14 @@ internal object FlushInlinedPathValidator {
         for (output in outputs) {
             val identity: CanonicalIdentity = if (output.pathIsRelative) {
                 if (pathCtx.normTableAbsDir != null) {
-                    CanonicalIdentity.Resolved(joinNormalized(pathCtx.normTableAbsDir, output.rawPath))
+                    CanonicalIdentity.Resolved(
+                        localComparisonIdentity(joinNormalized(pathCtx.normTableAbsDir, output.rawPath)),
+                    )
                 } else {
                     CanonicalIdentity.Relative(normalizePath(output.rawPath))
                 }
             } else {
-                CanonicalIdentity.Resolved(normalizePath(output.rawPath))
+                CanonicalIdentity.Resolved(localComparisonIdentity(output.rawPath))
             }
             if (!seen.add(identity)) {
                 invalid(
@@ -215,6 +217,8 @@ internal object FlushInlinedPathValidator {
     ) {
         val raw = output.rawPath
         val norm = normalizePath(raw)
+        val normDataRootId = pathCtx.normDataRoot?.let(::localComparisonIdentity)
+        val normTableDirId = pathCtx.normTableAbsDir?.let(::localComparisonIdentity)
         if (output.pathIsRelative) {
             candidateTableRelPaths.add(raw)
             candidateTableRelPaths.add(norm)
@@ -222,27 +226,30 @@ internal object FlushInlinedPathValidator {
             if (pathCtx.rawTableAbsDir != null) {
                 candidateAbsPaths.add(joinPaths(pathCtx.rawTableAbsDir, raw))
                 val normAbs = joinNormalized(pathCtx.rawTableAbsDir, raw)
-                candidateAbsPaths.add(normAbs)
-                stripDirectoryPrefix(normAbs, pathCtx.normDataRoot)?.let { candidateRootRelPaths.add(it) }
+                candidateAbsPaths.addAll(equivalentLocalPathVariants(normAbs))
+                stripDirectoryPrefix(localComparisonIdentity(normAbs), normDataRootId)?.let {
+                    candidateRootRelPaths.add(it)
+                }
             }
             if (pathCtx.rawTableRelToRoot != null) {
                 candidateRootRelPaths.add(joinPaths(pathCtx.rawTableRelToRoot, raw))
                 candidateRootRelPaths.add(joinNormalized(pathCtx.rawTableRelToRoot, raw))
-            } else if (pathCtx.normTableAbsDir != null && pathCtx.normTableAbsDir == pathCtx.normDataRoot) {
+            } else if (normTableDirId != null && normTableDirId == normDataRootId) {
                 candidateRootRelPaths.add(raw)
                 candidateRootRelPaths.add(norm)
             }
             return
         }
         candidateAbsPaths.add(raw)
-        candidateAbsPaths.add(norm)
-        val tableRel = stripDirectoryPrefix(norm, pathCtx.normTableAbsDir)
+        candidateAbsPaths.addAll(equivalentLocalPathVariants(norm))
+        val normId = localComparisonIdentity(norm)
+        val tableRel = stripDirectoryPrefix(normId, normTableDirId)
         if (tableRel != null) {
             candidateTableRelPaths.add(tableRel)
             if (!tableRel.startsWith("..")) candidateTableRelPaths.add("./$tableRel")
         }
         stripDirectoryPrefix(raw, pathCtx.rawTableAbsDir)?.let { candidateTableRelPaths.add(it) }
-        stripDirectoryPrefix(norm, pathCtx.normDataRoot)?.let { candidateRootRelPaths.add(it) }
+        stripDirectoryPrefix(normId, normDataRootId)?.let { candidateRootRelPaths.add(it) }
     }
 
     private fun rejectExistingTableFilePaths(
@@ -308,12 +315,13 @@ internal object FlushInlinedPathValidator {
     fun rejectQueuedOutputs(ctx: DSLContext, reads: JdbcDucklakeReadContext, candidates: Set<String>) {
         if (candidates.isEmpty()) return
         val root = reads.globalMetadataValue("data_path", ctx)?.let(::canonicalDir)
+        val rootId = root?.let(::localComparisonIdentity)
         val absolute = candidates.toMutableSet()
         val relative = linkedSetOf<String>()
         for (path in candidates) {
             val normalized = normalizePath(path)
-            absolute.add(normalized)
-            stripDirectoryPrefix(normalized, root)?.let(relative::add)
+            absolute.addAll(equivalentLocalPathVariants(normalized))
+            stripDirectoryPrefix(localComparisonIdentity(normalized), rootId)?.let(relative::add)
             if (root == null) relative.add(normalized)
         }
         rejectScheduledDeletionPaths(ctx, reads, absolute, relative, root, FlushPathWorkBudget())
@@ -406,7 +414,7 @@ internal object FlushInlinedPathValidator {
         val nonCanonical = nonCanonicalPathCondition(pathField)
         if (!hasRowMatching(ctx, reads, table, scopeCondition.and(nonCanonical), budget)) return
         val normCandidates = candidates.mapTo(HashSet(candidates.size)) {
-            if (aliasBaseDir != null) joinNormalized(aliasBaseDir, it) else normalizePath(it)
+            localComparisonIdentity(if (aliasBaseDir != null) joinNormalized(aliasBaseDir, it) else it)
         }
         val leaves = normCandidates.mapTo(LinkedHashSet()) { it.substringAfterLast('/') }
         val boundedPath = DSL.substring(pathField, 1, DucklakeCleanupLimits.MAX_PATH_LENGTH + 1).`as`("p")
@@ -440,11 +448,9 @@ internal object FlushInlinedPathValidator {
                             "cannot safely verify path freshness",
                     )
                 }
-                val resolved = if (aliasBaseDir != null) {
-                    joinNormalized(aliasBaseDir, registered)
-                } else {
-                    normalizePath(registered)
-                }
+                val resolved = localComparisonIdentity(
+                    if (aliasBaseDir != null) joinNormalized(aliasBaseDir, registered) else registered,
+                )
                 if (resolved in normCandidates) {
                     invalid(message(registered.take(PREVIEW_LENGTH)))
                 }
@@ -489,7 +495,7 @@ internal object FlushInlinedPathValidator {
             )
         }
         budget.consumeWork(rows.size)
-        val normAbsCandidates = candidateAbsPaths.mapTo(HashSet(candidateAbsPaths.size)) { normalizePath(it) }
+        val normAbsCandidates = candidateAbsPaths.mapTo(HashSet(candidateAbsPaths.size)) { localComparisonIdentity(it) }
         val normRelCandidates = candidateRootRelPaths.mapTo(HashSet(candidateRootRelPaths.size)) { normalizePath(it) }
         for ((queuedPath, isRel) in rows) {
             if (queuedPath == null) continue
@@ -510,7 +516,7 @@ internal object FlushInlinedPathValidator {
                                 "escapes non-absolute catalog data_path",
                         )
                     }
-                    resolvedAbs in normAbsCandidates || normalizedQueued in normRelCandidates
+                    localComparisonIdentity(resolvedAbs) in normAbsCandidates || normalizedQueued in normRelCandidates
                 } else {
                     if (hasLeadingParentTraversal(normalizedQueued)) {
                         invalid(
@@ -529,7 +535,7 @@ internal object FlushInlinedPathValidator {
                             "cannot be resolved safely",
                     )
                 }
-                normalizedQueued in normAbsCandidates
+                localComparisonIdentity(normalizedQueued) in normAbsCandidates
             }
             if (collides) {
                 invalid(
@@ -643,6 +649,26 @@ internal object FlushInlinedPathValidator {
 
     internal fun joinNormalized(parent: String, child: String): String =
         normalizePath(joinPaths(parent, child))
+
+    /**
+     * Maps equivalent local filesystem path spellings (`/a/b`, `file:/a/b`, `file:///a/b`) to a
+     * shared POSIX comparison identity (`/a/b`), leaving non-local URIs and relative paths intact.
+     */
+    internal fun localComparisonIdentity(raw: String): String {
+        val norm = normalizePath(raw)
+        return when {
+            norm.startsWith("file:///") -> "/" + norm.substring(8)
+            norm.startsWith("file:/") -> "/" + norm.substring(6)
+            else -> norm
+        }
+    }
+
+    internal fun equivalentLocalPathVariants(raw: String): List<String> {
+        val norm = normalizePath(raw)
+        val posix = localComparisonIdentity(norm)
+        if (!posix.startsWith("/")) return listOf(norm)
+        return listOf(posix, "file:$posix", "file://$posix")
+    }
 
     internal fun hasLeadingParentTraversal(normalizedPath: String): Boolean =
         normalizedPath == ".." || normalizedPath.startsWith("../")

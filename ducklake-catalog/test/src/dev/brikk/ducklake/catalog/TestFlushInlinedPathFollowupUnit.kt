@@ -477,4 +477,85 @@ internal class TestFlushInlinedPathFollowupUnit {
                 ).hasSize(1)
             }
         }
+
+    @Test
+    fun equivalentLocalFileUriSpellingsCollideAcrossSiblingTablesAndDeletionQueue() =
+        database { ctx, reads, _ ->
+            ctx.execute("UPDATE ducklake_metadata SET value = 'file:///' WHERE key = 'data_path'")
+            ctx.execute("INSERT INTO ducklake_inlined_data_tables VALUES (1, 'ducklake_inlined_data_1_0', 0)")
+            ctx.execute("CREATE TABLE ducklake_inlined_data_1_0 (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT)")
+            ctx.execute("INSERT INTO ducklake_inlined_data_1_0 VALUES (0, 1, 2)")
+
+            // Sibling tables using equivalent local spellings (file:/main/t/, /main/t/, schema file:/main + t/).
+            ctx.execute("INSERT INTO ducklake_table VALUES (2, 1, 0, 'file:/main/t/', false)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (20, 2, 1, NULL, 1, 'sib-file1-data.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_delete_file VALUES (21, 2, 1, NULL, 20, 1, 1, 'sib-file1-del.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_table VALUES (3, 1, 0, '/main/t/', false)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (30, 3, 1, NULL, 1, 'sib-posix-data.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_delete_file VALUES (31, 3, 1, NULL, 30, 1, 1, 'sib-posix-del.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_schema VALUES (4, 0, 'file:/main', false)")
+            ctx.execute("INSERT INTO ducklake_table VALUES (4, 4, 0, 't/', true)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (40, 4, 1, NULL, 1, 'sib-sch-data.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_table VALUES (5, 1, 0, 'file:/main/other/', false)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (50, 5, 1, NULL, 1, 'other-local.parquet', true)")
+            // Registered absolute data/delete paths using alternate local spellings.
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (10, 1, 1, NULL, 1, 'file:/main/t/abs-data.parquet', false)")
+            ctx.execute("INSERT INTO ducklake_delete_file VALUES (11, 1, 1, NULL, 10, 1, 1, '/main/t/abs-del.parquet', false)")
+            // Deletion queue entries using mixed local spellings (exact, aliased, POSIX, root-relative).
+            ctx.execute(
+                "INSERT INTO ducklake_files_scheduled_for_deletion VALUES " +
+                    "(700, 'file:/main/t/q-exact.parquet', false), " +
+                    "(701, 'file:/main/t/sub/../q-alias.parquet', false), " +
+                    "(702, '/main/t/q-posix.parquet', false), " +
+                    "(703, 'main/t/q-rel.parquet', true)",
+            )
+            val freshDel = DucklakeDeleteFragment(0L, "fresh-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)
+            val freshData = DucklakeWriteFragment("fresh.parquet", 100L, 0L, 1L, emptyList())
+            fun absFrag(path: String) = DucklakeWriteFragment(
+                path = path, pathIsRelative = false, fileFormat = "parquet", fileSizeBytes = 100L,
+                footerSize = 0L, recordCount = 1L, columnStats = emptyList(), partitionValues = emptyMap(),
+                partitionId = null, nameMap = null,
+            )
+
+            for ((badFile, expectedMsg) in listOf(
+                FlushedInlinedFile(DucklakeWriteFragment("sib-file1-data.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(absFrag("file:///main/t/sib-file1-data.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(freshData, 1L, 1L, 0L, DucklakeDeleteFragment(0L, "sib-file1-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "ducklake_delete_file",
+                FlushedInlinedFile(DucklakeWriteFragment("sib-posix-data.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(freshData, 1L, 1L, 0L, DucklakeDeleteFragment(0L, "sib-posix-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "ducklake_delete_file",
+                FlushedInlinedFile(DucklakeWriteFragment("sib-sch-data.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(DucklakeWriteFragment("abs-data.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(absFrag("file:///main/t/abs-data.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(freshData, 1L, 1L, 0L, DucklakeDeleteFragment(0L, "abs-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "ducklake_delete_file",
+                FlushedInlinedFile(DucklakeWriteFragment("q-exact.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_files_scheduled_for_deletion",
+                FlushedInlinedFile(absFrag("file:///main/t/q-exact.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_files_scheduled_for_deletion",
+                FlushedInlinedFile(DucklakeWriteFragment("q-posix.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_files_scheduled_for_deletion",
+                FlushedInlinedFile(absFrag("file:/main/t/q-rel.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_files_scheduled_for_deletion",
+                FlushedInlinedFile(DucklakeWriteFragment("q-alias.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "scheduled for deletion (aliased)",
+                FlushedInlinedFile(absFrag("file:///main/t/q-alias.parquet"), 1L, 1L, 0L, freshDel) to "scheduled for deletion (aliased)",
+                FlushedInlinedFile(freshData, 1L, 1L, 0L, DucklakeDeleteFragment(0L, "q-alias.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "scheduled for deletion (aliased)",
+                FlushedInlinedFile(absFrag("file:/main/t/same-flush.parquet"), 1L, 1L, 0L, DucklakeDeleteFragment(0L, "same-flush.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "collides with another output",
+            )) {
+                assertThatThrownBy {
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L, files = listOf(badFile),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    )
+                }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining(expectedMsg)
+            }
+
+            for (validFrag in listOf(
+                freshData,
+                absFrag("file:/main/t/fresh.parquet"),
+                DucklakeWriteFragment("other-local.parquet", 100L, 0L, 1L, emptyList()),
+            )) {
+                assertThat(
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L, files = listOf(FlushedInlinedFile(validFrag, 1L, 1L, 0L, freshDel)),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    ).inlineTablesToDrain,
+                ).hasSize(1)
+            }
+        }
 }
