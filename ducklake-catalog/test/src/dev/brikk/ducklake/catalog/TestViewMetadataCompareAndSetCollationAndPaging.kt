@@ -235,6 +235,114 @@ internal class TestViewMetadataCompareAndSetCollationAndPaging {
                 }
             }
         }
+
+        @Test
+        fun existingQuestionMarkTagSurvivesClearAndUpdateOfSnowKeyOverWindows1252Connection() {
+            Spec11MySqlFixture().use { f ->
+                f.native("SELECT 1", version = "1.0")
+                val utf8Config = f.readerConfig().apply { enableFinal11Reads = false }
+                val baseUrl = utf8Config.catalogDatabaseUrl!!
+                val win1252Url = baseUrl + (if ('?' in baseUrl) "&" else "?") + "characterEncoding=windows-1252"
+
+                // Prove the driver hazard: a plain text parameter '雪' turns into '?' over windows-1252.
+                DriverManager.getConnection(win1252Url, utf8Config.catalogDatabaseUser, utf8Config.catalogDatabasePassword)
+                    .use { conn ->
+                        conn.createStatement().use { st ->
+                            st.executeQuery("SELECT @@character_set_client").use { rs ->
+                                check(rs.next())
+                                assertThat(rs.getString(1)).isEqualTo("latin1")
+                            }
+                        }
+                        conn.prepareStatement("SELECT ? = '?'").use { ps ->
+                            ps.setString(1, "雪")
+                            ps.executeQuery().use { rs ->
+                                check(rs.next())
+                                assertThat(rs.getInt(1)).isEqualTo(1)
+                            }
+                        }
+                    }
+
+                val win1252Config = f.readerConfig().apply {
+                    catalogDatabaseUrl = win1252Url
+                    enableFinal11Reads = false
+                }
+                JdbcDucklakeCatalog(utf8Config).use { utf8 ->
+                    utf8.createSchema("win1252_tags")
+                    utf8.createView(
+                        "win1252_tags",
+                        "v",
+                        "SELECT 1 AS a",
+                        "trino",
+                        listOf("a"),
+                        mapOf("?" to "keep-question", "other" to "stay"),
+                    )
+                    val s0 = utf8.currentSnapshotId
+                    val v0 = utf8.getView("win1252_tags", "v", s0)!!
+
+                    JdbcDucklakeCatalog(win1252Config).use { lossy ->
+                        // 1. Clearing absent '雪' over windows-1252 must NOT delete existing '?' tag.
+                        lossy.setViewTag("win1252_tags", "v", "雪", null, ViewMetadataPrecondition.fromRead(v0, s0))
+                        val s1 = utf8.currentSnapshotId
+                        val v1 = utf8.getView("win1252_tags", "v", s1)!!
+                        assertThat(v1.tags).containsExactlyInAnyOrderEntriesOf(
+                            mapOf("?" to "keep-question", "other" to "stay"),
+                        )
+
+                        // 2. Inserting '雪' over windows-1252 preserves original UTF-8 key & value without touching '?'.
+                        lossy.setViewTag("win1252_tags", "v", "雪", "snow-❄️", ViewMetadataPrecondition.fromRead(v1, s1))
+                        val s2 = utf8.currentSnapshotId
+                        val v2 = utf8.getView("win1252_tags", "v", s2)!!
+                        assertThat(v2.tags).containsExactlyInAnyOrderEntriesOf(
+                            mapOf("?" to "keep-question", "other" to "stay", "雪" to "snow-❄️"),
+                        )
+
+                        // 3. Clearing '雪' over windows-1252 end-snapshots ONLY '雪'; '?' survives and time travel works.
+                        lossy.setViewTag("win1252_tags", "v", "雪", null, ViewMetadataPrecondition.fromRead(v2, s2))
+                        val s3 = utf8.currentSnapshotId
+                        assertThat(utf8.getView("win1252_tags", "v", s3)!!.tags).containsExactlyInAnyOrderEntriesOf(
+                            mapOf("?" to "keep-question", "other" to "stay"),
+                        )
+                        assertThat(utf8.getView("win1252_tags", "v", s2)!!.tags).containsEntry("雪", "snow-❄️")
+                    }
+
+                    // 4. Normal UTF-8 Unicode round-trip (insert, update, clear).
+                    val s3 = utf8.currentSnapshotId
+                    val v3 = utf8.getView("win1252_tags", "v", s3)!!
+                    utf8.setViewTag("win1252_tags", "v", "雪", "雪-v1", ViewMetadataPrecondition.fromRead(v3, s3))
+                    val s4 = utf8.currentSnapshotId
+                    val v4 = utf8.getView("win1252_tags", "v", s4)!!
+                    assertThat(v4.tags).containsEntry("雪", "雪-v1").containsEntry("?", "keep-question")
+                    utf8.setViewTag("win1252_tags", "v", "雪", "雪-v2", ViewMetadataPrecondition.fromRead(v4, s4))
+                    val s5 = utf8.currentSnapshotId
+                    assertThat(utf8.getView("win1252_tags", "v", s5)!!.tags)
+                        .containsEntry("雪", "雪-v2")
+                        .containsEntry("?", "keep-question")
+
+                    // 5. Lossy column storage (latin1 column cannot hold '雪') rejects before mutation.
+                    utf8.setViewTag(
+                        "win1252_tags",
+                        "v",
+                        "雪",
+                        null,
+                        ViewMetadataPrecondition.fromRead(utf8.getView("win1252_tags", "v", s5)!!, s5),
+                    )
+                    f.metadata("DELETE FROM ducklake_tag WHERE object_id = ${v0.viewId} AND end_snapshot IS NOT NULL")
+                    f.metadata(
+                        "ALTER TABLE ducklake_tag MODIFY COLUMN `key` TEXT CHARACTER SET latin1 COLLATE latin1_general_ci",
+                    )
+                    val s6 = utf8.currentSnapshotId
+                    val v6 = utf8.getView("win1252_tags", "v", s6)!!
+                    assertThatThrownBy {
+                        utf8.setViewTag("win1252_tags", "v", "雪", "lossy", ViewMetadataPrecondition.fromRead(v6, s6))
+                    }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                        .hasMessageContaining("latin1")
+                    assertThat(utf8.currentSnapshotId).isEqualTo(s6)
+                    assertThat(utf8.getView("win1252_tags", "v", s6)!!.tags).containsExactlyInAnyOrderEntriesOf(
+                        mapOf("?" to "keep-question", "other" to "stay"),
+                    )
+                }
+            }
+        }
     }
 
     @Nested

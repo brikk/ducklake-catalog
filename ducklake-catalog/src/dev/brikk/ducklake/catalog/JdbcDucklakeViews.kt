@@ -25,6 +25,8 @@ import org.jooq.Record
 import org.jooq.SQLDialect
 import org.jooq.impl.DSL
 import org.jooq.impl.SQLDataType
+import java.util.HexFormat
+import java.util.Locale
 import java.util.UUID
 
 /** View reads on the caller's read context. */
@@ -145,6 +147,7 @@ internal class JdbcDucklakeViewChanges(
         val viewId = tx.allocateCatalogId()
         tx.recordChange(WriteChange.CreatedView(schemaId, schemaName, viewName))
         tx.namespaces.requireRelationAvailable(schemaId, viewName)
+        requireMySqlTagColumnsRepresentable(tags)
 
         val uuid = UUID.fromString(JdbcDucklakeCatalog.newCatalogUuid())
         insertViewRow(viewId, uuid, schemaId, viewName, definition)
@@ -199,6 +202,7 @@ internal class JdbcDucklakeViewChanges(
         if (precondition != null) {
             verifyPrecondition(schemaName, viewName, view, precondition)
         }
+        requireMySqlTagColumnsRepresentable(tags)
 
         endSnapshotActiveView(
             view.viewId,
@@ -225,6 +229,9 @@ internal class JdbcDucklakeViewChanges(
         val schemaId = tx.resolveSchemaId(schemaName)
         val view = resolveActiveViewRow(schemaId, viewName)
         verifyPrecondition(schemaName, viewName, view, precondition)
+        if (tagValue != null) {
+            requireMySqlTagColumnsRepresentable(mapOf(tagKey to tagValue))
+        }
 
         endSnapshotActiveViewTag(view.viewId, tagKey)
         if (tagValue != null) {
@@ -382,16 +389,27 @@ internal class JdbcDucklakeViewChanges(
 
     private fun insertViewTags(viewId: Long, tags: Map<String, String?>) {
         val tag = DUCKLAKE_TAG.`as`("tag")
+        val keyColumn = DSL.field(DSL.quotedName("key"), String::class.java)
+        val valueColumn = DSL.field(DSL.quotedName("value"), String::class.java)
+        val isMySql = tx.dsl().dialect().family() == SQLDialect.MYSQL
         for ((key, value) in tags) {
             if (value == null) {
                 continue
             }
-            tx.dsl().insertInto(tag)
+            val insert = tx.dsl().insertInto(tag)
                 .set(tag.OBJECT_ID, viewId)
                 .set(tag.BEGIN_SNAPSHOT, tx.getNewSnapshotId())
-                .set(DSL.field(DSL.quotedName("key"), String::class.java), key)
-                .set(DSL.field(DSL.quotedName("value"), String::class.java), value)
-                .execute()
+            if (isMySql) {
+                insert
+                    .set(keyColumn, mySqlUtf8Literal(key))
+                    .set(valueColumn, mySqlUtf8Literal(value))
+                    .execute()
+            } else {
+                insert
+                    .set(keyColumn, key)
+                    .set(valueColumn, value)
+                    .execute()
+            }
         }
     }
 
@@ -420,24 +438,87 @@ internal class JdbcDucklakeViewChanges(
     }
 
     /**
-     * Exact case- and trailing-space-sensitive key match independent of column charset/collation.
-     * On MySQL, both sides are transcoded to `utf8mb4` before binary comparison so `latin1` /
-     * `utf8mb4_unicode_ci` columns match identical logical keys (e.g. `café`) without conflating
-     * case (`CAFÉ` / `COMMENT`).
+     * Exact case- and trailing-space-sensitive key match independent of column or connection
+     * charset/collation. On MySQL, the stored column is transcoded to `utf8mb4` binary and
+     * compared against pure-ASCII UTF-8 hex (`UNHEX(...)`), so neither `latin1`/`utf8mb4_unicode_ci`
+     * columns nor lossy client encodings (e.g. `characterEncoding=windows-1252`) can mangle keys
+     * or conflate distinct keys (`café`/`CAFÉ`, `comment`/`COMMENT`, `雪`/`?`).
      */
     private fun exactTagKeyCondition(keyField: Field<String>, tagKey: String): Condition {
         val ctx = tx.dsl()
         if (ctx.dialect().family() == SQLDialect.MYSQL) {
             val columnBytes = DSL.field("cast(convert({0} using utf8mb4) as binary)", SQLDataType.VARBINARY, keyField)
-            val paramBytes = DSL.field(
-                "cast(convert({0} using utf8mb4) as binary)",
-                SQLDataType.VARBINARY,
-                DSL.`val`(tagKey),
-            )
-            return columnBytes.eq(paramBytes)
+            return columnBytes.eq(mySqlUtf8Bytes(tagKey))
         }
         return Spec11SqlBackend.bytes(ctx, keyField).eq(Spec11SqlBackend.bytes(ctx, DSL.`val`(tagKey)))
     }
+
+    private fun mySqlUtf8Bytes(text: String): Field<ByteArray> =
+        if (text.isEmpty()) {
+            DSL.field("unhex('')", SQLDataType.VARBINARY)
+        } else {
+            DSL.field("unhex({0})", SQLDataType.VARBINARY, DSL.`val`(utf8Hex(text)))
+        }
+
+    private fun mySqlUtf8Literal(text: String): Field<String> =
+        DSL.field("convert({0} using utf8mb4)", String::class.java, mySqlUtf8Bytes(text))
+
+    private fun requireMySqlTagColumnsRepresentable(tags: Map<String, String?>) {
+        if (tx.dsl().dialect().family() != SQLDialect.MYSQL) return
+        val nonNull = tags.entries.filter { it.value != null }
+        if (nonNull.isEmpty()) return
+        val charsets = loadMySqlTagColumnCharsets()
+        val keyCharset = charsets["key"]
+        val valueCharset = charsets["value"]
+        for ((key, value) in nonNull) {
+            if (keyCharset != null && keyCharset != "utf8mb4") {
+                requireMySqlCharsetRoundTrips("key", keyCharset, key)
+            }
+            if (value != null && valueCharset != null && valueCharset != "utf8mb4") {
+                requireMySqlCharsetRoundTrips("value", valueCharset, value)
+            }
+        }
+    }
+
+    private fun loadMySqlTagColumnCharsets(): Map<String, String> {
+        val columns = DSL.table(DSL.sql("information_schema.columns"))
+        val tableSchema = DSL.field(DSL.name("table_schema"), String::class.java)
+        val tableName = DSL.field(DSL.name("table_name"), String::class.java)
+        val columnName = DSL.field(DSL.name("column_name"), String::class.java)
+        val charsetName = DSL.field(DSL.name("character_set_name"), String::class.java)
+        return tx.dsl().select(columnName, charsetName)
+            .from(columns)
+            .where(tableSchema.eq(Spec11SqlBackend.schema(tx.dsl())))
+            .and(tableName.eq("ducklake_tag"))
+            .and(columnName.`in`("key", "value"))
+            .fetchMap(
+                { it.get(columnName)?.lowercase(Locale.ROOT) ?: "" },
+                { it.get(charsetName)?.lowercase(Locale.ROOT) ?: "" },
+            )
+    }
+
+    private fun requireMySqlCharsetRoundTrips(column: String, charset: String, text: String) {
+        if (text.isEmpty()) return
+        require(MYSQL_CHARSET_TOKEN.matches(charset)) { "Unexpected MySQL charset name: $charset" }
+        val hex = DSL.`val`(utf8Hex(text))
+        val roundTripped = tx.dsl().select(
+            DSL.field(
+                "cast(convert(convert(convert(unhex({0}) using utf8mb4) using $charset) using utf8mb4) " +
+                    "as binary) = unhex({1})",
+                Boolean::class.java,
+                hex,
+                hex,
+            ),
+        ).fetchOne(0, Boolean::class.java)
+        if (roundTripped != true) {
+            throw DucklakeInvalidOperationException(
+                "Cannot store view tag $column in MySQL ducklake_tag.$column " +
+                    "(charset $charset) without lossy conversion",
+            )
+        }
+    }
+
+    private fun utf8Hex(text: String): String = HEX_FORMAT.formatHex(text.toByteArray(Charsets.UTF_8))
 
     private fun endSnapshotActiveView(viewId: Long, expectedBeginSnapshot: Long? = null) {
         val view = DUCKLAKE_VIEW.`as`("view")
@@ -485,6 +566,8 @@ internal class JdbcDucklakeViewChanges(
 
     companion object {
         internal const val DEFAULT_ALTERED_VIEW_CHANGE_PAGE_SIZE: Int = JdbcDucklakeCatalog.CONFLICT_CHANGE_PAGE_SIZE
+        private val HEX_FORMAT: HexFormat = HexFormat.of()
+        private val MYSQL_CHARSET_TOKEN = Regex("^[a-z0-9_]+$")
     }
 }
 
