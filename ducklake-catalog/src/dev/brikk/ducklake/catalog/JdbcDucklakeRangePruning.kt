@@ -136,12 +136,12 @@ internal class JdbcDucklakeRangePruning(private val reads: JdbcDucklakeReadConte
         }
         val nanInvalidatesMax = DucklakeStatTypes.isFloatType(columnType) && containsNan != false
         val effectiveMax: String? = if (nanInvalidatesMax) null else rawMax
-        return isWithinBounds(
-            lowerBound,
-            upperBound,
-            parseStatValue(columnType, rawMin),
-            parseStatValue(columnType, effectiveMax),
-        )
+        val minStat = parseStatValue(columnType, rawMin)
+        val maxStat = parseStatValue(columnType, effectiveMax)
+        if (DucklakeStatTypes.isInvertedTimeTzPair(minStat, maxStat)) {
+            return true
+        }
+        return isWithinBounds(lowerBound, upperBound, minStat, maxStat)
     }
 
     private fun parseStatValue(columnType: String, value: String?): Comparable<*>? =

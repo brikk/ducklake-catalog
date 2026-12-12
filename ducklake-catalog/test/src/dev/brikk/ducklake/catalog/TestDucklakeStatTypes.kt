@@ -47,6 +47,188 @@ internal class TestDucklakeStatTypes {
     }
 
     @Test
+    fun timeTzOrderingMatchesDuckDbOffsetTieBreakAndShortSpellings() {
+        // Sol #3: equal normalized UTC clock breaks ties by reverse-ordered offset (dtime_tz_t::sort_key).
+        assertThat(DucklakeStatTypes.compareOrNull("13:00:00+01", "12:00:00+00", "timetz")).isNegative()
+        assertThat(DucklakeStatTypes.compareOrNull("12:00:00+00", "11:00:00-01", "timetz")).isNegative()
+        assertThat(DucklakeStatTypes.compareOrNull("13:00:00+01", "11:00:00-01", "timetz")).isNegative()
+        assertThat(DucklakeStatTypes.compareOrNull("12:00:00+00:00:01", "11:59:59+00", "timetz")).isNegative()
+        assertThat(DucklakeStatTypes.compareOrNull("13:05:11+00", "12:34:56-00:30:15", "timetz")).isNegative()
+        assertThat(DucklakeStatTypes.compareOrNull("24:00:00+01", "23:00:00+00", "timetz")).isNegative()
+        assertThat(DucklakeStatTypes.compareOrNull("00:00:00+02", "22:00:00+00", "timetz")).isNegative()
+        assertThat(DucklakeStatTypes.compareOrNull("01:00:00+03", "00:00:00+02", "timetz")).isNegative()
+        assertThat(DucklakeStatTypes.compareOrNull("24:00:00-02", "02:00:00+00", "timetz")).isPositive()
+        assertThat(DucklakeStatTypes.compareOrNull("00:00:00+15:59:59", "24:00:00-15:59:59", "timetz")).isNegative()
+
+        val seeded = DucklakeStatTypes.BoundsAccumulator("timetz").seed("12:00:00+00", "12:00:00+00")
+        seeded.merge("13:00:00+01", "13:00:00+01")
+        assertThat(seeded.min).isEqualTo("13:00:00+01")
+        assertThat(seeded.max).isEqualTo("12:00:00+00")
+        seeded.merge("11:00:00-01", "11:00:00-01")
+        assertThat(seeded.min).isEqualTo("13:00:00+01")
+        assertThat(seeded.max).isEqualTo("11:00:00-01")
+
+        // Neon #1.8: short valid zoned-time spellings with seconds and equivalent zero-offset forms.
+        for (utcSpelling in listOf(
+            "12:34:56Z", "12:34:56 Z", "12:34:56+00", "12:34:56-00",
+            "12:34:56+0000", "12:34:56+00:00", "12:34:56-00:00:00",
+            "12:34:56.000000Z", "12:34:56.000000000Z",
+        )) {
+            assertThat(DucklakeStatTypes.compareOrNull(utcSpelling, "12:34:56+00", "timetz"))
+                .describedAs(utcSpelling)
+                .isZero()
+        }
+        for (plusTwoSpelling in listOf(
+            "12:34:56+02", "12:34:56 +02", "12:34:56+0200", "12:34:56+02:00", "12:34:56+02:00:00",
+        )) {
+            assertThat(DucklakeStatTypes.compareOrNull(plusTwoSpelling, "12:34:56+02", "timetz"))
+                .describedAs(plusTwoSpelling)
+                .isZero()
+        }
+        assertThat(DucklakeStatTypes.compareOrNull("13:34:56+01", "12:34:56Z", "timetz")).isNegative()
+        assertThat(DucklakeStatTypes.compareOrNull("12:34:56Z", "11:34:56-01", "timetz")).isNegative()
+        assertThat(DucklakeStatTypes.compareOrNull("9:30:00Z", "09:30:00+00", "timetz")).isZero()
+        assertThat(DucklakeStatTypes.compareOrNull("24:00:00Z", "24:00:00+00", "timetz")).isZero()
+        assertThat(DucklakeStatTypes.parseTemporal("12:34:56Z")).isEqualByComparingTo("45296000000000")
+        assertThat(DucklakeStatTypes.parseTemporal("2024-01-01"))
+            .isEqualByComparingTo(BigDecimal(java.time.LocalDate.of(2024, 1, 1).toEpochDay()).multiply(BigDecimal("86400000000000")))
+
+        val shortBounds = DucklakeStatTypes.BoundsAccumulator("timetz")
+        shortBounds.merge("12:34:56Z", "12:34:56Z")
+        shortBounds.merge("13:34:56+01", "13:34:56+01")
+        assertThat(shortBounds.min).isEqualTo("13:34:56+01")
+        assertThat(shortBounds.max).isEqualTo("12:34:56Z")
+    }
+
+    @Test
+    fun timeTzUnknownsAndAmbiguousSpellingsFailOpen() {
+        // Native DuckDB rejects seconds-omitted zoned TIMETZ, out-of-range offsets, non-finite values, and invalid
+        // clocks; bare times depend on session timezone; non-zero sub-microsecond fractions disagree with DuckDB's
+        // microsecond truncation. All must return null (unknown) rather than prune unsoundly.
+        val unknowns = listOf(
+            "12:34Z", "12:34+02", "12:34+02:00", "12:34+0200", "24:00+00", "24:00Z",
+            "12:34:56", "12:34",
+            "12:34:56.1234565+00", "12:34:56.0000001+00", "24:00:00.0000005+00",
+            "00:00:00+16:00:00", "00:00:00-16:00:00", "12:00:00+18:00",
+            "12:00:00+02:60", "12:00:00+02:00:60", "12:34:56+023015", "12:34:56+0230:15",
+            "12:34:56z", "12:34:56UTC",
+            "24:00:00.000001+00", "24:01:00+00", "25:00:00+00", "12:34:56.+00",
+            "infinity", "-infinity", "+infinity", "epoch",
+            "2024-01-01 12:00:00+02", "Z", "+02",
+        )
+        for (text in unknowns) {
+            assertThat(DucklakeStatTypes.parseStat("timetz", text)).describedAs("timetz $text").isNull()
+            assertThat(DucklakeStatTypes.compareOrNull(text, "12:00:00+00", "timetz")).describedAs("timetz $text").isNull()
+        }
+        val acc = DucklakeStatTypes.BoundsAccumulator("timetz")
+        acc.merge("12:00:00+00", "12:00:00+00")
+        acc.merge("12:34Z", "12:34+02")
+        assertThat(acc.min).isNull()
+        assertThat(acc.max).isNull()
+        // Negative control: numericStatsSwapped remains restricted to numeric types.
+        assertThat(DucklakeStatTypes.numericStatsSwapped("timetz", "11:00:00-01", "13:00:00+01")).isFalse()
+    }
+
+    @Test
+    fun invertedTimeTzPairPermanentlyInvalidatesBothBounds() {
+        // Inverted pair first, then valid singleton: must NOT collapse to [12:00:00+00, 12:00:00+00].
+        val invFirst = DucklakeStatTypes.BoundsAccumulator("timetz")
+        invFirst.merge("11:00:00-01", "13:00:00+01")
+        assertThat(invFirst.min).isNull()
+        assertThat(invFirst.max).isNull()
+        invFirst.merge("12:00:00+00", "12:00:00+00")
+        invFirst.merge("00:00:00+00", "23:00:00+00")
+        assertThat(invFirst.min).isNull()
+        assertThat(invFirst.max).isNull()
+
+        // Valid singleton first, then inverted pair, then another valid file.
+        val validFirst = DucklakeStatTypes.BoundsAccumulator("timetz")
+        validFirst.merge("12:00:00+00", "12:00:00+00")
+        validFirst.merge("11:00:00-01", "13:00:00+01")
+        validFirst.merge("00:00:00+00", "23:00:00+00")
+        assertThat(validFirst.min).isNull()
+        assertThat(validFirst.max).isNull()
+
+        // Seeded from an existing inverted global row, then merged with a valid singleton.
+        val seeded = DucklakeStatTypes.BoundsAccumulator("timetz").seed("11:00:00-01", "13:00:00+01")
+        seeded.merge("12:00:00+00", "12:00:00+00")
+        assertThat(seeded.min).isNull()
+        assertThat(seeded.max).isNull()
+
+        // AggregatedColumnStats.mergeExisting with an inverted existing global record.
+        val existing = dev.brikk.ducklake.catalog.schema.tables.records.DucklakeTableColumnStatsRecord().apply {
+            minValue = "11:00:00-01"
+            maxValue = "13:00:00+01"
+            containsNull = false
+            containsNan = null
+        }
+        val aggAfterFile = AggregatedColumnStats("timetz")
+        aggAfterFile.merge(DucklakeFileColumnStats(1L, 8L, 1L, 0L, "12:00:00+00", "12:00:00+00", false), 1L)
+        aggAfterFile.mergeExisting(existing)
+        assertThat(aggAfterFile.minValue).isNull()
+        assertThat(aggAfterFile.maxValue).isNull()
+        assertThat(aggAfterFile.canPublish).isFalse()
+
+        val aggBeforeFile = AggregatedColumnStats("timetz")
+        aggBeforeFile.mergeExisting(existing)
+        aggBeforeFile.merge(DucklakeFileColumnStats(1L, 8L, 1L, 0L, "12:00:00+00", "12:00:00+00", false), 1L)
+        assertThat(aggBeforeFile.minValue).isNull()
+        assertThat(aggBeforeFile.maxValue).isNull()
+        assertThat(aggBeforeFile.canPublish).isFalse()
+    }
+
+    @Test
+    fun timeTzPairwiseOrderMatchesNativeDuckDb() {
+        val values = listOf(
+            "00:00:00+15:59:59",
+            "01:00:00+03",
+            "00:00:00+02",
+            "09:30:00Z",
+            "9:30:00+00",
+            "13:00:00+01",
+            "12:00:00+00",
+            "12:00:00Z",
+            "12:00:00-00:00:00",
+            "11:00:00-01",
+            "12:00:00+00:00:01",
+            "11:59:59+00",
+            "12:34:56.123456+05:30:15",
+            "12:34:56.123456000+05:30:15",
+            "12:34:56-00:30:15",
+            "13:05:11+00",
+            "24:00:00+01",
+            "23:00:00+00",
+            "24:00:00Z",
+            "24:00:00-15:59:59",
+        )
+        java.sql.DriverManager.getConnection("jdbc:duckdb:").use { conn ->
+            for (left in values) {
+                for (right in values) {
+                    val nativeCmp = nativeTimeTzCompare(conn, left, right)
+                    val actualCmp = DucklakeStatTypes.compareOrNull(left, right, "timetz")
+                    assertThat(actualCmp).describedAs("$left vs $right").isNotNull()
+                    assertThat(Integer.signum(actualCmp!!)).describedAs("$left vs $right").isEqualTo(nativeCmp)
+                }
+            }
+        }
+    }
+
+    private fun nativeTimeTzCompare(conn: java.sql.Connection, left: String, right: String): Int =
+        conn.prepareStatement(
+            "SELECT CASE WHEN CAST(? AS TIMETZ) < CAST(? AS TIMETZ) THEN -1 " +
+                "WHEN CAST(? AS TIMETZ) > CAST(? AS TIMETZ) THEN 1 ELSE 0 END",
+        ).use { ps ->
+            ps.setString(1, left)
+            ps.setString(2, right)
+            ps.setString(3, left)
+            ps.setString(4, right)
+            ps.executeQuery().use { rs ->
+                rs.next()
+                rs.getInt(1)
+            }
+        }
+
+    @Test
     fun endOfDayStatisticsHaveTheirOwnKeyAndMalformedClocksFailOpen() {
         assertThat(DucklakeStatTypes.parseTemporal("24:00:00")).isEqualByComparingTo("86400000000000")
         assertThat(DucklakeStatTypes.compareOrNull("24:00:00.000000000", "24:00", "time_ns")).isZero()
