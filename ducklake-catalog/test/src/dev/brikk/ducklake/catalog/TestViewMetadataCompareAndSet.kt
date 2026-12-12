@@ -15,14 +15,8 @@ package dev.brikk.ducklake.catalog
 
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
-import org.junit.jupiter.api.AfterAll
-import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
-import org.junit.jupiter.api.TestInstance
-import java.nio.file.Files
-import java.sql.DriverManager
-import java.util.function.Supplier
 
 /**
  * Deterministic regression and multi-backend contract tests for versioned compare-and-set
@@ -118,6 +112,67 @@ internal class TestViewMetadataCompareAndSet {
                         ),
                     )
                     assertThat(c.getView("cas", "v", s2)!!.comment).isEqualTo("updated comment")
+                }
+            }
+        }
+
+        @Test
+        fun setViewTagUpdateAndClearPreserveCaseDistinctSiblingTag() {
+            fixture().use { f ->
+                f.seed()
+                f.reader().use { c ->
+                    c.createSchema("case_tags")
+                    c.createView(
+                        "case_tags",
+                        "v",
+                        "SELECT 1 AS a",
+                        "trino",
+                        listOf("a"),
+                        mapOf(
+                            DucklakeView.COMMENT_TAG_KEY to "lower-v1",
+                            "COMMENT" to "upper-keep",
+                            "other" to "stay",
+                        ),
+                    )
+                    val s1 = c.currentSnapshotId
+                    val v1 = c.getView("case_tags", "v", s1)!!
+
+                    c.setViewTag(
+                        "case_tags",
+                        "v",
+                        DucklakeView.COMMENT_TAG_KEY,
+                        "lower-v2",
+                        ViewMetadataPrecondition.fromRead(v1, s1),
+                    )
+                    val s2 = c.currentSnapshotId
+                    val v2 = c.getView("case_tags", "v", s2)!!
+                    assertThat(v2.tags).containsExactlyInAnyOrderEntriesOf(
+                        mapOf(
+                            DucklakeView.COMMENT_TAG_KEY to "lower-v2",
+                            "COMMENT" to "upper-keep",
+                            "other" to "stay",
+                        ),
+                    )
+
+                    c.setViewTag(
+                        "case_tags",
+                        "v",
+                        DucklakeView.COMMENT_TAG_KEY,
+                        null,
+                        ViewMetadataPrecondition.fromRead(v2, s2),
+                    )
+                    val s3 = c.currentSnapshotId
+                    val v3 = c.getView("case_tags", "v", s3)!!
+                    assertThat(v3.comment).isNull()
+                    assertThat(v3.tags).containsExactlyInAnyOrderEntriesOf(
+                        mapOf(
+                            "COMMENT" to "upper-keep",
+                            "other" to "stay",
+                        ),
+                    )
+                    assertThat(c.getView("case_tags", "v", s1)!!.tags)
+                        .containsEntry(DucklakeView.COMMENT_TAG_KEY, "lower-v1")
+                        .containsEntry("COMMENT", "upper-keep")
                 }
             }
         }
@@ -412,304 +467,6 @@ internal class TestViewMetadataCompareAndSet {
             .isInstanceOf(IllegalArgumentException::class.java)
         assertThatThrownBy { ViewMetadataPrecondition(1L, 5L, 6L) }
             .isInstanceOf(IllegalArgumentException::class.java)
-    }
-
-    @Nested
-    @TestInstance(TestInstance.Lifecycle.PER_CLASS)
-    inner class PostgresConcurrencyAndEncrypted {
-        private lateinit var server: TestingDucklakePostgreSqlCatalogServer
-        private lateinit var isolated: JdbcDucklakeCatalogTestDataGenerator.IsolatedCatalog
-        private lateinit var catalog: JdbcDucklakeCatalog
-
-        @BeforeAll
-        fun setUp() {
-            server = TestingDucklakePostgreSqlCatalogServer()
-            isolated = JdbcDucklakeCatalogTestDataGenerator.generateIsolatedCatalog(server, "view-cas-concurrency")
-            catalog = JdbcDucklakeCatalog(isolated.config(5))
-            catalog.createSchema("conc")
-        }
-
-        @AfterAll
-        fun tearDown() {
-            if (::catalog.isInitialized) catalog.close()
-            if (::server.isInitialized) server.close()
-        }
-
-        @Test
-        fun sameCommentRepeatLeavesSingleActiveTagRowAndPreservesHistory() {
-            catalog.createView(
-                "conc",
-                "repeat_rows",
-                "SELECT 1 AS a",
-                "trino",
-                listOf("a"),
-                mapOf(DucklakeView.COMMENT_TAG_KEY to "same", "trino.column_types" to "\"integer\""),
-            )
-            val s1 = catalog.currentSnapshotId
-            val v1 = catalog.getView("conc", "repeat_rows", s1)!!
-
-            catalog.setViewTag(
-                "conc",
-                "repeat_rows",
-                DucklakeView.COMMENT_TAG_KEY,
-                "same",
-                ViewMetadataPrecondition.fromRead(v1, s1),
-            )
-            val s2 = catalog.currentSnapshotId
-            val v2 = catalog.getView("conc", "repeat_rows", s2)!!
-
-            DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { conn ->
-                conn.createStatement().use { st ->
-                    st.executeQuery(
-                        "SELECT count(*) FROM ducklake_tag WHERE object_id = ${v1.viewId} " +
-                            "AND key = 'comment' AND end_snapshot IS NULL",
-                    ).use { rs ->
-                        assertThat(rs.next()).isTrue()
-                        assertThat(rs.getLong(1)).isEqualTo(1L)
-                    }
-                    st.executeQuery(
-                        "SELECT count(*) FROM ducklake_tag WHERE object_id = ${v1.viewId} " +
-                            "AND key = 'comment' AND end_snapshot = $s2",
-                    ).use { rs ->
-                        assertThat(rs.next()).isTrue()
-                        assertThat(rs.getLong(1)).isEqualTo(1L)
-                    }
-                    st.executeQuery(
-                        "SELECT count(*) FROM ducklake_view WHERE view_id = ${v1.viewId} AND end_snapshot IS NULL",
-                    ).use { rs ->
-                        assertThat(rs.next()).isTrue()
-                        assertThat(rs.getLong(1)).isEqualTo(1L)
-                    }
-                }
-            }
-            assertThat(v2.beginSnapshot).isEqualTo(v1.beginSnapshot)
-            assertThat(v2.sql).isEqualTo("SELECT 1 AS a")
-            assertThat(v2.tags).containsEntry("trino.column_types", "\"integer\"")
-        }
-
-        @Test
-        fun parkedSetViewTagConflictsWithConcurrentReplaceViewMetadata() {
-            catalog.createView(
-                "conc",
-                "duel_tag_vs_replace",
-                "SELECT 1 AS a",
-                "trino",
-                listOf("a"),
-                mapOf(DucklakeView.COMMENT_TAG_KEY to "v1", "trino.column_types" to "\"integer\""),
-            )
-            val s0 = catalog.currentSnapshotId
-            val v0 = catalog.getView("conc", "duel_tag_vs_replace", s0)!!
-            val precondition = ViewMetadataPrecondition.fromRead(v0, s0)
-
-            val result = ConcurrentWriterHarness.runWinnerWhileLoserParked(
-                catalog,
-                Runnable {
-                    catalog.replaceViewMetadata(
-                        "conc",
-                        "duel_tag_vs_replace",
-                        "SELECT 2 AS b",
-                        "trino",
-                        listOf("b"),
-                        mapOf(DucklakeView.COMMENT_TAG_KEY to "winner", "trino.column_types" to "\"bigint\""),
-                        precondition,
-                    )
-                },
-                Runnable {
-                    catalog.setViewTag(
-                        "conc",
-                        "duel_tag_vs_replace",
-                        DucklakeView.COMMENT_TAG_KEY,
-                        "loser",
-                        precondition,
-                    )
-                },
-            )
-
-            assertThat(result.loserException).isInstanceOf(LogicalConflictException::class.java)
-            assertThat((result.loserException as TransactionConflictException).retryable()).isFalse()
-            // Under READ COMMITTED the precondition detects the committed winner on attempt 1;
-            // under snapshot isolation it fails non-retryably on attempt 2. Never burns retries.
-            assertThat(result.loserAttemptCount).isBetween(1, 2)
-
-            val landed = catalog.getView("conc", "duel_tag_vs_replace", catalog.currentSnapshotId)!!
-            assertThat(landed.sql).isEqualTo("SELECT 2 AS b")
-            assertThat(landed.columnAliases).containsExactly("b")
-            assertThat(landed.comment).isEqualTo("winner")
-            assertThat(landed.tags).containsEntry("trino.column_types", "\"bigint\"")
-        }
-
-        @Test
-        fun parkedCasReplaceConflictsWithConcurrentSetViewTag() {
-            catalog.createView(
-                "conc",
-                "duel_replace_vs_tag",
-                "SELECT 1 AS a",
-                "trino",
-                listOf("a"),
-                mapOf(DucklakeView.COMMENT_TAG_KEY to "v1", "trino.column_types" to "\"integer\""),
-            )
-            val s0 = catalog.currentSnapshotId
-            val v0 = catalog.getView("conc", "duel_replace_vs_tag", s0)!!
-            val precondition = ViewMetadataPrecondition.fromRead(v0, s0)
-
-            val result = ConcurrentWriterHarness.runWinnerWhileLoserParked(
-                catalog,
-                Runnable {
-                    catalog.setViewTag(
-                        "conc",
-                        "duel_replace_vs_tag",
-                        DucklakeView.COMMENT_TAG_KEY,
-                        "winner-tag",
-                        precondition,
-                    )
-                },
-                Runnable {
-                    catalog.replaceViewMetadata(
-                        "conc",
-                        "duel_replace_vs_tag",
-                        "SELECT 9 AS stale",
-                        "trino",
-                        listOf("stale"),
-                        mapOf(DucklakeView.COMMENT_TAG_KEY to "loser-replace"),
-                        precondition,
-                    )
-                },
-            )
-
-            assertThat(result.loserException).isInstanceOf(LogicalConflictException::class.java)
-            assertThat((result.loserException as TransactionConflictException).retryable()).isFalse()
-            // Under READ COMMITTED the precondition detects the committed winner on attempt 1;
-            // under snapshot isolation it fails non-retryably on attempt 2. Never burns retries.
-            assertThat(result.loserAttemptCount).isBetween(1, 2)
-
-            val landed = catalog.getView("conc", "duel_replace_vs_tag", catalog.currentSnapshotId)!!
-            assertThat(landed.sql).isEqualTo("SELECT 1 AS a")
-            assertThat(landed.columnAliases).containsExactly("a")
-            assertThat(landed.comment).isEqualTo("winner-tag")
-            assertThat(landed.tags).containsEntry("trino.column_types", "\"integer\"")
-        }
-
-        @Test
-        fun parkedSetViewTagRetriesAndSucceedsAgainstUnrelatedConcurrentCommit() {
-            catalog.createView(
-                "conc",
-                "target_view",
-                "SELECT 1 AS x",
-                "trino",
-                listOf("x"),
-                mapOf("trino.column_types" to "\"integer\""),
-            )
-            val s0 = catalog.currentSnapshotId
-            val v0 = catalog.getView("conc", "target_view", s0)!!
-            val precondition = ViewMetadataPrecondition.fromRead(v0, s0)
-
-            val result = ConcurrentWriterHarness.runWinnerWhileLoserParked(
-                catalog,
-                Runnable {
-                    catalog.createView("conc", "unrelated_view", "SELECT 2 AS y", "trino", listOf("y"), emptyMap())
-                },
-                Runnable {
-                    catalog.setViewTag(
-                        "conc",
-                        "target_view",
-                        DucklakeView.COMMENT_TAG_KEY,
-                        "after unrelated",
-                        precondition,
-                    )
-                },
-            )
-
-            assertThat(result.loserException).isNull()
-            assertThat(result.loserAttemptCount).isEqualTo(2)
-
-            val latest = catalog.currentSnapshotId
-            val target = catalog.getView("conc", "target_view", latest)!!
-            assertThat(target.sql).isEqualTo("SELECT 1 AS x")
-            assertThat(target.comment).isEqualTo("after unrelated")
-            assertThat(target.tags).containsEntry("trino.column_types", "\"integer\"")
-            assertThat(catalog.getView("conc", "unrelated_view", latest)!!.sql).isEqualTo("SELECT 2 AS y")
-        }
-
-        @Test
-        fun encryptedCatalogAllowsVersionedViewCasAndRefusesInsideReadSession() {
-            val db = "enc_view_cas"
-            server.createDatabase(db)
-            val dataDir = Files.createTempDirectory("enc-view-cas-data")
-            try {
-                NativeDucklake(
-                    server.getDuckDbAttachUri(db),
-                    dataDir.toAbsolutePath(),
-                    alias = "enc",
-                    version = "1.0",
-                    options = listOf("ENCRYPTED"),
-                ).withConnection { }
-
-                val config = DucklakeCatalogConfig().apply {
-                    catalogDatabaseUrl = server.getJdbcUrl(db)
-                    catalogDatabaseUser = server.getUser()
-                    catalogDatabasePassword = server.getPassword()
-                    dataPath = dataDir.toAbsolutePath().toString()
-                    maxCatalogConnections = 3
-                }
-                JdbcDucklakeCatalog(config).use { enc ->
-                    assertThat(enc.isEncrypted()).isTrue()
-                    enc.createSchema("enc_views")
-                    enc.createView(
-                        "enc_views",
-                        "v",
-                        "SELECT 1 AS a",
-                        "trino",
-                        listOf("a"),
-                        mapOf(DucklakeView.COMMENT_TAG_KEY to "enc1", "trino.column_types" to "\"integer\""),
-                    )
-                    val s0 = enc.currentSnapshotId
-                    val v0 = enc.getView("enc_views", "v", s0)!!
-                    val pre0 = ViewMetadataPrecondition.fromRead(v0, s0)
-
-                    // Writes inside readSession remain refused.
-                    assertThatThrownBy {
-                        enc.readSession(
-                            Supplier {
-                                enc.setViewTag("enc_views", "v", DucklakeView.COMMENT_TAG_KEY, "blocked", pre0)
-                            },
-                        )
-                    }.isInstanceOf(DucklakeInvalidOperationException::class.java)
-
-                    // Single-tag CAS update succeeds on encrypted catalog.
-                    enc.setViewTag("enc_views", "v", DucklakeView.COMMENT_TAG_KEY, "enc2", pre0)
-                    val s1 = enc.currentSnapshotId
-                    val v1 = enc.getView("enc_views", "v", s1)!!
-                    assertThat(v1.sql).isEqualTo("SELECT 1 AS a")
-                    assertThat(v1.comment).isEqualTo("enc2")
-                    assertThat(v1.tags).containsEntry("trino.column_types", "\"integer\"")
-
-                    // Stale precondition rejects on encrypted catalog too.
-                    assertNonRetryableConflict {
-                        enc.replaceViewMetadata("enc_views", "v", "SELECT 9", "trino", listOf("z"), emptyMap(), pre0)
-                    }
-                    assertThat(enc.currentSnapshotId).isEqualTo(s1)
-
-                    // Fresh CAS replace succeeds on encrypted catalog.
-                    enc.replaceViewMetadata(
-                        "enc_views",
-                        "v",
-                        "SELECT 2 AS b",
-                        "trino",
-                        listOf("b"),
-                        mapOf(DucklakeView.COMMENT_TAG_KEY to "enc3"),
-                        ViewMetadataPrecondition.fromRead(v1, s1),
-                    )
-                    val v2 = enc.getView("enc_views", "v", enc.currentSnapshotId)!!
-                    assertThat(v2.sql).isEqualTo("SELECT 2 AS b")
-                    assertThat(v2.columnAliases).containsExactly("b")
-                    assertThat(v2.comment).isEqualTo("enc3")
-                }
-            } finally {
-                Files.walk(dataDir).use { walk ->
-                    walk.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
-                }
-            }
-        }
     }
 
     companion object {

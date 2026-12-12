@@ -14,6 +14,7 @@
 package dev.brikk.ducklake.catalog
 
 import dev.brikk.ducklake.catalog.SnapshotRange.activeAt
+import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SNAPSHOT_CHANGES
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_TAG
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_VIEW
 import dev.brikk.ducklake.catalog.schema.tables.DucklakeTagTable
@@ -134,7 +135,7 @@ internal class JdbcDucklakeViewReads(private val ctx: DSLContext, private val me
 internal class JdbcDucklakeViewChanges(
     private val tx: DucklakeWriteTransaction,
     private val metadata: MetadataQuery,
-    private val checkConflictMatrix: (List<WriteChange>, Long, Long) -> Unit = { _, _, _ -> },
+    private val alteredViewChangePageSize: Int = DEFAULT_ALTERED_VIEW_CHANGE_PAGE_SIZE,
 ) {
 
     fun createView(schemaName: String, viewName: String, definition: ViewDefinition, tags: Map<String, String?>) {
@@ -261,19 +262,15 @@ internal class JdbcDucklakeViewChanges(
             hasTagChangeAfterReadSnapshot(view.viewId, precondition.readSnapshotId) ->
                 "view_id=${view.viewId} read snapshot ${precondition.readSnapshotId}, " +
                     "but a view tag changed after read snapshot ${precondition.readSnapshotId}"
+            hasAlteredViewChangeAfterReadSnapshot(view.viewId, precondition.readSnapshotId, tx.getCurrentSnapshotId()) ->
+                "view_id=${view.viewId} read snapshot ${precondition.readSnapshotId}, " +
+                    "but an intervening commit recorded altered_view:${view.viewId}"
             else -> null
         }
         if (mismatch != null) {
             throw LogicalConflictException(
                 "Transaction conflict - attempting to alter view $schemaName.$viewName ($mismatch). " +
                     "This conflict is not retried.",
-            )
-        }
-        if (tx.getCurrentSnapshotId() > precondition.readSnapshotId) {
-            checkConflictMatrix(
-                listOf(WriteChange.AlteredView(view.viewId)),
-                precondition.readSnapshotId,
-                tx.getCurrentSnapshotId(),
             )
         }
     }
@@ -289,6 +286,48 @@ internal class JdbcDucklakeViewChanges(
                         .or(tag.END_SNAPSHOT.gt(readSnapshotId)),
                 ),
         )
+    }
+
+    /**
+     * Scans `ducklake_snapshot_changes` in `(fromSnapshotExclusive, toSnapshotInclusive]` using
+     * SQL-filtered, keyset-paged batches for `altered_view:<viewId>` entries. Avoids loading
+     * unrelated intervening commits into coordinator memory while still catching already-absent
+     * tag clear markers and expired-tag conflict history.
+     */
+    private fun hasAlteredViewChangeAfterReadSnapshot(
+        viewId: Long,
+        fromSnapshotExclusive: Long,
+        toSnapshotInclusive: Long,
+    ): Boolean {
+        val snapchg = DUCKLAKE_SNAPSHOT_CHANGES.`as`("snapchg")
+        val targetPattern = "%altered_view:$viewId%"
+        var afterSnapshotId = fromSnapshotExclusive
+        var found = false
+        var hasMore = afterSnapshotId < toSnapshotInclusive
+        while (!found && hasMore) {
+            val page = tx.dsl().select(snapchg.SNAPSHOT_ID, snapchg.CHANGES_MADE)
+                .from(snapchg)
+                .where(snapchg.SNAPSHOT_ID.gt(afterSnapshotId))
+                .and(snapchg.SNAPSHOT_ID.le(toSnapshotInclusive))
+                .and(DSL.lower(snapchg.CHANGES_MADE).like(targetPattern))
+                .orderBy(snapchg.SNAPSHOT_ID)
+                .limit(alteredViewChangePageSize)
+                .fetch()
+            found = page.any { row -> viewId in InterveningChanges.parse(row.get(snapchg.CHANGES_MADE)).alteredViews }
+            if (found || page.size < alteredViewChangePageSize) {
+                hasMore = false
+            } else {
+                val lastSnapshotId = page.last().get(snapchg.SNAPSHOT_ID)
+                if (lastSnapshotId == null || lastSnapshotId <= afterSnapshotId) {
+                    throw DucklakeCatalogCorruptionException(
+                        "Invalid snapshot_id cursor in ducklake_snapshot_changes: $lastSnapshotId",
+                    )
+                }
+                afterSnapshotId = lastSnapshotId
+                hasMore = afterSnapshotId < toSnapshotInclusive
+            }
+        }
+        return found
     }
 
     private fun resolveActiveViewRow(schemaId: Long, viewName: String): ActiveViewRow {
@@ -386,12 +425,14 @@ internal class JdbcDucklakeViewChanges(
     private fun endSnapshotActiveViewTag(viewId: Long, tagKey: String) {
         val tag = DUCKLAKE_TAG.`as`("tag")
         val keyField = DSL.field(DSL.quotedName("tag", "key"), String::class.java)
+        val exactKey = Spec11SqlBackend.bytes(tx.dsl(), keyField)
+            .eq(Spec11SqlBackend.bytes(tx.dsl(), DSL.`val`(tagKey)))
         metadata.execute(
             tx.dsl(),
             tx.dsl().update(tag)
                 .set(tag.END_SNAPSHOT, tx.getNewSnapshotId())
                 .where(tag.OBJECT_ID.eq(viewId))
-                .and(keyField.eq(tagKey))
+                .and(exactKey)
                 .and(tag.END_SNAPSHOT.isNull),
         )
     }
@@ -438,6 +479,10 @@ internal class JdbcDucklakeViewChanges(
                 "Cannot $operation view $viewName: its ducklake_view.column_aliases is not a spec quoted list " +
                     "(written by a non-conformant writer; drop and recreate it instead): $rawColumnAliases",
             )
+    }
+
+    companion object {
+        internal const val DEFAULT_ALTERED_VIEW_CHANGE_PAGE_SIZE: Int = 64
     }
 }
 
