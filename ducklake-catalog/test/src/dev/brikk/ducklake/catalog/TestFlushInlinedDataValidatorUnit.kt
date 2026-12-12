@@ -602,75 +602,77 @@ internal class TestFlushInlinedDataValidatorUnit {
                 .hasMessageContaining("non-canonical paths")
         }
 
-    private class RecordingMetadataQuery : MetadataQuery {
-        private val delegate = DirectMetadataQuery()
-        val sql = mutableListOf<String>()
-        var maxRowsReturned: Int = 0
+    companion object {
+        internal class RecordingMetadataQuery : MetadataQuery {
+            private val delegate = DirectMetadataQuery()
+            val sql = mutableListOf<String>()
+            var maxRowsReturned: Int = 0
 
-        fun reset() {
-            sql.clear()
-            maxRowsReturned = 0
+            fun reset() {
+                sql.clear()
+                maxRowsReturned = 0
+            }
+
+            override fun <R : Record> fetchOne(dsl: DSLContext, query: ResultQuery<R>): R? {
+                sql += dsl.renderInlined(query).lowercase()
+                val row = delegate.fetchOne(dsl, query)
+                if (row != null) maxRowsReturned = maxOf(maxRowsReturned, 1)
+                return row
+            }
+
+            override fun <R : Record> fetch(dsl: DSLContext, query: ResultQuery<R>): List<R> {
+                sql += dsl.renderInlined(query).lowercase()
+                return delegate.fetch(dsl, query).also { maxRowsReturned = maxOf(maxRowsReturned, it.size) }
+            }
+
+            override fun <T> fetch(dsl: DSLContext, query: ResultQuery<*>, mapper: RecordMapper<in Record, T>): List<T> {
+                sql += dsl.renderInlined(query).lowercase()
+                return delegate.fetch(dsl, query, mapper).also { maxRowsReturned = maxOf(maxRowsReturned, it.size) }
+            }
+
+            override fun execute(dsl: DSLContext, mutation: org.jooq.Query): Int = delegate.execute(dsl, mutation)
         }
 
-        override fun <R : Record> fetchOne(dsl: DSLContext, query: ResultQuery<R>): R? {
-            sql += dsl.renderInlined(query).lowercase()
-            val row = delegate.fetchOne(dsl, query)
-            if (row != null) maxRowsReturned = maxOf(maxRowsReturned, 1)
-            return row
-        }
-
-        override fun <R : Record> fetch(dsl: DSLContext, query: ResultQuery<R>): List<R> {
-            sql += dsl.renderInlined(query).lowercase()
-            return delegate.fetch(dsl, query).also { maxRowsReturned = maxOf(maxRowsReturned, it.size) }
-        }
-
-        override fun <T> fetch(dsl: DSLContext, query: ResultQuery<*>, mapper: RecordMapper<in Record, T>): List<T> {
-            sql += dsl.renderInlined(query).lowercase()
-            return delegate.fetch(dsl, query, mapper).also { maxRowsReturned = maxOf(maxRowsReturned, it.size) }
-        }
-
-        override fun execute(dsl: DSLContext, mutation: org.jooq.Query): Int = delegate.execute(dsl, mutation)
-    }
-
-    private fun database(block: (DSLContext, JdbcDucklakeReadContext, RecordingMetadataQuery) -> Unit) {
-        DriverManager.getConnection("jdbc:duckdb:").use { connection ->
-            val ctx = DSL.using(connection, SQLDialect.DUCKDB, Settings().withRenderSchema(false))
-            ctx.execute("CREATE TABLE ducklake_metadata (key VARCHAR, value VARCHAR, scope VARCHAR)")
-            ctx.execute("INSERT INTO ducklake_metadata VALUES ('version', '1.0', NULL), ('data_path', '/data/lake', NULL)")
-            ctx.execute("CREATE TABLE ducklake_snapshot (snapshot_id BIGINT)")
-            ctx.execute("INSERT INTO ducklake_snapshot VALUES (0), (1), (2)")
-            ctx.execute(
-                "CREATE TABLE ducklake_schema " +
-                    "(schema_id BIGINT, begin_snapshot BIGINT, path VARCHAR, path_is_relative BOOLEAN)",
-            )
-            ctx.execute("INSERT INTO ducklake_schema VALUES (1, 0, 'main/', true)")
-            ctx.execute(
-                "CREATE TABLE ducklake_table " +
-                    "(table_id BIGINT, schema_id BIGINT, begin_snapshot BIGINT, path VARCHAR, path_is_relative BOOLEAN)",
-            )
-            ctx.execute("INSERT INTO ducklake_table VALUES (1, 1, 0, 't/', true)")
-            ctx.execute(
-                "CREATE TABLE ducklake_inlined_data_tables (table_id BIGINT, table_name VARCHAR, schema_version BIGINT)",
-            )
-            ctx.execute(
-                "CREATE TABLE ducklake_data_file " +
-                    "(data_file_id BIGINT, table_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, " +
-                    "record_count BIGINT, path VARCHAR, path_is_relative BOOLEAN)",
-            )
-            ctx.execute(
-                "CREATE TABLE ducklake_delete_file " +
-                    "(delete_file_id BIGINT, table_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, " +
-                    "data_file_id BIGINT, partial_max BIGINT, delete_count BIGINT, path VARCHAR, path_is_relative BOOLEAN)",
-            )
-            ctx.execute(
-                "CREATE TABLE ducklake_files_scheduled_for_deletion " +
-                    "(data_file_id BIGINT, path VARCHAR, path_is_relative BOOLEAN)",
-            )
-            val recording = RecordingMetadataQuery()
-            val reads = JdbcDucklakeReadContext(
-                SQLDialect.DUCKDB, recording, ctx, DucklakeFormatAdmission("jdbc:duckdb:", null, false), null,
-            ) { true }
-            block(ctx, reads, recording)
+        internal fun database(block: (DSLContext, JdbcDucklakeReadContext, RecordingMetadataQuery) -> Unit) {
+            DriverManager.getConnection("jdbc:duckdb:").use { connection ->
+                val ctx = DSL.using(connection, SQLDialect.DUCKDB, Settings().withRenderSchema(false))
+                ctx.execute("CREATE TABLE ducklake_metadata (key VARCHAR, value VARCHAR, scope VARCHAR)")
+                ctx.execute("INSERT INTO ducklake_metadata VALUES ('version', '1.0', NULL), ('data_path', '/data/lake', NULL)")
+                ctx.execute("CREATE TABLE ducklake_snapshot (snapshot_id BIGINT)")
+                ctx.execute("INSERT INTO ducklake_snapshot VALUES (0), (1), (2)")
+                ctx.execute(
+                    "CREATE TABLE ducklake_schema " +
+                        "(schema_id BIGINT, begin_snapshot BIGINT, path VARCHAR, path_is_relative BOOLEAN)",
+                )
+                ctx.execute("INSERT INTO ducklake_schema VALUES (1, 0, 'main/', true)")
+                ctx.execute(
+                    "CREATE TABLE ducklake_table " +
+                        "(table_id BIGINT, schema_id BIGINT, begin_snapshot BIGINT, path VARCHAR, path_is_relative BOOLEAN)",
+                )
+                ctx.execute("INSERT INTO ducklake_table VALUES (1, 1, 0, 't/', true)")
+                ctx.execute(
+                    "CREATE TABLE ducklake_inlined_data_tables (table_id BIGINT, table_name VARCHAR, schema_version BIGINT)",
+                )
+                ctx.execute(
+                    "CREATE TABLE ducklake_data_file " +
+                        "(data_file_id BIGINT, table_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, " +
+                        "record_count BIGINT, path VARCHAR, path_is_relative BOOLEAN)",
+                )
+                ctx.execute(
+                    "CREATE TABLE ducklake_delete_file " +
+                        "(delete_file_id BIGINT, table_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, " +
+                        "data_file_id BIGINT, partial_max BIGINT, delete_count BIGINT, path VARCHAR, path_is_relative BOOLEAN)",
+                )
+                ctx.execute(
+                    "CREATE TABLE ducklake_files_scheduled_for_deletion " +
+                        "(data_file_id BIGINT, path VARCHAR, path_is_relative BOOLEAN)",
+                )
+                val recording = RecordingMetadataQuery()
+                val reads = JdbcDucklakeReadContext(
+                    SQLDialect.DUCKDB, recording, ctx, DucklakeFormatAdmission("jdbc:duckdb:", null, false), null,
+                ) { true }
+                block(ctx, reads, recording)
+            }
         }
     }
 }

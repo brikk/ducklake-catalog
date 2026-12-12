@@ -443,6 +443,74 @@ internal class TestFlushInlinedDataValidation {
                 }
             }
 
+        @Test
+        fun multiSchemaRepeatedInlineUpdatesEvolutionAndInsertFlushesOneFilePerPhysicalTable() =
+            withDir("flush-multi-upd-ev-") { root ->
+                fixture().use { f ->
+                    f.native("CREATE TABLE lake.t_upd_ev(id INTEGER, v VARCHAR)")
+                    f.native("INSERT INTO lake.t_upd_ev VALUES (1, 'a'), (2, 'x')")
+                    val s1 = snap(f)
+                    f.native("UPDATE lake.t_upd_ev SET v = 'b' WHERE id = 1")
+                    val s2 = snap(f)
+                    f.native("UPDATE lake.t_upd_ev SET v = 'c' WHERE id = 1")
+                    val s3 = snap(f)
+                    f.native("ALTER TABLE lake.t_upd_ev ADD COLUMN extra INTEGER")
+                    f.native("INSERT INTO lake.t_upd_ev VALUES (3, 'y', 100)")
+                    val s4 = snap(f)
+                    val tableId = f.reader().use { it.getTable("main", "t_upd_ev", s4)!!.tableId }
+
+                    val plans = captureAll(f, "t_upd_ev")
+                    assertThat(plans).hasSize(2)
+                    assertThat(plans[0].rows).hasSize(4)
+                    assertThat(plans[0].rows.minOf { it.rowId }).isEqualTo(0L)
+                    assertThat(plans[1].rows).hasSize(1)
+                    assertThat(plans[1].rows.minOf { it.rowId }).isEqualTo(2L)
+                    val out0 = materialize(f, root, "sv0-upd", plans[0])
+                    val out1 = materialize(f, root, "sv1-ins", plans[1])
+                    // Physical recordCount (4) exceeds logical row-ID span (0..1), so 0 + 4 > 2.
+                    assertThat(out0.rowIdStart + out0.fragment.recordCount).isGreaterThan(out1.rowIdStart)
+
+                    f.reader().use { c ->
+                        val queuedBefore = scheduledPaths(c)
+                        // Combining both physical tables into one output must still reject.
+                        assertThatThrownBy {
+                            c.flushInlinedDataWithSnapshots(tableId, listOf(out0), emptyList(), s4)
+                        }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            .hasMessageContaining("expected 2 output file")
+                        // Wrong rowIdStart (both duplicate 0 and off-by-one 1) must reject against sv1's min(row_id)=2.
+                        for (badStart in listOf(out0.rowIdStart, 1L)) {
+                            assertThatThrownBy {
+                                c.flushInlinedDataWithSnapshots(
+                                    tableId, listOf(out0, out1.copy(rowIdStart = badStart)), emptyList(), s4,
+                                )
+                            }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                                .hasMessageContaining("rowIdStart")
+                        }
+                        assertThat(c.currentSnapshotId).isEqualTo(s4)
+                        assertThat(c.getDataFiles(tableId, s4)).isEmpty()
+                        assertThat(scheduledPaths(c)).isEqualTo(queuedBefore)
+
+                        // Valid flush of one output per physical inline table succeeds.
+                        c.flushInlinedDataWithSnapshots(tableId, listOf(out0, out1), emptyList(), s4)
+                        assertThat(c.getDataFiles(tableId, c.currentSnapshotId)).hasSize(2)
+                        assertThat(c.countInlinedRows(tableId, plans[0].schemaVersion, c.currentSnapshotId)).isZero()
+                        assertThat(c.countInlinedRows(tableId, plans[1].schemaVersion, c.currentSnapshotId)).isZero()
+                    }
+                    assertThat(f.native("SELECT id, v FROM lake.t_upd_ev AT (VERSION => $s1) ORDER BY id"))
+                        .containsExactly(listOf("1", "a"), listOf("2", "x"))
+                    assertThat(f.native("SELECT id, v FROM lake.t_upd_ev AT (VERSION => $s2) ORDER BY id"))
+                        .containsExactly(listOf("1", "b"), listOf("2", "x"))
+                    assertThat(f.native("SELECT id, v FROM lake.t_upd_ev AT (VERSION => $s3) ORDER BY id"))
+                        .containsExactly(listOf("1", "c"), listOf("2", "x"))
+                    assertThat(f.native("SELECT id, v, extra, rowid FROM lake.t_upd_ev ORDER BY id"))
+                        .containsExactly(
+                            listOf("1", "c", null, "0"),
+                            listOf("2", "x", null, "1"),
+                            listOf("3", "y", "100", "2"),
+                        )
+                }
+            }
+
     }
 
     @Test
