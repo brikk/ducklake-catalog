@@ -1667,22 +1667,35 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         readSnapshotId: Long,
     ) {
         requireFileWritesSupported()
-        validateFlushInputs(files, existingFileDeletes, readSnapshotId)
+        FlushInlinedDataValidator.validateInputs(files, existingFileDeletes, readSnapshotId)
         val file = DUCKLAKE_DATA_FILE.`as`("file")
-        executeWriteTransaction("flush inlined data (with snapshots) for table $tableId", registersFiles = true) { tx ->
+        val operationDescription = "flush inlined data (with snapshots) for table $tableId"
+        executeWriteTransaction(operationDescription, registersFiles = true) { tx ->
             val ctx = tx.dsl()
-            require(readSnapshotId <= tx.getCurrentSnapshotId()) {
+            val currentSnapshotId = tx.getCurrentSnapshotId()
+            require(readSnapshotId <= currentSnapshotId) {
                 "flushInlinedDataWithSnapshots: read snapshot $readSnapshotId is newer than " +
-                    "current snapshot ${tx.getCurrentSnapshotId()}"
+                    "current snapshot $currentSnapshotId"
             }
             val flushChange = WriteChange.FlushedInlinedData(tableId)
-            if (tx.getCurrentSnapshotId() > readSnapshotId) {
+            if (currentSnapshotId > readSnapshotId) {
                 // The materialised files/deletes describe readSnapshotId. Re-run the upstream
                 // conflict matrix across the caller's read→commit gap, not merely this attempt's
                 // transaction start (which is after materialisation).
-                runConflictMatrix(ctx, listOf(flushChange), readSnapshotId, tx.getCurrentSnapshotId())
+                runConflictMatrix(ctx, listOf(flushChange), readSnapshotId, currentSnapshotId)
             }
-            validateFlushedInlinedDeleteCoverage(ctx, tableId, existingFileDeletes, readSnapshotId)
+            val validated = try {
+                FlushInlinedDataValidator.validateInTransaction(
+                    ctx, reads, tableId, files, existingFileDeletes, readSnapshotId, currentSnapshotId,
+                )
+            } catch (e: DucklakeInvalidOperationException) {
+                // Under PostgreSQL READ COMMITTED, a concurrent flush or write after baseSnapshotId was
+                // captured can drain inlined tables/deletes or mutate delete files before validation
+                // finishes. Recheck snapshot lineage so a stale attempt retries into the conflict matrix
+                // rather than misreporting a concurrent drain as malformed output.
+                ensureSnapshotLineageUnchanged(ctx, currentSnapshotId, operationDescription)
+                throw e
+            }
             for (flushed in files) {
                 // Register the materialised file, then back-date it: begin = MIN embedded insert
                 // snapshot, partial_max = MAX — what upstream's insert path derives from the written
@@ -1709,112 +1722,42 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                 }
             }
             if (existingFileDeletes.isNotEmpty()) {
-                val touched = referencedDataFileIds(existingFileDeletes)
-                assertNoDeleteNewerThanRead(ctx, touched, readSnapshotId)
-                replaceDeleteFiles(tx, tableId, existingFileDeletes, requireCommitSnapshotMatch = false)
+                replaceDeleteFiles(
+                    tx,
+                    tableId,
+                    existingFileDeletes,
+                    requireCommitSnapshotMatch = false,
+                    retiredEndSnapshots = validated.retiredDeleteEndSnapshots,
+                )
             }
             // Upstream DeleteFlushedInlinedData: the rows now live in the back-dated files.
-            deleteFlushedInlinedRows(ctx, tableId, readSnapshotId)
-            deleteFlushedInlinedFileDeletes(ctx, tableId, readSnapshotId)
+            deleteFlushedInlinedRows(ctx, validated.inlineTablesToDrain, readSnapshotId)
+            if (validated.hasInlinedFileDeletesToDrain) {
+                deleteFlushedInlinedFileDeletes(ctx, tableId, readSnapshotId)
+            }
             tx.recordChange(flushChange)
-        }
-    }
-
-    private fun validateFlushInputs(
-        files: List<FlushedInlinedFile>,
-        existingFileDeletes: List<DucklakeDeleteFragment>,
-        readSnapshotId: Long,
-    ) {
-        validateFlushedRowIdRanges(files)
-        for (f in files) {
-            require(f.deleteFragment == null || f.deleteFragment.hasEmbeddedSnapshots) {
-                "flushInlinedDataWithSnapshots: delete fragment for ${f.fragment.path} must carry embedded snapshot ids"
-            }
-            require(f.beginSnapshot <= f.partialMax) {
-                "flushInlinedDataWithSnapshots: begin > partial_max for ${f.fragment.path}"
-            }
-        }
-        existingFileDeletes.forEach { deletion ->
-            require(deletion.hasEmbeddedSnapshots) {
-                "flushInlinedDataWithSnapshots: existing-file delete ${deletion.path} must carry embedded snapshot ids"
-            }
-            require(deletion.embeddedSnapshotMax!! <= readSnapshotId) {
-                "flushInlinedDataWithSnapshots: delete ${deletion.path} contains a snapshot newer than " +
-                    "read snapshot $readSnapshotId"
-            }
-        }
-    }
-
-    /**
-     * Every inlined file deletion through the caller's read snapshot must be represented by one
-     * tagged replacement file. The caller merges these positions with the active delete file;
-     * [insertDeleteFileRows] then schedules/removes that superseded file atomically.
-     */
-    private fun validateFlushedInlinedDeleteCoverage(
-        ctx: DSLContext,
-        tableId: Long,
-        replacements: List<DucklakeDeleteFragment>,
-        readSnapshotId: Long,
-    ) {
-        val name = "ducklake_inlined_delete_$tableId"
-        val table = DSL.table(DSL.name(name))
-        val fileId = DSL.field(DSL.name("file_id"), Long::class.javaObjectType)
-        val begin = DSL.field(DSL.name("begin_snapshot"), Long::class.javaObjectType)
-        val expected = if (reads.dynamicTableExists(ctx, name)) {
-            metadata.fetch(ctx, ctx.selectDistinct(fileId).from(table).where(begin.le(readSnapshotId)))
-                .mapNotNull { it.get(fileId) }.toSet()
-        }
-        else emptySet()
-        val supplied = replacements.mapTo(linkedSetOf()) { it.dataFileId }
-        require(supplied == expected) {
-            "flushInlinedDataWithSnapshots: existingFileDeletes cover data_file_ids $supplied, expected $expected " +
-                "through read snapshot $readSnapshotId"
         }
     }
 
     /** Upstream drains only delete rows that were included in the caller's materialisation. */
     private fun deleteFlushedInlinedFileDeletes(ctx: DSLContext, tableId: Long, readSnapshotId: Long) {
         val name = "ducklake_inlined_delete_$tableId"
-        if (!reads.dynamicTableExists(ctx, name)) {
-            return
-        }
         val table = DSL.table(DSL.name(name))
         val begin = DSL.field(DSL.name("begin_snapshot"), Long::class.javaObjectType)
         metadata.execute(ctx, ctx.deleteFrom(table).where(begin.le(readSnapshotId)))
     }
 
-    /** Each flushed file's row-id range must be nonnegative, must not overflow and must not overlap another. */
-    private fun validateFlushedRowIdRanges(files: List<FlushedInlinedFile>) {
-        val ordered = files.sortedBy { it.rowIdStart }
-        ordered.forEach { file ->
-            require(file.rowIdStart >= 0) { "flush: negative row_id_start for ${file.fragment.path}" }
-            require(file.fragment.recordCount <= Long.MAX_VALUE - file.rowIdStart) {
-                "flush: row-id range overflows for ${file.fragment.path}"
-            }
-        }
-        ordered.zipWithNext().forEach { (left, right) ->
-            val leftEnd = left.rowIdStart + left.fragment.recordCount
-            require(right.rowIdStart >= leftEnd) {
-                "flush: row-id ranges overlap for ${left.fragment.path} and ${right.fragment.path}"
-            }
-        }
-    }
-
     /**
-     * Physically remove every inlined row with `begin_snapshot <= [upToSnapshot]` from all of the
-     * table's inlined tables (upstream `DeleteFlushedInlinedData`) — used only when the flushed
-     * files were registered back-dated, so time travel still resolves those rows through Parquet.
+     * Physically remove every inlined row with `begin_snapshot <= [upToSnapshot]` from the
+     * validated nonempty inlined tables (upstream `DeleteFlushedInlinedData`) — used only when the
+     * flushed files were registered back-dated, so time travel still resolves those rows through Parquet.
      */
-    private fun deleteFlushedInlinedRows(ctx: DSLContext, tableId: Long, upToSnapshot: Long) {
-        val inlinedTables = DUCKLAKE_INLINED_DATA_TABLES.`as`("inlined")
-        val schemaVersions: List<Long> = ctx.select(inlinedTables.SCHEMA_VERSION)
-            .from(inlinedTables)
-            .where(inlinedTables.TABLE_ID.eq(tableId))
-            .fetch(inlinedTables.SCHEMA_VERSION)
-            .filterNotNull()
-        for (schemaVersion in schemaVersions) {
-            val inlined = reads.inlinedDataTable(ctx, tableId, schemaVersion)
-            if (!reads.dynamicTableExists(ctx, inlined.name)) continue
+    private fun deleteFlushedInlinedRows(
+        ctx: DSLContext,
+        tables: List<InlinedDataTable>,
+        upToSnapshot: Long,
+    ) {
+        for (inlined in tables) {
             try {
                 metadata.execute(ctx, ctx.deleteFrom(inlined.table).where(inlined.beginSnapshot.le(upToSnapshot)))
             }
@@ -2657,6 +2600,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         tableId: Long,
         deleteFragments: List<DucklakeDeleteFragment>,
         requireCommitSnapshotMatch: Boolean,
+        retiredEndSnapshots: Map<Long, Long> = emptyMap(),
     ) {
         val ctx = tx.dsl()
         val delfile = DUCKLAKE_DELETE_FILE.`as`("delfile")
@@ -2668,35 +2612,39 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         if (tagged.isNotEmpty()) {
             // Upstream DeleteOverwrittenDeleteFiles: drop the superseded rows outright and schedule
             // their files — the new back-dated file carries their positions with their snapshots.
-            val superseded = ctx.selectFrom(delfile)
-                .where(delfile.TABLE_ID.eq(tableId))
-                .and(delfile.DATA_FILE_ID.`in`(tagged.mapTo(HashSet()) { it.dataFileId }))
-                .and(delfile.END_SNAPSHOT.isNull)
-                .fetch()
-            if (superseded.isNotEmpty()) {
-                val cache = HashMap<Long, String?>()
-                val cleanup = JdbcDucklakeCleanupQueries(ctx, metadata)
-                for (old in superseded) {
-                    cleanup.scheduleFile(
-                        DeadFile(orZero(old.deleteFileId), tableId, old.path!!, old.pathIsRelative == true),
-                        cache,
+            val cache = HashMap<Long, String?>()
+            val cleanup = JdbcDucklakeCleanupQueries(ctx, metadata)
+            for (chunk in tagged.mapTo(LinkedHashSet()) { it.dataFileId }.chunked(FlushInlinedDataValidator.PAGE_SIZE)) {
+                val superseded = ctx.selectFrom(delfile)
+                    .where(delfile.TABLE_ID.eq(tableId))
+                    .and(delfile.DATA_FILE_ID.`in`(chunk))
+                    .and(delfile.END_SNAPSHOT.isNull)
+                    .fetch()
+                if (superseded.isNotEmpty()) {
+                    for (old in superseded) {
+                        cleanup.scheduleFile(
+                            DeadFile(orZero(old.deleteFileId), tableId, old.path!!, old.pathIsRelative == true),
+                            cache,
+                        )
+                    }
+                    metadata.execute(
+                        ctx,
+                        ctx.deleteFrom(delfile)
+                            .where(delfile.DELETE_FILE_ID.`in`(superseded.map { orZero(it.deleteFileId) })),
                     )
                 }
-                metadata.execute(
-                    ctx,
-                    ctx.deleteFrom(delfile)
-                        .where(delfile.DELETE_FILE_ID.`in`(superseded.map { orZero(it.deleteFileId) })),
-                )
             }
         }
         if (plain.isNotEmpty()) {
-            metadata.execute(ctx, ctx.update(delfile)
-                .set(delfile.END_SNAPSHOT, tx.getNewSnapshotId())
-                .where(delfile.DATA_FILE_ID.`in`(plain.mapTo(HashSet()) { it.dataFileId }))
-                .and(delfile.END_SNAPSHOT.isNull)
-                )
+            for (chunk in plain.mapTo(LinkedHashSet()) { it.dataFileId }.chunked(FlushInlinedDataValidator.PAGE_SIZE)) {
+                metadata.execute(ctx, ctx.update(delfile)
+                    .set(delfile.END_SNAPSHOT, tx.getNewSnapshotId())
+                    .where(delfile.DATA_FILE_ID.`in`(chunk))
+                    .and(delfile.END_SNAPSHOT.isNull)
+                    )
+            }
         }
-        insertDeleteFileRows(tx, tableId, deleteFragments, requireCommitSnapshotMatch)
+        insertDeleteFileRows(tx, tableId, deleteFragments, requireCommitSnapshotMatch, retiredEndSnapshots)
     }
 
     /**
@@ -2712,6 +2660,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         tableId: Long,
         deleteFragments: List<DucklakeDeleteFragment>,
         requireCommitSnapshotMatch: Boolean,
+        retiredEndSnapshots: Map<Long, Long> = emptyMap(),
     ) {
         val ctx = tx.dsl()
         val delfile = DUCKLAKE_DELETE_FILE.`as`("delfile")
@@ -2738,6 +2687,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             r.setDeleteFileId(tx.allocateFileId())
             r.setTableId(tableId)
             r.setBeginSnapshot(fragment.embeddedSnapshotMin ?: tx.getNewSnapshotId())
+            retiredEndSnapshots[fragment.dataFileId]?.let { r.setEndSnapshot(it) }
             r.setPartialMax(fragment.embeddedSnapshotMax)
             r.setDataFileId(fragment.dataFileId)
             r.setPath(fragment.path)
