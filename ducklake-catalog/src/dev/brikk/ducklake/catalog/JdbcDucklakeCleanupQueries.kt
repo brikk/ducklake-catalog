@@ -297,7 +297,9 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
 
     fun removeScheduledFileRows(dataFileIds: Collection<Long>) {
         val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION
-        metadata.execute(dsl, dsl.deleteFrom(sched).where(sched.DATA_FILE_ID.`in`(dataFileIds)))
+        dataFileIds.distinct().chunked(ID_DELETE_CHUNK_SIZE).forEach { chunk ->
+            metadata.execute(dsl, dsl.deleteFrom(sched).where(sched.DATA_FILE_ID.`in`(chunk)))
+        }
     }
 
     /**
@@ -326,7 +328,7 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
 
     /** A table's absolute data directory (root + schema.path + table.path); the latest rows win. */
     fun resolveTableDataPath(tableId: Long): String? {
-        val root = readDataPath() ?: return null
+        val root = getCleanupDataPath() ?: return null
         val tab = DUCKLAKE_TABLE.`as`("tab")
         val tableRow = dsl.select(tab.SCHEMA_ID, tab.PATH, tab.PATH_IS_RELATIVE).from(tab)
             .where(tab.TABLE_ID.eq(tableId)).orderBy(tab.BEGIN_SNAPSHOT.desc()).limit(1).fetchOne()
@@ -336,11 +338,6 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
             .where(sch.SCHEMA_ID.eq(tableRow.value1())).orderBy(sch.BEGIN_SNAPSHOT.desc()).limit(1).fetchOne()
         val schemaDataPath = resolveScopedPath(schemaRow?.value1(), schemaRow?.value2(), root)
         return resolveScopedPath(tableRow.value2(), tableRow.value3(), schemaDataPath)
-    }
-
-    private fun readDataPath(): String? {
-        val meta = DUCKLAKE_METADATA.`as`("meta")
-        return dsl.select(meta.VALUE).from(meta).where(meta.KEY.eq("data_path")).fetchOne(meta.VALUE)
     }
 
     private fun resolveScopedPath(path: String?, isRelative: Boolean?, parentPath: String): String {
@@ -407,6 +404,7 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
 
     companion object {
         private const val MUTATION_CHUNK_SIZE = 64
+        private const val ID_DELETE_CHUNK_SIZE = 512
         private const val NANOS_PER_MICROSECOND = 1000
     }
 }

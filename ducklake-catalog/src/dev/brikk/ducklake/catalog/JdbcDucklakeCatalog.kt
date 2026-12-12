@@ -645,15 +645,25 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     override fun listExpirableSnapshots(olderThan: Instant?, versions: Set<Long>?): List<Long> {
         require(olderThan == null || versions == null) { "olderThan and versions are mutually exclusive" }
         val snap = DUCKLAKE_SNAPSHOT.`as`("snap")
-        val maxId: Long = dsl.select(DSL.max(snap.SNAPSHOT_ID)).from(snap)
-            .fetchOne(0, Long::class.java) ?: return emptyList()
-        var cond: Condition = snap.SNAPSHOT_ID.ne(maxId) // the latest is never expirable
-        when {
-            versions != null -> cond = cond.and(snap.SNAPSHOT_ID.`in`(versions))
-            olderThan != null -> cond = cond.and(
-                snap.SNAPSHOT_TIME.lt(snapshotTimestampParameter(olderThan)))
+        val ctx = dsl
+        val maxId: Long = ctx.select(DSL.max(snap.SNAPSHOT_ID)).from(snap)
+            .fetchOne(0, Long::class.javaObjectType) ?: return emptyList()
+        if (versions != null) {
+            val candidates = versions.asSequence().filter { it >= 0 && it < maxId }.sorted().toList()
+            if (candidates.isEmpty()) return emptyList()
+            return candidates.chunked(SNAPSHOT_ID_CHUNK_SIZE).flatMap { chunk ->
+                ctx.select(snap.SNAPSHOT_ID).from(snap)
+                    .where(snap.SNAPSHOT_ID.lt(maxId))
+                    .and(snap.SNAPSHOT_ID.`in`(chunk))
+                    .orderBy(snap.SNAPSHOT_ID.asc())
+                    .fetch(snap.SNAPSHOT_ID)
+            }
         }
-        return dsl.select(snap.SNAPSHOT_ID).from(snap).where(cond)
+        var cond: Condition = snap.SNAPSHOT_ID.ne(maxId) // the latest is never expirable
+        if (olderThan != null) {
+            cond = cond.and(snap.SNAPSHOT_TIME.lt(snapshotTimestampParameter(olderThan)))
+        }
+        return ctx.select(snap.SNAPSHOT_ID).from(snap).where(cond)
             .orderBy(snap.SNAPSHOT_ID.asc())
             .fetch(snap.SNAPSHOT_ID)
     }
@@ -664,34 +674,37 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     override fun expireSnapshots(snapshotIds: Set<Long>, maxCleanupFiles: Int): ExpireSnapshotsResult {
         require(maxCleanupFiles >= 0) { "maxCleanupFiles must be >= 0" }
         requireNotInReadSession("expire snapshots")
+        require(snapshotIds.all { it >= 0 }) { "snapshotIds must be non-negative" }
         if (snapshotIds.isEmpty()) {
             return ExpireSnapshotsResult(0, 0)
         }
         // Phase 1: one short catalog transaction removes the snapshots (no new snapshot is minted).
-        inMaintenanceTransaction("expire snapshots") { ctx ->
+        val expiredCount = inMaintenanceTransaction("expire snapshots") { ctx ->
             val maxId = readLatestSnapshotId(ctx)
             require(maxId !in snapshotIds) { "cannot expire the latest snapshot ($maxId)" }
+            if (snapshotIds.none { it < maxId }) {
+                return@inMaintenanceTransaction 0
+            }
             JdbcDucklakeSchemaVersionQueries(ctx, metadata).preserveInlineBoundaries(maxId) { tableId, version ->
                 val inlined = reads.inlinedDataTable(ctx, tableId, version)
                 reads.dynamicTableExists(ctx, inlined.name) &&
                     metadata.fetchOne(ctx, ctx.selectOne().from(inlined.table).limit(1)) != null
             }
-            val snapshots = DUCKLAKE_SNAPSHOT
-            metadata.execute(ctx, ctx.deleteFrom(snapshots).where(snapshots.SNAPSHOT_ID.`in`(snapshotIds)))
             // Conflict history outlives snapshot/time-travel retention. A native open writer
             // or our retry loop may still be based on an older snapshot and needs every
             // intervening change, even one whose snapshot was expired. Without a shared
             // active-writer watermark it is unsafe to prune ducklake_snapshot_changes here
             // (upstream duckdb/ducklake#1472).
+            deleteSnapshotRows(ctx, metadata, snapshotIds, maxId)
         }
         // Phase 2: bounded, resumable cleanup of everything that no longer has a surviving snapshot.
         val gc = expiredObjectCollector(maxCleanupFiles, null)
         val complete = try {
             gc.runCatalogWide()
         } catch (e: Exception) {
-            throw DucklakeExpiryCleanupIncompleteException(snapshotIds.size, gc.scheduled, e)
+            throw DucklakeExpiryCleanupIncompleteException(expiredCount, gc.scheduled, e)
         }
-        return ExpireSnapshotsResult(snapshotIds.size, gc.scheduled, complete)
+        return ExpireSnapshotsResult(expiredCount, gc.scheduled, complete)
     }
 
     override fun cleanUpExpiredObjects(maxFiles: Int): ExpireSnapshotsResult {
@@ -746,7 +759,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     }
 
     private fun expiredObjectCollector(maxFiles: Int, onlyTable: Long?) =
-        ExpiredObjectCollector(maxFiles, onlyTable, maintenance, metadata)
+        ExpiredObjectCollector(maxFiles, onlyTable, maintenance, metadata, reads::dynamicTableExists)
 
     override fun ensureRecommendedIndexes(): DucklakeRecommendedIndexesResult {
         requireNotInReadSession("ensure recommended indexes")
@@ -3286,6 +3299,28 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         internal const val POSTGRES_READ_SESSION_ISOLATION = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
         private val WRITE_GUARD_KEYS = listOf("version", "encrypted", "require_commit_message")
         private const val MAX_EXPIRED_TABLE_PAGE = 1000
+        internal const val SNAPSHOT_ID_CHUNK_SIZE = 512
+
+        internal fun deleteSnapshotRows(
+            ctx: DSLContext,
+            metadata: MetadataQuery,
+            snapshotIds: Set<Long>,
+            maxId: Long,
+        ): Int {
+            val candidates = snapshotIds.asSequence().filter { it < maxId }.sorted().toList()
+            if (candidates.isEmpty()) return 0
+            val snapshots = DUCKLAKE_SNAPSHOT
+            var deleted = 0
+            for (chunk in candidates.chunked(SNAPSHOT_ID_CHUNK_SIZE)) {
+                deleted += metadata.execute(
+                    ctx,
+                    ctx.deleteFrom(snapshots)
+                        .where(snapshots.SNAPSHOT_ID.`in`(chunk))
+                        .and(snapshots.SNAPSHOT_ID.lt(maxId)),
+                )
+            }
+            return deleted
+        }
 
         /** MySQL "Duplicate key name", raised by `CREATE INDEX` when the index already exists. */
         private const val MYSQL_ER_DUP_KEYNAME = 1061

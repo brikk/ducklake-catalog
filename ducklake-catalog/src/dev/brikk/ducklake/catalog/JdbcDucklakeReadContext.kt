@@ -142,31 +142,7 @@ internal class JdbcDucklakeReadContext(
 
     fun dynamicTableExists(ctx: DSLContext, tableName: String): Boolean {
         if (dialect == SQLDialect.MYSQL && strictReads) return Spec11MySqlLayout.dynamicTableExists(ctx, tableName)
-        if (dialect == SQLDialect.POSTGRES) {
-            // Resolve exactly as the subsequent unqualified query does, across the search_path.
-            val visible = DSL.condition("to_regclass({0}) IS NOT NULL", DSL.`val`(tableName))
-            return ctx.fetchExists(ctx.selectOne().where(visible))
-        }
-        // Raw qualified names: this catalog's jOOQ settings strip generated schema qualifiers,
-        // which must not turn `information_schema.tables` into plain `tables` here.
-        val tables = DSL.table(DSL.sql("information_schema.tables"))
-        val name = DSL.field(DSL.sql("table_name"), String::class.java)
-        val schema = DSL.field(DSL.sql("table_schema"), String::class.java)
-        val namespace = if (dialect == SQLDialect.MYSQL) {
-            schema.eq(DSL.field("DATABASE()", String::class.java))
-        }
-        else {
-            val catalog = DSL.field(DSL.sql("table_catalog"), String::class.java)
-            schema.eq(DSL.field("CURRENT_SCHEMA()", String::class.java))
-                .and(catalog.eq(DSL.field("CURRENT_CATALOG()", String::class.java)))
-        }
-        return metadata.fetchOne(
-            ctx,
-            ctx.selectOne().from(tables)
-                .where(DSL.lower(name).eq(tableName.lowercase(Locale.ENGLISH)))
-                .and(namespace)
-                .limit(1),
-        ) != null
+        return dynamicTableExists(ctx, metadata, tableName)
     }
 
     /**
@@ -199,10 +175,39 @@ internal class JdbcDucklakeReadContext(
         return table
     }
 
-    private companion object {
+    internal companion object {
         val log: System.Logger = System.getLogger(JdbcDucklakeCatalog::class.java.name)
         const val MAX_PAGE = 1024
         const val MAX_ROW_COUNTS = 1024
+
+        fun dynamicTableExists(ctx: DSLContext, metadata: MetadataQuery, tableName: String): Boolean {
+            val family = ctx.dialect().family()
+            if (family == SQLDialect.POSTGRES) {
+                // Resolve exactly as the subsequent unqualified query does, across the search_path.
+                val visible = DSL.condition("to_regclass({0}) IS NOT NULL", DSL.`val`(tableName))
+                return metadata.fetchOne(ctx, ctx.selectOne().where(visible)) != null
+            }
+            // Raw qualified names: this catalog's jOOQ settings strip generated schema qualifiers,
+            // which must not turn `information_schema.tables` into plain `tables` here.
+            val tables = DSL.table(DSL.sql("information_schema.tables"))
+            val name = DSL.field(DSL.sql("table_name"), String::class.java)
+            val schema = DSL.field(DSL.sql("table_schema"), String::class.java)
+            val namespace = if (family == SQLDialect.MYSQL) {
+                schema.eq(DSL.field("DATABASE()", String::class.java))
+            }
+            else {
+                val catalog = DSL.field(DSL.sql("table_catalog"), String::class.java)
+                schema.eq(DSL.field("CURRENT_SCHEMA()", String::class.java))
+                    .and(catalog.eq(DSL.field("CURRENT_CATALOG()", String::class.java)))
+            }
+            return metadata.fetchOne(
+                ctx,
+                ctx.selectOne().from(tables)
+                    .where(DSL.lower(name).eq(tableName.lowercase(Locale.ENGLISH)))
+                    .and(namespace)
+                    .limit(1),
+            ) != null
+        }
     }
 }
 
