@@ -16,6 +16,7 @@ package dev.brikk.ducklake.catalog
 import dev.brikk.ducklake.catalog.TestFlushInlinedDataValidatorUnit.Companion.database
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.jooq.impl.DSL
 import org.junit.jupiter.api.Test
 
 internal class TestFlushInlinedFollowupUnit {
@@ -456,4 +457,154 @@ internal class TestFlushInlinedFollowupUnit {
                 ).hasSize(1)
             }
         }
+
+    @Test
+    fun siblingRelativeParentTraversalResolvesAgainstSiblingDirectoryForDataAndDeleteFiles() =
+        database { ctx, reads, recording ->
+            // Re-point table 1 to main/b/, add sibling table 2 at main/a/ and table 3 at main/c/.
+            ctx.execute("UPDATE ducklake_table SET path = 'b/' WHERE table_id = 1")
+            ctx.execute("INSERT INTO ducklake_table VALUES (2, 1, 0, 'a/', true), (3, 1, 0, 'c/', true)")
+            ctx.execute("INSERT INTO ducklake_inlined_data_tables VALUES (1, 'ducklake_inlined_data_1_0', 0)")
+            ctx.execute("CREATE TABLE ducklake_inlined_data_1_0 (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT)")
+            ctx.execute("INSERT INTO ducklake_inlined_data_1_0 VALUES (0, 1, 2)")
+
+            // Sibling table 2 (main/a/) registers relative '../b/out.parquet' (data), '../b/del.parquet' (delete),
+            // and '../c/other.parquet' (resolves to main/c/, NOT main/b/).
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (20, 2, 1, NULL, 1, '../b/out.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (21, 2, 1, NULL, 1, '../c/other.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_delete_file VALUES (22, 2, 1, NULL, 20, 1, 1, '../b/del.parquet', true)")
+            // Same table 1 (main/b/) registers relative '../b/self.parquet'.
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (10, 1, 1, NULL, 1, '../b/self.parquet', true)")
+
+            val freshDel = DucklakeDeleteFragment(0L, "fresh-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)
+            val freshData = DucklakeWriteFragment("fresh.parquet", 100L, 0L, 1L, emptyList())
+            val absCollision = DucklakeWriteFragment(
+                path = "/data/lake/main/b/out.parquet", pathIsRelative = false, fileFormat = "parquet",
+                fileSizeBytes = 100L, footerSize = 0L, recordCount = 1L, columnStats = emptyList(),
+                partitionValues = emptyMap(), partitionId = null, nameMap = null,
+            )
+
+            // 1. Relative and absolute outputs on table 1 colliding with sibling's '../b/out.parquet' must reject.
+            for (frag in listOf(DucklakeWriteFragment("out.parquet", 100L, 0L, 1L, emptyList()), absCollision)) {
+                recording.reset()
+                assertThatThrownBy {
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L, files = listOf(FlushedInlinedFile(frag, 1L, 1L, 0L, freshDel)),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    )
+                }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("ducklake_data_file")
+                assertThat(recording.maxRowsReturned).isLessThanOrEqualTo(65)
+            }
+
+            // 2. Delete output colliding with sibling's '../b/del.parquet' in ducklake_delete_file must reject.
+            assertThatThrownBy {
+                FlushInlinedDataValidator.validateInTransaction(
+                    ctx, reads, tableId = 1L,
+                    files = listOf(
+                        FlushedInlinedFile(
+                            freshData, 1L, 1L, 0L,
+                            DucklakeDeleteFragment(0L, "del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L),
+                        ),
+                    ),
+                    existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                )
+            }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("ducklake_delete_file")
+
+            // 3. Same-table '../b/self.parquet' collides with 'self.parquet'.
+            assertThatThrownBy {
+                FlushInlinedDataValidator.validateInTransaction(
+                    ctx, reads, tableId = 1L,
+                    files = listOf(FlushedInlinedFile(DucklakeWriteFragment("self.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel)),
+                    existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                )
+            }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("ducklake_data_file")
+
+            // 4. Valid controls: 'fresh.parquet' and 'other.parquet' (sibling's '../c/other.parquet' is in main/c/) succeed.
+            for (validName in listOf("fresh.parquet", "other.parquet")) {
+                assertThat(
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L,
+                        files = listOf(FlushedInlinedFile(DucklakeWriteFragment(validName, 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel)),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    ).inlineTablesToDrain,
+                ).hasSize(1)
+            }
+        }
+
+    @Test
+    fun deepPathWorkExplosionHitsCumulativePathBudgetBeforeSqlExplosion() = database { ctx, reads, recording ->
+        ctx.execute("INSERT INTO ducklake_table VALUES (2, 1, 0, 'other/', true)")
+        ctx.execute("INSERT INTO ducklake_inlined_data_tables VALUES (1, 'ducklake_inlined_data_1_0', 0)")
+        ctx.execute("CREATE TABLE ducklake_inlined_data_1_0 (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT)")
+        ctx.execute("INSERT INTO ducklake_inlined_data_1_0 VALUES (0, 1, NULL)")
+
+        // Single deep path (~3.8 KiB, ~1900 segments under data_path) and multi-file ~16 KiB deep paths
+        // must hit the cumulative path work budget without exploding into thousands of queries or predicates.
+        val deepPrefix = "a/".repeat(1900)
+        val deepFrag = DucklakeWriteFragment("${deepPrefix}out.parquet", 100L, 0L, 1L, emptyList())
+        assertThat(deepFrag.path.length).isLessThanOrEqualTo(DucklakeCleanupLimits.MAX_PATH_LENGTH)
+        recording.reset()
+        assertThatThrownBy {
+            FlushInlinedDataValidator.validateInTransaction(
+                ctx, reads, tableId = 1L, files = listOf(FlushedInlinedFile(deepFrag, 1L, 1L, 0L)),
+                existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+            )
+        }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+            .hasMessageContaining("work budget")
+        assertThat(recording.sql.size).isLessThan(32)
+
+        // 4 files (~16 KiB total) of moderate depth also stop at the cumulative per-flush budget before destructive work.
+        val fourDeep = (0 until 4).map { idx ->
+            val path = "d$idx/" + "s/".repeat(1900) + "f$idx.parquet"
+            FlushedInlinedFile(DucklakeWriteFragment(path, 100L, 0L, 1L, emptyList()), 1L, 1L, idx.toLong())
+        }
+        recording.reset()
+        assertThatThrownBy {
+            FlushInlinedPathValidator.validateFreshPathsInTransaction(ctx, reads, 1L, fourDeep, emptyList())
+        }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+            .hasMessageContaining("work budget")
+        assertThat(recording.sql.size).isLessThan(32)
+    }
+
+    @Test
+    fun signatureMatchingRemainsLinearAtMaxTraversalCap() {
+        val n = FlushInlinedDataValidator.MAX_TRAVERSAL_BUDGET
+        val dummyTable = DSL.table(DSL.name("t"))
+        val dummyField = DSL.field(DSL.name("c"), Long::class.java)
+        val expected = ArrayList<FlushInlinedDataValidator.ExpectedInlineTable>(n)
+        val files = ArrayList<FlushedInlinedFile>(n)
+        for (i in 0 until n) {
+            val snap = i.toLong() + 1L
+            expected.add(
+                FlushInlinedDataValidator.ExpectedInlineTable(
+                    table = InlinedDataTable("ducklake_inlined_data_1_$i", dummyTable, dummyField, dummyField, dummyField),
+                    recordCount = 2L, minBeginSnapshot = snap, maxBeginSnapshot = snap,
+                    minRowId = 0L, deletedCount = 1L, minDeleteSnapshot = snap, maxDeleteSnapshot = snap,
+                ),
+            )
+            files.add(
+                FlushedInlinedFile(
+                    fragment = DucklakeWriteFragment("f-$i.parquet", 64L, 0L, 2L, emptyList()),
+                    beginSnapshot = snap, partialMax = snap, rowIdStart = 0L,
+                    deleteFragment = DucklakeDeleteFragment(0L, "d-$i.parquet", 1L, 32L, 0L, 1L, "parquet", snap, snap),
+                ),
+            )
+        }
+        val startNanos = System.nanoTime()
+        val matched = FlushInlinedDataValidator.matchOutputsToExpectedTables(files.asReversed(), expected, n.toLong() + 1L)
+        val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
+        assertThat(matched).hasSize(n)
+        assertThat(elapsedMs).isLessThan(5_000L)
+
+        // A single mismatched file at the 65,536 cap still rejects cleanly and quickly.
+        val badFiles = files.toMutableList()
+        badFiles[n - 1] = badFiles[n - 1].copy(fragment = badFiles[n - 1].fragment.copy(recordCount = 3L))
+        assertThatThrownBy {
+            FlushInlinedDataValidator.matchOutputsToExpectedTables(badFiles, expected, n.toLong() + 1L)
+        }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+            .hasMessageContaining("recordCount")
+    }
 }

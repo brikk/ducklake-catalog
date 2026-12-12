@@ -354,5 +354,68 @@ internal class TestFlushInlinedFollowupContract {
                     assertThat(f.native("SELECT id FROM lake.t_ext_target ORDER BY id")).containsExactly(listOf("42"))
                 }
             }
+
+        @Test
+        fun siblingRelativeParentTraversalDataAndDeleteRejectAtomicallyBeforeMutation() =
+            withDir("flush-parent-trav-") { root ->
+                fixture().use { f ->
+                    // Sibling table t_trav_a registers relative '../t_trav_b/out.parquet' (data) and
+                    // '../t_trav_b/del.parquet' (delete), which resolve into t_trav_b's directory.
+                    f.native("CREATE TABLE lake.t_trav_a(id INTEGER); INSERT INTO lake.t_trav_a VALUES (1), (2)")
+                    f.native("DELETE FROM lake.t_trav_a WHERE id = 1")
+                    val sa = snap(f)
+                    val pa = capture(f, "t_trav_a")
+                    val oa = materialize(f, root, "trav-a", pa)
+                    f.reader().use { c ->
+                        c.flushInlinedDataWithSnapshots(pa.tableId, listOf(oa), emptyList(), sa)
+                    }
+                    f.metadata(
+                        "UPDATE ducklake_data_file SET path = '../t_trav_b/out.parquet', path_is_relative = true " +
+                            "WHERE table_id = ${pa.tableId}",
+                    )
+                    f.metadata(
+                        "UPDATE ducklake_delete_file SET path = '../t_trav_b/del.parquet', path_is_relative = true " +
+                            "WHERE table_id = ${pa.tableId}",
+                    )
+
+                    f.native("CREATE TABLE lake.t_trav_b(id INTEGER); INSERT INTO lake.t_trav_b VALUES (10), (20)")
+                    f.native("DELETE FROM lake.t_trav_b WHERE id = 10")
+                    val sb = snap(f)
+                    val pb = capture(f, "t_trav_b")
+                    val ob = materialize(f, root, "trav-b-fresh", pb)
+                    val obDel = requireNotNull(ob.deleteFragment)
+                    val absOutPath = pb.tableDir.resolve("out.parquet").toAbsolutePath().toString()
+
+                    f.reader().use { c ->
+                        val queuedBefore = scheduledPaths(c)
+                        for (badData in listOf(
+                            ob.copy(fragment = ob.fragment.copy(path = "out.parquet", pathIsRelative = true)),
+                            ob.copy(fragment = ob.fragment.copy(path = absOutPath, pathIsRelative = false)),
+                        )) {
+                            assertThatThrownBy {
+                                c.flushInlinedDataWithSnapshots(pb.tableId, listOf(badData), emptyList(), sb)
+                            }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                                .hasMessageContaining("ducklake_data_file")
+                        }
+                        assertThatThrownBy {
+                            c.flushInlinedDataWithSnapshots(
+                                pb.tableId,
+                                listOf(ob.copy(deleteFragment = obDel.copy(path = "del.parquet"))),
+                                emptyList(),
+                                sb,
+                            )
+                        }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            .hasMessageContaining("ducklake_delete_file")
+                        assertThat(c.currentSnapshotId).isEqualTo(sb)
+                        assertThat(c.getDataFiles(pb.tableId, sb)).isEmpty()
+                        assertThat(c.countInlinedRows(pb.tableId, pb.schemaVersion, sb)).isEqualTo(1L)
+                        assertThat(scheduledPaths(c)).isEqualTo(queuedBefore)
+
+                        // Valid fresh flush on t_trav_b succeeds.
+                        c.flushInlinedDataWithSnapshots(pb.tableId, listOf(ob), emptyList(), sb)
+                    }
+                    assertThat(f.native("SELECT id FROM lake.t_trav_b ORDER BY id")).containsExactly(listOf("20"))
+                }
+            }
     }
 }

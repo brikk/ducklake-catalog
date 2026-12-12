@@ -38,7 +38,7 @@ internal object FlushInlinedDataValidator {
         val retiredDeleteEndSnapshots: Map<Long, Long> = emptyMap(),
     )
 
-    private data class ExpectedInlineTable(
+    internal data class ExpectedInlineTable(
         val table: InlinedDataTable,
         val recordCount: Long,
         val minBeginSnapshot: Long,
@@ -59,7 +59,7 @@ internal object FlushInlinedDataValidator {
         )
     }
 
-    private data class InlineTableSignature(
+    internal data class InlineTableSignature(
         val minRowId: Long,
         val recordCount: Long,
         val minBeginSnapshot: Long,
@@ -280,34 +280,51 @@ internal object FlushInlinedDataValidator {
         if (expectedTables.isEmpty()) {
             return emptyList()
         }
-        // Match supplied outputs 1-to-1 against physical inline tables by full validated signature
-        // (minRowId, recordCount, snapshot bounds, and delete bounds) so cross-schema UPDATEs that
-        // legitimately share the same min(row_id) across schema versions are preserved.
-        val remainingFiles = files.toMutableList()
-        val unmatchedExpected = mutableListOf<ExpectedInlineTable>()
+        return matchOutputsToExpectedTables(files, expectedTables, readSnapshotId)
+    }
+
+    /**
+     * Matches supplied outputs 1-to-1 against physical inline tables in O(N) time via a multiset
+     * keyed by full [InlineTableSignature], supporting cross-schema UPDATEs that share `min(row_id)`
+     * across schema versions without quadratic scans at [MAX_TRAVERSAL_BUDGET].
+     */
+    internal fun matchOutputsToExpectedTables(
+        files: List<FlushedInlinedFile>,
+        expectedTables: List<ExpectedInlineTable>,
+        readSnapshotId: Long,
+    ): List<InlinedDataTable> {
+        val filesBySignature = HashMap<InlineTableSignature, ArrayDeque<FlushedInlinedFile>>(files.size * 2)
+        for (file in files) {
+            filesBySignature.getOrPut(file.signature()) { ArrayDeque(1) }.addLast(file)
+        }
+        var firstUnmatched: ExpectedInlineTable? = null
         for (expected in expectedTables) {
-            val expectedSig = expected.signature()
-            val matchIdx = remainingFiles.indexOfFirst { it.signature() == expectedSig }
-            if (matchIdx >= 0) {
-                remainingFiles.removeAt(matchIdx)
-            } else {
-                unmatchedExpected.add(expected)
+            val sig = expected.signature()
+            val bucket = filesBySignature[sig]
+            if (bucket != null && bucket.isNotEmpty()) {
+                bucket.removeFirst()
+                if (bucket.isEmpty()) {
+                    filesBySignature.remove(sig)
+                }
+            } else if (firstUnmatched == null) {
+                firstUnmatched = expected
             }
         }
-        if (unmatchedExpected.isEmpty()) {
+        if (firstUnmatched == null) {
             return expectedTables.map { it.table }
         }
-        val expected = unmatchedExpected.first()
+        val remainingFiles = filesBySignature.values.asSequence().flatten()
         val candidate = remainingFiles.firstOrNull {
-            it.rowIdStart == expected.minRowId &&
-                (it.beginSnapshot == expected.minBeginSnapshot || it.partialMax == expected.maxBeginSnapshot)
-        } ?: remainingFiles.firstOrNull { it.rowIdStart == expected.minRowId }
+            it.rowIdStart == firstUnmatched.minRowId &&
+                (it.beginSnapshot == firstUnmatched.minBeginSnapshot || it.partialMax == firstUnmatched.maxBeginSnapshot)
+        } ?: remainingFiles.firstOrNull { it.rowIdStart == firstUnmatched.minRowId }
         if (candidate != null) {
-            validateFileMatchesInlineTable(candidate, expected, readSnapshotId)
+            validateFileMatchesInlineTable(candidate, firstUnmatched, readSnapshotId)
         }
+        val previewStarts = files.asSequence().map { it.rowIdStart }.take(16).sorted().toList()
         invalid(
-            "flushInlinedDataWithSnapshots: missing output file with rowIdStart=${expected.minRowId} for " +
-                "${expected.table.name} (supplied rowIdStarts=${files.map { it.rowIdStart }.sorted()})",
+            "flushInlinedDataWithSnapshots: missing output file with rowIdStart=${firstUnmatched.minRowId} for " +
+                "${firstUnmatched.table.name} (supplied rowIdStarts=$previewStarts)",
         )
     }
 

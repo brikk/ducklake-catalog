@@ -15,15 +15,19 @@ package dev.brikk.ducklake.catalog
 
 import dev.brikk.ducklake.catalog.FlushInlinedDataValidator.PAGE_SIZE
 import dev.brikk.ducklake.catalog.FlushInlinedDataValidator.invalid
+import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.LEAF_ALIAS_CHUNK_SIZE
+import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.NON_CANONICAL_QUEUE_BUDGET
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.OutputPath
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.PREVIEW_LENGTH
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.TablePathContext
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.canonicalDir
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.computeRelativeToRoot
+import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.escapeLike
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.hasRowMatching
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.joinNormalized
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.nonCanonicalPathCondition
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.normalizePath
+import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.parentTraversalCondition
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.rejectFirstChunkMatch
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.resolveScoped
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.stripDirectoryPrefix
@@ -35,16 +39,15 @@ import dev.brikk.ducklake.catalog.schema.tables.DucklakeSchemaTable
 import dev.brikk.ducklake.catalog.schema.tables.DucklakeTableTable
 import org.jooq.Condition
 import org.jooq.DSLContext
+import org.jooq.Field
+import org.jooq.Table
 import org.jooq.impl.DSL
 
 /**
- * Bounded sibling-table path collision checks for [FlushInlinedPathValidator].
+ * Bounded sibling-table and parent-traversal path collision checks for [FlushInlinedPathValidator].
  *
- * Resolves other `table_id`s whose canonical directory matches any output's parent or ancestor
- * directory (including tables sharing the target table's canonical directory, such as dropped and
- * recreated tables or tables sharing an explicit location) so single-segment relative outputs
- * cannot collide with another table's registered relative data or delete files, while preserving
- * valid table-local outputs in distinct canonical directories.
+ * Every catalog probe and candidate/predicate expansion charges the flush's cumulative
+ * [FlushPathWorkBudget] and fails closed before any snapshot, drain, or queue mutation if exceeded.
  */
 internal object FlushInlinedSiblingPathResolver {
     private const val SIBLING_LOOKUP_LIMIT = 64
@@ -57,44 +60,196 @@ internal object FlushInlinedSiblingPathResolver {
         val schemaPathRel: Boolean?,
     )
 
+    private data class OwnerTableDirs(
+        val normAbsDir: String?,
+        val normRelDir: String?,
+    )
+
     fun rejectSiblingTableRelativeCollisions(
         ctx: DSLContext,
         reads: JdbcDucklakeReadContext,
         tableId: Long,
         outputs: List<OutputPath>,
         pathCtx: TablePathContext,
+        budget: FlushPathWorkBudget,
     ) {
         val tab = DUCKLAKE_TABLE.`as`("tab")
-        if (!hasRowMatching(ctx, reads, tab, tab.TABLE_ID.ne(tableId))) return
+        if (!hasRowMatching(ctx, reads, tab, tab.TABLE_ID.ne(tableId), budget)) return
 
         val underRootDirs = LinkedHashMap<String, MutableSet<String>>()
         val externalDirs = LinkedHashMap<String, MutableSet<String>>()
         val fileRelsByRelDir = LinkedHashMap<String, MutableSet<String>>()
-        collectDirectoryCandidates(outputs, pathCtx, underRootDirs, externalDirs, fileRelsByRelDir)
+        collectDirectoryCandidates(outputs, pathCtx, underRootDirs, externalDirs, fileRelsByRelDir, budget)
         if (underRootDirs.isEmpty() && externalDirs.isEmpty() && fileRelsByRelDir.isEmpty()) return
 
         val sch = DUCKLAKE_SCHEMA.`as`("sch")
         for ((targetDir, fileRels) in underRootDirs) {
-            val dirCond = canonicalAbsDirCondition(tab, sch, targetDir, pathCtx.normDataRoot)
-            val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, dirCond, targetDir)
+            val dirCond = canonicalAbsDirCondition(tab, sch, targetDir, pathCtx.normDataRoot, budget)
+            val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, dirCond, targetDir, budget)
             val siblingIds = matchingSiblingIds(rows) { resolveTableCanonicalDir(it, pathCtx.rawDataRoot) == targetDir }
             if (siblingIds.isNotEmpty()) {
-                rejectRegisteredPathsForTables(ctx, reads, siblingIds, fileRels)
+                rejectRegisteredPathsForTables(ctx, reads, siblingIds, fileRels, targetDir, budget)
             }
         }
-        rejectExternalDirSiblingCollisions(ctx, reads, tab, sch, tableId, pathCtx.rawDataRoot, externalDirs)
+        rejectExternalDirSiblingCollisions(ctx, reads, tab, sch, tableId, pathCtx.rawDataRoot, externalDirs, budget)
         for ((targetRelDir, fileRels) in fileRelsByRelDir) {
-            val dirCond = canonicalRelDirCondition(tab, sch, targetRelDir)
-            val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, dirCond, targetRelDir.ifEmpty { "<root>" })
+            val dirCond = canonicalRelDirCondition(tab, sch, targetRelDir, budget)
+            val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, dirCond, targetRelDir.ifEmpty { "<root>" }, budget)
             val siblingIds = matchingSiblingIds(rows) { resolveTableCanonicalRelDir(it) == targetRelDir }
             if (siblingIds.isNotEmpty()) {
-                rejectRegisteredPathsForTables(ctx, reads, siblingIds, fileRels)
+                rejectRegisteredPathsForTables(ctx, reads, siblingIds, fileRels, null, budget)
             }
         }
         val allAbsDirs = LinkedHashMap<String, Set<String>>(underRootDirs.size + externalDirs.size)
         allAbsDirs.putAll(underRootDirs)
         allAbsDirs.putAll(externalDirs)
-        rejectNonCanonicalSiblingTableCollisions(ctx, reads, tab, sch, tableId, pathCtx, allAbsDirs, fileRelsByRelDir)
+        rejectNonCanonicalSiblingTableCollisions(ctx, reads, tab, sch, tableId, pathCtx, allAbsDirs, fileRelsByRelDir, budget)
+    }
+
+    /**
+     * Resolves registered relative paths containing `..` parent traversal (e.g., `../b/out.parquet`
+     * registered on sibling table A) against their owning table's canonical directory before comparing
+     * with candidate outputs, for both `ducklake_data_file` and `ducklake_delete_file`.
+     */
+    fun rejectParentTraversalRelativeCollisions(
+        ctx: DSLContext,
+        reads: JdbcDucklakeReadContext,
+        tableId: Long,
+        pathCtx: TablePathContext,
+        outputs: List<OutputPath>,
+        candidateAbsPaths: Set<String>,
+        candidateRootRelPaths: Set<String>,
+        budget: FlushPathWorkBudget,
+    ) {
+        val normAbs = candidateAbsPaths.mapTo(HashSet(candidateAbsPaths.size)) { normalizePath(it) }
+        val normRootRel = candidateRootRelPaths.mapTo(HashSet(candidateRootRelPaths.size)) { normalizePath(it) }
+        val leaves = LinkedHashSet<String>()
+        for (output in outputs) {
+            leaves.add(normalizePath(output.rawPath).substringAfterLast('/'))
+        }
+        if (leaves.isEmpty()) return
+
+        val ownerDirCache = HashMap<Long, OwnerTableDirs?>()
+        ownerDirCache[tableId] = OwnerTableDirs(pathCtx.normTableAbsDir, pathCtx.normTableRelToRoot)
+        rejectParentTraversalInTable(
+            ctx, reads, DUCKLAKE_DATA_FILE, DUCKLAKE_DATA_FILE.TABLE_ID, DUCKLAKE_DATA_FILE.PATH,
+            DUCKLAKE_DATA_FILE.PATH_IS_RELATIVE, "ducklake_data_file", pathCtx.rawDataRoot,
+            normAbs, normRootRel, leaves, ownerDirCache, budget,
+        )
+        rejectParentTraversalInTable(
+            ctx, reads, DUCKLAKE_DELETE_FILE, DUCKLAKE_DELETE_FILE.TABLE_ID, DUCKLAKE_DELETE_FILE.PATH,
+            DUCKLAKE_DELETE_FILE.PATH_IS_RELATIVE, "ducklake_delete_file", pathCtx.rawDataRoot,
+            normAbs, normRootRel, leaves, ownerDirCache, budget,
+        )
+    }
+
+    private fun rejectParentTraversalInTable(
+        ctx: DSLContext,
+        reads: JdbcDucklakeReadContext,
+        table: Table<*>,
+        tableIdField: Field<Long?>,
+        pathField: Field<String?>,
+        relativeField: Field<Boolean?>,
+        tableLabel: String,
+        rawDataRoot: String?,
+        normAbsCandidates: Set<String>,
+        normRootRelCandidates: Set<String>,
+        leaves: Set<String>,
+        ownerDirCache: MutableMap<Long, OwnerTableDirs?>,
+        budget: FlushPathWorkBudget,
+    ) {
+        val relCond = relativeField.eq(true).or(relativeField.isNull)
+        val traversalCond = parentTraversalCondition(pathField)
+        if (!hasRowMatching(ctx, reads, table, relCond.and(traversalCond), budget)) return
+
+        val boundedPath = DSL.substring(pathField, 1, DucklakeCleanupLimits.MAX_PATH_LENGTH + 1).`as`("p")
+        for (leafChunk in leaves.chunked(LEAF_ALIAS_CHUNK_SIZE)) {
+            budget.consumeWork(leafChunk.size + 2)
+            budget.consumeQuery()
+            var leafCond: Condition = pathField.like("%/.", '!').or(pathField.like("%/..", '!'))
+            for (leaf in leafChunk) {
+                leafCond = leafCond.or(pathField.like("%/${escapeLike(leaf, '!')}", '!'))
+            }
+            val rows = reads.metadata.fetch(
+                ctx,
+                ctx.select(tableIdField, boundedPath)
+                    .from(table)
+                    .where(relCond)
+                    .and(traversalCond)
+                    .and(leafCond)
+                    .limit(NON_CANONICAL_QUEUE_BUDGET + 1),
+            ) { r -> r.get(0, Long::class.javaObjectType) to r.get(1, String::class.java) }
+            if (rows.size > NON_CANONICAL_QUEUE_BUDGET) {
+                invalid(
+                    "flushInlinedDataWithSnapshots: more than $NON_CANONICAL_QUEUE_BUDGET relative " +
+                        "parent-traversal rows in $tableLabel match candidate outputs; cannot safely verify path freshness",
+                )
+            }
+            budget.consumeWork(rows.size)
+            for ((ownerId, rawPath) in rows) {
+                if (rawPath == null || rawPath.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {
+                    invalid("flushInlinedDataWithSnapshots: invalid parent-traversal path in $tableLabel; cannot safely verify path freshness")
+                }
+                val resolvedOwner = ownerId?.let { id ->
+                    ownerDirCache.getOrPut(id) { loadOwnerTableDirs(ctx, reads, id, rawDataRoot, budget) }
+                } ?: invalid(
+                    "flushInlinedDataWithSnapshots: cannot resolve relative parent-traversal path " +
+                        "${rawPath.take(PREVIEW_LENGTH)} in $tableLabel for unknown table_id $ownerId",
+                )
+                val collides = when {
+                    resolvedOwner.normAbsDir != null -> joinNormalized(resolvedOwner.normAbsDir, rawPath) in normAbsCandidates
+                    resolvedOwner.normRelDir != null -> {
+                        val rel = if (resolvedOwner.normRelDir.isEmpty()) normalizePath(rawPath) else joinNormalized(resolvedOwner.normRelDir, rawPath)
+                        rel in normRootRelCandidates
+                    }
+                    else -> invalid(
+                        "flushInlinedDataWithSnapshots: cannot resolve relative parent-traversal path " +
+                            "${rawPath.take(PREVIEW_LENGTH)} in $tableLabel without table directory",
+                    )
+                }
+                if (collides) {
+                    invalid("flushInlinedDataWithSnapshots: output path ${rawPath.take(PREVIEW_LENGTH)} is already registered in $tableLabel")
+                }
+            }
+        }
+    }
+
+    private fun loadOwnerTableDirs(
+        ctx: DSLContext,
+        reads: JdbcDucklakeReadContext,
+        ownerTableId: Long,
+        rawDataRoot: String?,
+        budget: FlushPathWorkBudget,
+    ): OwnerTableDirs? {
+        val tab = DUCKLAKE_TABLE.`as`("tab")
+        budget.consumeQuery()
+        val tableRow = reads.metadata.fetch(
+            ctx,
+            ctx.select(
+                tab.SCHEMA_ID,
+                DSL.substring(tab.PATH, 1, DucklakeCleanupLimits.MAX_PATH_LENGTH + 1).`as`("tp"),
+                tab.PATH_IS_RELATIVE,
+            ).from(tab).where(tab.TABLE_ID.eq(ownerTableId)).orderBy(tab.BEGIN_SNAPSHOT.desc()).limit(1),
+        ) { r -> Triple(r.get(0, Long::class.javaObjectType), r.get(1, String::class.java), r.get(2, Boolean::class.javaObjectType)) }
+            .firstOrNull() ?: return null
+        val (schemaId, tablePath, tablePathRel) = tableRow
+        val sch = DUCKLAKE_SCHEMA.`as`("sch")
+        val schemaRow = schemaId?.let { sid ->
+            budget.consumeQuery()
+            reads.metadata.fetch(
+                ctx,
+                ctx.select(
+                    DSL.substring(sch.PATH, 1, DucklakeCleanupLimits.MAX_PATH_LENGTH + 1).`as`("sp"),
+                    sch.PATH_IS_RELATIVE,
+                ).from(sch).where(sch.SCHEMA_ID.eq(sid)).orderBy(sch.BEGIN_SNAPSHOT.desc()).limit(1),
+            ) { r -> r.get(0, String::class.java) to r.get(1, Boolean::class.javaObjectType) }.firstOrNull()
+        }
+        val row = SiblingTablePathRow(ownerTableId, tablePath, tablePathRel, schemaRow?.first, schemaRow?.second)
+        validateBoundedSiblingRow(row)
+        return OwnerTableDirs(
+            normAbsDir = resolveTableCanonicalDir(row, rawDataRoot),
+            normRelDir = resolveTableCanonicalRelDir(row),
+        )
     }
 
     private fun collectDirectoryCandidates(
@@ -103,21 +258,23 @@ internal object FlushInlinedSiblingPathResolver {
         underRootDirs: MutableMap<String, MutableSet<String>>,
         externalDirs: MutableMap<String, MutableSet<String>>,
         fileRelsByRelDir: MutableMap<String, MutableSet<String>>,
+        budget: FlushPathWorkBudget,
     ) {
         for (output in outputs) {
             val tableDir = pathCtx.normTableAbsDir
             when {
                 !output.pathIsRelative ->
-                    addDirectoryCandidates(normalizePath(output.rawPath), pathCtx.normDataRoot, underRootDirs, externalDirs)
+                    addDirectoryCandidates(normalizePath(output.rawPath), pathCtx.normDataRoot, underRootDirs, externalDirs, budget)
                 tableDir == null -> {
                     val baseRel = pathCtx.normTableRelToRoot.orEmpty()
                     val combined = if (baseRel.isEmpty()) normalizePath(output.rawPath) else joinNormalized(baseRel, output.rawPath)
-                    addRelativeDirectoryCandidates(combined, fileRelsByRelDir)
+                    addRelativeDirectoryCandidates(combined, fileRelsByRelDir, budget)
                 }
                 else -> {
                     val resolved = joinNormalized(tableDir, output.rawPath)
-                    addDirectoryCandidates(resolved, pathCtx.normDataRoot, underRootDirs, externalDirs)
+                    addDirectoryCandidates(resolved, pathCtx.normDataRoot, underRootDirs, externalDirs, budget)
                     if (output.rawPath != normalizePath(output.rawPath)) {
+                        budget.consumeWork(1)
                         val bucket = if (isUnderOrEqualRoot(tableDir, pathCtx.normDataRoot)) underRootDirs else externalDirs
                         bucket.getOrPut(tableDir) { LinkedHashSet() }.add(output.rawPath)
                     }
@@ -134,6 +291,7 @@ internal object FlushInlinedSiblingPathResolver {
         tableId: Long,
         rawDataRoot: String?,
         externalDirs: Map<String, Set<String>>,
+        budget: FlushPathWorkBudget,
     ) {
         if (externalDirs.isEmpty()) return
         val absTab = tab.PATH_IS_RELATIVE.eq(false).or(tab.PATH_IS_RELATIVE.isNull)
@@ -143,27 +301,54 @@ internal object FlushInlinedSiblingPathResolver {
         for (dir in externalDirs.keys) {
             allVariants.addAll(dirVariants(dir))
         }
+        budget.consumeWork(allVariants.size)
 
         val matchedByDir = LinkedHashMap<String, MutableSet<Long>>()
         for (chunk in allVariants.chunked(PAGE_SIZE)) {
-            val cond = absTab.and(tab.PATH.`in`(chunk))
-                .or(blankTab.and(absSch).and(sch.PATH.`in`(chunk)))
-            val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, cond, "external ancestor directories")
+            val cond = absTab.and(tab.PATH.`in`(chunk)).or(blankTab.and(absSch).and(sch.PATH.`in`(chunk)))
+            val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, cond, "external ancestor directories", budget)
             collectResolvedDirMatches(rows, rawDataRoot, externalDirs.keys, matchedByDir)
         }
 
-        val externalSchemaDirs = LinkedHashMap<Long, String>()
+        val externalSchemaDirs = fetchExternalSchemaDirs(ctx, reads, sch, absSch, allVariants, budget)
+        if (externalSchemaDirs.isNotEmpty()) {
+            val relTabVariants = LinkedHashSet<String>()
+            for (schDir in externalSchemaDirs.values) {
+                for (targetDir in externalDirs.keys) {
+                    budget.consumeWork(1)
+                    stripDirectoryPrefix(targetDir, schDir)?.let { relTabVariants.addAll(dirVariants(it)) }
+                }
+            }
+            for (chunk in relTabVariants.chunked(PAGE_SIZE)) {
+                val cond = tab.SCHEMA_ID.`in`(externalSchemaDirs.keys)
+                    .and(tab.PATH_IS_RELATIVE.eq(true))
+                    .and(tab.PATH.`in`(chunk))
+                val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, cond, "external schema sibling tables", budget)
+                collectResolvedDirMatches(rows, rawDataRoot, externalDirs.keys, matchedByDir)
+            }
+        }
+        for ((dir, siblingIds) in matchedByDir) {
+            rejectRegisteredPathsForTables(ctx, reads, siblingIds.toList(), externalDirs.getValue(dir), dir, budget)
+        }
+    }
+
+    private fun fetchExternalSchemaDirs(
+        ctx: DSLContext,
+        reads: JdbcDucklakeReadContext,
+        sch: DucklakeSchemaTable,
+        absSch: Condition,
+        allVariants: Set<String>,
+        budget: FlushPathWorkBudget,
+    ): Map<Long, String> {
+        val result = LinkedHashMap<Long, String>()
         for (chunk in allVariants.chunked(PAGE_SIZE)) {
+            budget.consumeQuery()
             val schRows = reads.metadata.fetch(
                 ctx,
                 ctx.selectDistinct(
                     sch.SCHEMA_ID,
                     DSL.substring(sch.PATH, 1, DucklakeCleanupLimits.MAX_PATH_LENGTH + 1).`as`("sp"),
-                )
-                    .from(sch)
-                    .where(absSch)
-                    .and(sch.PATH.`in`(chunk))
-                    .limit(SIBLING_LOOKUP_LIMIT + 1),
+                ).from(sch).where(absSch).and(sch.PATH.`in`(chunk)).limit(SIBLING_LOOKUP_LIMIT + 1),
             ) { r -> r.get(0, Long::class.javaObjectType) to r.get(1, String::class.java) }
             if (schRows.size > SIBLING_LOOKUP_LIMIT) {
                 invalid(
@@ -171,37 +356,16 @@ internal object FlushInlinedSiblingPathResolver {
                         "ancestor directories; cannot safely verify path freshness",
                 )
             }
+            budget.consumeWork(schRows.size)
             for ((sid, sp) in schRows) {
                 if (sid == null || sp.isNullOrBlank()) continue
                 if (sp.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {
-                    invalid(
-                        "flushInlinedDataWithSnapshots: oversized path in ducklake_schema; " +
-                            "cannot safely verify path freshness",
-                    )
+                    invalid("flushInlinedDataWithSnapshots: oversized path in ducklake_schema; cannot safely verify path freshness")
                 }
-                externalSchemaDirs[sid] = canonicalDir(sp)
+                result[sid] = canonicalDir(sp)
             }
         }
-        if (externalSchemaDirs.isNotEmpty()) {
-            val relTabVariants = LinkedHashSet<String>()
-            for (schDir in externalSchemaDirs.values) {
-                for (targetDir in externalDirs.keys) {
-                    stripDirectoryPrefix(targetDir, schDir)?.let { relSeg ->
-                        relTabVariants.addAll(dirVariants(relSeg))
-                    }
-                }
-            }
-            for (chunk in relTabVariants.chunked(PAGE_SIZE)) {
-                val cond = tab.SCHEMA_ID.`in`(externalSchemaDirs.keys)
-                    .and(tab.PATH_IS_RELATIVE.eq(true))
-                    .and(tab.PATH.`in`(chunk))
-                val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, cond, "external schema sibling tables")
-                collectResolvedDirMatches(rows, rawDataRoot, externalDirs.keys, matchedByDir)
-            }
-        }
-        for ((dir, siblingIds) in matchedByDir) {
-            rejectRegisteredPathsForTables(ctx, reads, siblingIds.toList(), externalDirs.getValue(dir))
-        }
+        return result
     }
 
     private fun collectResolvedDirMatches(
@@ -228,9 +392,7 @@ internal object FlushInlinedSiblingPathResolver {
         for (row in rows) {
             val tid = row.tableId ?: continue
             validateBoundedSiblingRow(row)
-            if (matches(row)) {
-                siblingIds.add(tid)
-            }
+            if (matches(row)) siblingIds.add(tid)
         }
         return siblingIds.toList()
     }
@@ -243,7 +405,9 @@ internal object FlushInlinedSiblingPathResolver {
         tableId: Long,
         condition: Condition,
         label: String,
+        budget: FlushPathWorkBudget,
     ): List<SiblingTablePathRow> {
+        budget.consumeQuery()
         val rows = reads.metadata.fetch(
             ctx,
             ctx.selectDistinct(
@@ -273,6 +437,7 @@ internal object FlushInlinedSiblingPathResolver {
                     "match ${label.take(PREVIEW_LENGTH)}; cannot safely verify path freshness",
             )
         }
+        budget.consumeWork(rows.size)
         return rows
     }
 
@@ -285,9 +450,10 @@ internal object FlushInlinedSiblingPathResolver {
         pathCtx: TablePathContext,
         fileRelsByAbsDir: Map<String, Set<String>>,
         fileRelsByRelDir: Map<String, Set<String>>,
+        budget: FlushPathWorkBudget,
     ) {
         val nonCanonical = nonCanonicalPathCondition(tab.PATH).or(nonCanonicalPathCondition(sch.PATH))
-        val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, nonCanonical, "non-canonical table/schema paths")
+        val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, nonCanonical, "non-canonical table/schema paths", budget)
         if (rows.isEmpty()) return
         val matchedByDir = LinkedHashMap<Pair<Boolean, String>, MutableSet<Long>>()
         for (row in rows) {
@@ -307,7 +473,7 @@ internal object FlushInlinedSiblingPathResolver {
         for ((key, siblingIds) in matchedByDir) {
             val (isAbs, dir) = key
             val fileRels = if (isAbs) fileRelsByAbsDir.getValue(dir) else fileRelsByRelDir.getValue(dir)
-            rejectRegisteredPathsForTables(ctx, reads, siblingIds.toList(), fileRels)
+            rejectRegisteredPathsForTables(ctx, reads, siblingIds.toList(), fileRels, if (isAbs) dir else null, budget)
         }
     }
 
@@ -316,6 +482,7 @@ internal object FlushInlinedSiblingPathResolver {
         sch: DucklakeSchemaTable,
         targetDir: String,
         normDataRoot: String?,
+        budget: FlushPathWorkBudget,
     ): Condition {
         val absTab = tab.PATH_IS_RELATIVE.eq(false).or(tab.PATH_IS_RELATIVE.isNull)
         val absSch = sch.PATH_IS_RELATIVE.eq(false).or(sch.PATH_IS_RELATIVE.isNull)
@@ -323,52 +490,42 @@ internal object FlushInlinedSiblingPathResolver {
         val blankSch = sch.PATH.isNull.or(sch.PATH.eq(""))
         val targetVariants = dirVariants(targetDir)
 
+        budget.consumeWork(2)
         var cond: Condition = absTab.and(tab.PATH.`in`(targetVariants))
-        cond = cond.or(blankTab.and(absSch).and(sch.PATH.`in`(targetVariants)))
+            .or(blankTab.and(absSch).and(sch.PATH.`in`(targetVariants)))
 
         val dirRel = when {
             normDataRoot == null -> null
             targetDir == normDataRoot -> ""
             else -> stripDirectoryPrefix(targetDir, normDataRoot)
+        } ?: return cond
+        if (dirRel.isEmpty()) {
+            return cond.or(blankTab.and(blankSch))
         }
-        if (dirRel != null) {
-            if (dirRel.isEmpty()) {
-                cond = cond.or(blankTab.and(blankSch))
+        cond = cond.or(blankTab.and(sch.PATH_IS_RELATIVE.eq(true)).and(sch.PATH.`in`(dirVariants(dirRel))))
+        val segs = dirRel.split('/')
+        if (segs.size > FlushPathWorkBudget.MAX_SPLITS_PER_DIR) {
+            invalid(
+                "flushInlinedDataWithSnapshots: path validation work budget exceeded " +
+                    "(directory depth ${segs.size} exceeds ${FlushPathWorkBudget.MAX_SPLITS_PER_DIR}); cannot safely verify path freshness",
+            )
+        }
+        for (k in 0 until segs.size) {
+            budget.consumeWork(1)
+            val tableSeg = segs.subList(k, segs.size).joinToString("/")
+            val schemaSeg = segs.subList(0, k).joinToString("/")
+            val absSchemaDir = if (schemaSeg.isEmpty()) normDataRoot!! else joinNormalized(normDataRoot!!, schemaSeg)
+            val relSchemaMatch = if (schemaSeg.isEmpty()) {
+                blankSch
             } else {
-                cond = cond.or(blankTab.and(sch.PATH_IS_RELATIVE.eq(true)).and(sch.PATH.`in`(dirVariants(dirRel))))
-                val segs = dirRel.split('/')
-                for (k in 0 until segs.size) {
-                    val tableSeg = segs.subList(k, segs.size).joinToString("/")
-                    val schemaSeg = segs.subList(0, k).joinToString("/")
-                    val absSchemaDir = if (schemaSeg.isEmpty()) normDataRoot!! else joinNormalized(normDataRoot!!, schemaSeg)
-                    val relSchemaMatch = if (schemaSeg.isEmpty()) {
-                        blankSch
-                    } else {
-                        sch.PATH_IS_RELATIVE.eq(true).and(sch.PATH.`in`(dirVariants(schemaSeg)))
-                    }
-                    val absSchemaMatch = absSch.and(sch.PATH.`in`(dirVariants(absSchemaDir)))
-                    cond = cond.or(
-                        tab.PATH_IS_RELATIVE.eq(true)
-                            .and(tab.PATH.`in`(dirVariants(tableSeg)))
-                            .and(relSchemaMatch.or(absSchemaMatch)),
-                    )
-                }
+                sch.PATH_IS_RELATIVE.eq(true).and(sch.PATH.`in`(dirVariants(schemaSeg)))
             }
-        } else {
-            val split = splitAbsPath(targetDir)
-            if (split != null) {
-                val (prefix, segs) = split
-                for (k in 0 until segs.size) {
-                    val absSchemaDir = canonicalDir(if (k == 0) prefix else prefix + segs.subList(0, k).joinToString("/"))
-                    val tableSeg = segs.subList(k, segs.size).joinToString("/")
-                    cond = cond.or(
-                        tab.PATH_IS_RELATIVE.eq(true)
-                            .and(tab.PATH.`in`(dirVariants(tableSeg)))
-                            .and(absSch)
-                            .and(sch.PATH.`in`(dirVariants(absSchemaDir))),
-                    )
-                }
-            }
+            val absSchemaMatch = absSch.and(sch.PATH.`in`(dirVariants(absSchemaDir)))
+            cond = cond.or(
+                tab.PATH_IS_RELATIVE.eq(true)
+                    .and(tab.PATH.`in`(dirVariants(tableSeg)))
+                    .and(relSchemaMatch.or(absSchemaMatch)),
+            )
         }
         return cond
     }
@@ -377,27 +534,28 @@ internal object FlushInlinedSiblingPathResolver {
         tab: DucklakeTableTable,
         sch: DucklakeSchemaTable,
         targetRelDir: String,
+        budget: FlushPathWorkBudget,
     ): Condition {
         val blankTab = tab.PATH.isNull.or(tab.PATH.eq(""))
         val blankSch = sch.PATH.isNull.or(sch.PATH.eq(""))
         if (targetRelDir.isEmpty()) {
+            budget.consumeWork(1)
             return blankTab.and(blankSch)
         }
         var cond: Condition = blankTab.and(sch.PATH_IS_RELATIVE.eq(true)).and(sch.PATH.`in`(dirVariants(targetRelDir)))
         val segs = targetRelDir.split('/')
+        if (segs.size > FlushPathWorkBudget.MAX_SPLITS_PER_DIR) {
+            invalid(
+                "flushInlinedDataWithSnapshots: path validation work budget exceeded " +
+                    "(directory depth ${segs.size} exceeds ${FlushPathWorkBudget.MAX_SPLITS_PER_DIR}); cannot safely verify path freshness",
+            )
+        }
         for (k in 0 until segs.size) {
+            budget.consumeWork(1)
             val tableSeg = segs.subList(k, segs.size).joinToString("/")
             val schemaSeg = segs.subList(0, k).joinToString("/")
-            val schemaMatch = if (schemaSeg.isEmpty()) {
-                blankSch
-            } else {
-                sch.PATH_IS_RELATIVE.eq(true).and(sch.PATH.`in`(dirVariants(schemaSeg)))
-            }
-            cond = cond.or(
-                tab.PATH_IS_RELATIVE.eq(true)
-                    .and(tab.PATH.`in`(dirVariants(tableSeg)))
-                    .and(schemaMatch),
-            )
+            val schemaMatch = if (schemaSeg.isEmpty()) blankSch else sch.PATH_IS_RELATIVE.eq(true).and(sch.PATH.`in`(dirVariants(schemaSeg)))
+            cond = cond.or(tab.PATH_IS_RELATIVE.eq(true).and(tab.PATH.`in`(dirVariants(tableSeg))).and(schemaMatch))
         }
         return cond
     }
@@ -407,6 +565,8 @@ internal object FlushInlinedSiblingPathResolver {
         reads: JdbcDucklakeReadContext,
         tableIds: List<Long>,
         fileRels: Set<String>,
+        siblingAbsDir: String?,
+        budget: FlushPathWorkBudget,
     ) {
         val candidates = LinkedHashSet<String>(fileRels.size * 2)
         for (rel in fileRels) {
@@ -418,12 +578,14 @@ internal object FlushInlinedSiblingPathResolver {
             DUCKLAKE_DATA_FILE.TABLE_ID.`in`(tableIds)
                 .and(DUCKLAKE_DATA_FILE.PATH_IS_RELATIVE.eq(true).or(DUCKLAKE_DATA_FILE.PATH_IS_RELATIVE.isNull)),
             candidates, preflightMultiChunk = false, checkNonCanonicalAliases = true,
+            aliasBaseDir = siblingAbsDir, budget = budget,
         ) { found -> "flushInlinedDataWithSnapshots: output path $found is already registered in ducklake_data_file" }
         rejectFirstChunkMatch(
             ctx, reads, DUCKLAKE_DELETE_FILE, DUCKLAKE_DELETE_FILE.PATH,
             DUCKLAKE_DELETE_FILE.TABLE_ID.`in`(tableIds)
                 .and(DUCKLAKE_DELETE_FILE.PATH_IS_RELATIVE.eq(true).or(DUCKLAKE_DELETE_FILE.PATH_IS_RELATIVE.isNull)),
             candidates, preflightMultiChunk = false, checkNonCanonicalAliases = true,
+            aliasBaseDir = siblingAbsDir, budget = budget,
         ) { found -> "flushInlinedDataWithSnapshots: output path $found is already registered in ducklake_delete_file" }
     }
 
@@ -431,10 +593,7 @@ internal object FlushInlinedSiblingPathResolver {
         if ((row.tablePath?.length ?: 0) > DucklakeCleanupLimits.MAX_PATH_LENGTH ||
             (row.schemaPath?.length ?: 0) > DucklakeCleanupLimits.MAX_PATH_LENGTH
         ) {
-            invalid(
-                "flushInlinedDataWithSnapshots: oversized path in ducklake_table/ducklake_schema; " +
-                    "cannot safely verify path freshness",
-            )
+            invalid("flushInlinedDataWithSnapshots: oversized path in ducklake_table/ducklake_schema; cannot safely verify path freshness")
         }
     }
 
@@ -447,8 +606,7 @@ internal object FlushInlinedSiblingPathResolver {
         if (row.schemaPath?.isNotBlank() == true && row.schemaPathRel != true) return null
         if (row.tablePath?.isNotBlank() == true && row.tablePathRel != true) return null
         return computeRelativeToRoot(row.schemaPath, row.schemaPathRel, row.tablePath, row.tablePathRel)
-            ?.let(::normalizePath)
-            .orEmpty()
+            ?.let(::normalizePath).orEmpty()
     }
 
     private fun addDirectoryCandidates(
@@ -456,10 +614,12 @@ internal object FlushInlinedSiblingPathResolver {
         normDataRoot: String?,
         underRootDirs: MutableMap<String, MutableSet<String>>,
         externalDirs: MutableMap<String, MutableSet<String>>,
+        budget: FlushPathWorkBudget,
     ) {
         val split = splitAbsPath(resolvedPath) ?: return
         val (prefix, segs) = split
         if (segs.isEmpty()) return
+        budget.consumeWork(segs.size)
         for (idx in (segs.size - 1) downTo 0) {
             val dir = canonicalDir(if (idx == 0) prefix else prefix + segs.subList(0, idx).joinToString("/"))
             val rel = segs.subList(idx, segs.size).joinToString("/")
@@ -474,9 +634,11 @@ internal object FlushInlinedSiblingPathResolver {
     private fun addRelativeDirectoryCandidates(
         combinedRelPath: String,
         target: MutableMap<String, MutableSet<String>>,
+        budget: FlushPathWorkBudget,
     ) {
         val segs = combinedRelPath.split('/').filter { it.isNotEmpty() }
         if (segs.isEmpty()) return
+        budget.consumeWork(segs.size)
         for (idx in (segs.size - 1) downTo 0) {
             val dir = segs.subList(0, idx).joinToString("/")
             val rel = segs.subList(idx, segs.size).joinToString("/")
