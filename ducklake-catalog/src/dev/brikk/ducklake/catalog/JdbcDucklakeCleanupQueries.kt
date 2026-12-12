@@ -297,7 +297,9 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
 
     fun removeScheduledFileRows(dataFileIds: Collection<Long>) {
         val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION
-        metadata.execute(dsl, dsl.deleteFrom(sched).where(sched.DATA_FILE_ID.`in`(dataFileIds)))
+        dataFileIds.distinct().chunked(ID_DELETE_CHUNK_SIZE).forEach { chunk ->
+            metadata.execute(dsl, dsl.deleteFrom(sched).where(sched.DATA_FILE_ID.`in`(chunk)))
+        }
     }
 
     /**
@@ -402,6 +404,7 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
 
     companion object {
         private const val MUTATION_CHUNK_SIZE = 64
+        private const val ID_DELETE_CHUNK_SIZE = 512
         private const val NANOS_PER_MICROSECOND = 1000
     }
 }

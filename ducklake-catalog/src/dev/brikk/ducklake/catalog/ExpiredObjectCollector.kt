@@ -82,7 +82,14 @@ internal class ExpiredObjectCollector(
     private fun budgetLeft(): Int = (maxFiles - processed - pageProcessed).coerceAtLeast(0)
 
     fun runCatalogWide(): Boolean =
-        deadTables() && deadDataFiles() && deadDeleteFiles() && deadSchemaViewMacroMetadata()
+        deadTables() &&
+            deadDataFiles() &&
+            deadDeleteFiles() &&
+            deadViews() &&
+            deadMacros() &&
+            deadTags() &&
+            orphanNameMappings() &&
+            deadSchemas()
 
     private fun inScope(tableId: Field<Long?>): Condition = onlyTable?.let { tableId.eq(it) } ?: DSL.trueCondition()
 
@@ -90,28 +97,33 @@ internal class ExpiredObjectCollector(
     fun deadTables(): Boolean {
         var after = -1L
         while (true) {
-            val page = deadTablePage(after)
+            if (budgetLeft() == 0) return deadTablePage(after, 1).isEmpty()
+            val page = deadTablePage(after, minOf(GC_PAGE, budgetLeft()))
             if (page.isEmpty()) return true
             if (!page.all(::expireTable)) return false
             after = page.last()
         }
     }
 
-    private fun deadTablePage(after: Long): List<Long> =
+    private fun deadTablePage(after: Long, limit: Int): List<Long> =
         inMaintenanceTransaction("find expired tables") { ctx ->
-            if (onlyTable == null) expired(ctx).findDeadTableIds(after, GC_PAGE)
+            if (onlyTable == null) expired(ctx).findDeadTableIds(after, limit)
             else expired(ctx).findDeadTableIds(onlyTable - 1, 1).filter { it == onlyTable && it > after }
         }
 
-    /** False when the file budget runs out before all of the table's files are scheduled. */
+    /** False when the budget runs out before all of the table's files and metadata are processed. */
     private fun expireTable(tableId: Long): Boolean {
         if (!tableFiles(tableId)) return false
+        if (budgetLeft() == 0) return false
         val inlined = inPage("expire table metadata") { ctx ->
             val expired = expired(ctx)
             // Re-check inside the transaction that deletes the metadata.
             if (expired.findDeadTableIds(tableId - 1, 1) != listOf(tableId)) return@inPage emptyList()
             expired.deadInlinedTableNames(listOf(tableId))
-                .also { expired.deleteDeadTableMetadata(listOf(tableId)) }
+                .also {
+                    expired.deleteDeadTableMetadata(listOf(tableId))
+                    pageProcessed += 1
+                }
         }
         transactions.autocommit { ctx -> expired(ctx).dropDeadInlinedTables(inlined) }
         return true
@@ -190,11 +202,58 @@ internal class ExpiredObjectCollector(
         }
     }
 
-    fun deadSchemaViewMacroMetadata(): Boolean {
-        inMaintenanceTransaction("expire schema, view and macro metadata") { ctx ->
-            expired(ctx).deleteDeadSchemaViewMacroMetadata()
+    fun deadViews(): Boolean = pageMetadata(
+        operation = "expire view metadata",
+        findPage = { expired, after, limit -> expired.findDeadViewIds(after, limit) },
+        deletePage = { expired, ids -> expired.deleteDeadViews(ids) },
+    )
+
+    fun deadMacros(): Boolean = pageMetadata(
+        operation = "expire macro metadata",
+        findPage = { expired, after, limit -> expired.findDeadMacroIds(after, limit) },
+        deletePage = { expired, ids -> expired.deleteDeadMacros(ids) },
+    )
+
+    fun deadTags(): Boolean = pageMetadata(
+        operation = "expire tag metadata",
+        findPage = { expired, after, limit -> expired.findDeadTagKeys(after, limit) },
+        deletePage = { expired, keys -> expired.deleteDeadTags(keys) },
+    )
+
+    fun orphanNameMappings(): Boolean = pageMetadata(
+        operation = "expire name-mapping metadata",
+        findPage = { expired, after, limit -> expired.findOrphanNameMappingIds(after, limit) },
+        deletePage = { expired, ids -> expired.deleteOrphanNameMappings(ids) },
+    )
+
+    fun deadSchemas(): Boolean = pageMetadata(
+        operation = "expire schema metadata",
+        findPage = { expired, after, limit -> expired.findRemovableDeadSchemaIds(after, limit) },
+        deletePage = { expired, ids -> expired.deleteRemovableDeadSchemas(ids) },
+    )
+
+    private fun <K> pageMetadata(
+        operation: String,
+        findPage: (JdbcDucklakeExpiredObjects, K?, Int) -> List<K>,
+        deletePage: (JdbcDucklakeExpiredObjects, List<K>) -> Unit,
+    ): Boolean {
+        var after: K? = null
+        while (true) {
+            if (budgetLeft() == 0) {
+                return inMaintenanceTransaction("probe $operation") { ctx ->
+                    findPage(expired(ctx), after, 1).isEmpty()
+                }
+            }
+            val last = inPage(operation) { ctx ->
+                val expired = expired(ctx)
+                val keys = findPage(expired, after, minOf(GC_PAGE, budgetLeft()))
+                if (keys.isEmpty()) return@inPage null
+                deletePage(expired, keys)
+                pageProcessed += keys.size
+                keys.last()
+            } ?: return true
+            after = last
         }
-        return true
     }
 
     /**

@@ -62,8 +62,11 @@ internal class JdbcDucklakeExpiredObjects(private val ctx: DSLContext, private v
         val delete = DUCKLAKE_DELETE_FILE.`as`("delf")
         // Each probe is bounded: DISTINCT table ids above the cursor, LIMIT applied in SQL.
         fun page(table: Table<*>, tableId: Field<Long?>, begin: Field<Long?>, end: Field<Long?>) =
-            ctx.selectDistinct(tableId).from(table).where(tableId.gt(after)).and(noSurvivor(begin, end))
-                .orderBy(tableId).limit(limit).fetch(tableId).filterNotNull()
+            metadata.fetch(
+                ctx,
+                ctx.selectDistinct(tableId).from(table).where(tableId.gt(after)).and(noSurvivor(begin, end))
+                    .orderBy(tableId).limit(limit),
+            ) { it.get(tableId) }.filterNotNull()
         val fromData = page(data, data.TABLE_ID, data.BEGIN_SNAPSHOT, data.END_SNAPSHOT)
         val fromDelete = page(delete, delete.TABLE_ID, delete.BEGIN_SNAPSHOT, delete.END_SNAPSHOT)
         val deadTables = findDeadTableIds(after, limit)
@@ -78,7 +81,7 @@ internal class JdbcDucklakeExpiredObjects(private val ctx: DSLContext, private v
         val surv2 = DUCKLAKE_SNAPSHOT.`as`("surv2")
         val survivesT2 = DSL.exists(ctx.selectOne().from(surv2)
             .where(surv2.SNAPSHOT_ID.ge(t2.BEGIN_SNAPSHOT)).and(surv2.SNAPSHOT_ID.lt(t2.END_SNAPSHOT)))
-        return ctx.selectDistinct(t1.TABLE_ID).from(t1)
+        val query = ctx.selectDistinct(t1.TABLE_ID).from(t1)
             .where(t1.END_SNAPSHOT.isNotNull).and(t1.TABLE_ID.gt(after))
             .and(DSL.notExists(ctx.selectOne().from(surv)
                 .where(surv.SNAPSHOT_ID.ge(t1.BEGIN_SNAPSHOT)).and(surv.SNAPSHOT_ID.lt(t1.END_SNAPSHOT))))
@@ -86,7 +89,7 @@ internal class JdbcDucklakeExpiredObjects(private val ctx: DSLContext, private v
                 .where(t2.TABLE_ID.eq(t1.TABLE_ID))
                 .and(t2.END_SNAPSHOT.isNull.or(survivesT2))))
             .orderBy(t1.TABLE_ID).limit(limit)
-            .fetch(t1.TABLE_ID)
+        return metadata.fetch(ctx, query) { it.get(t1.TABLE_ID) }.filterNotNull()
     }
 
     /** Deletes every `table_id`-keyed metadata row of fully-expired dropped tables. */
@@ -163,117 +166,187 @@ internal class JdbcDucklakeExpiredObjects(private val ctx: DSLContext, private v
         }
     }
 
-    /**
-     * Dead schema/view/macro/tag metadata plus name-mapping rows orphaned by [deleteDeadTableMetadata].
-     * Views and macros are versioned like tables (same half-open survivor test); a schema has a single
-     * PK row. Runs after the table-metadata cleanup so it sees that state: a dead schema can only go
-     * once its tables' rows are gone, and an orphaned name mapping is one whose `mapping_id` lost its
-     * `ducklake_column_mapping` owner.
-     */
-    fun deleteDeadSchemaViewMacroMetadata() {
-        val deadViewIds = findDeadViewIds()
-        if (deadViewIds.isNotEmpty()) {
-            metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_VIEW).where(DUCKLAKE_VIEW.VIEW_ID.`in`(deadViewIds)))
-        }
-        val deadMacroIds = findDeadMacroIds()
-        if (deadMacroIds.isNotEmpty()) {
-            metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_MACRO_IMPL)
-                .where(DUCKLAKE_MACRO_IMPL.MACRO_ID.`in`(deadMacroIds)))
-            metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_MACRO_PARAMETERS)
-                .where(DUCKLAKE_MACRO_PARAMETERS.MACRO_ID.`in`(deadMacroIds)))
-            metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_MACRO).where(DUCKLAKE_MACRO.MACRO_ID.`in`(deadMacroIds)))
-        }
-        // Upstream removes dead ducklake_tag rows with the same half-open survivor test.
-        val surv = DUCKLAKE_SNAPSHOT.`as`("tagsurv")
-        metadata.execute(
-            ctx,
-            ctx.deleteFrom(DUCKLAKE_TAG)
-                .where(DUCKLAKE_TAG.END_SNAPSHOT.isNotNull)
-                .andNotExists(
-                    ctx.selectOne().from(surv)
-                        .where(surv.SNAPSHOT_ID.ge(DUCKLAKE_TAG.BEGIN_SNAPSHOT))
-                        .and(surv.SNAPSHOT_ID.lt(DUCKLAKE_TAG.END_SNAPSHOT)),
-                ),
-        )
-        // mapping_id originates in ducklake_column_mapping, so one without an owner there is dead.
-        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_NAME_MAPPING)
-            .where(DUCKLAKE_NAME_MAPPING.MAPPING_ID.notIn(
-                ctx.select(DUCKLAKE_COLUMN_MAPPING.MAPPING_ID).from(DUCKLAKE_COLUMN_MAPPING))))
-        deleteDeadSchemas()
-    }
-
-    /**
-     * Dead schemas last: every row dead and nothing (live or dead-but-surviving) still references the
-     * schema_id. The survivor test already implies emptiness; the extra check keeps the delete from
-     * ever stranding a referencing row.
-     */
-    private fun deleteDeadSchemas() {
-        val deadSchemaIds = findDeadSchemaIds()
-        if (deadSchemaIds.isEmpty()) return
-        val tab = DUCKLAKE_TABLE.`as`("tab")
-        val vw = DUCKLAKE_VIEW.`as`("vw")
-        val mac = DUCKLAKE_MACRO.`as`("mac")
-        val referenced: Set<Long> = (
-            ctx.select(tab.SCHEMA_ID).from(tab).where(tab.SCHEMA_ID.`in`(deadSchemaIds)).fetch(tab.SCHEMA_ID) +
-                ctx.select(vw.SCHEMA_ID).from(vw).where(vw.SCHEMA_ID.`in`(deadSchemaIds)).fetch(vw.SCHEMA_ID) +
-                ctx.select(mac.SCHEMA_ID).from(mac).where(mac.SCHEMA_ID.`in`(deadSchemaIds)).fetch(mac.SCHEMA_ID)
-            ).filterNotNull().toSet()
-        val removable = deadSchemaIds.filterNot { it in referenced }
-        if (removable.isNotEmpty()) {
-            metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_SCHEMA).where(DUCKLAKE_SCHEMA.SCHEMA_ID.`in`(removable)))
-        }
-    }
-
-    private fun findDeadViewIds(): List<Long> {
+    /** One bounded page (ascending, ids after [after]) of fully-expired views. */
+    fun findDeadViewIds(after: Long?, limit: Int): List<Long> {
         val v1 = DUCKLAKE_VIEW.`as`("v1")
         val v2 = DUCKLAKE_VIEW.`as`("v2")
         val surv = DUCKLAKE_SNAPSHOT.`as`("surv")
         val surv2 = DUCKLAKE_SNAPSHOT.`as`("surv2")
         val survivesV2 = DSL.exists(ctx.selectOne().from(surv2)
             .where(surv2.SNAPSHOT_ID.ge(v2.BEGIN_SNAPSHOT)).and(surv2.SNAPSHOT_ID.lt(v2.END_SNAPSHOT)))
-        return ctx.select(v1.VIEW_ID).from(v1)
+        val query = ctx.selectDistinct(v1.VIEW_ID).from(v1)
             .where(v1.END_SNAPSHOT.isNotNull)
+            .and(after?.let { v1.VIEW_ID.gt(it) } ?: v1.VIEW_ID.isNotNull)
             .and(DSL.notExists(ctx.selectOne().from(surv)
                 .where(surv.SNAPSHOT_ID.ge(v1.BEGIN_SNAPSHOT)).and(surv.SNAPSHOT_ID.lt(v1.END_SNAPSHOT))))
             .and(DSL.notExists(ctx.selectOne().from(v2)
                 .where(v2.VIEW_ID.eq(v1.VIEW_ID))
                 .and(v2.END_SNAPSHOT.isNull.or(survivesV2))))
-            .fetch(v1.VIEW_ID)
-            .distinct()
+            .orderBy(v1.VIEW_ID)
+            .limit(limit)
+        return metadata.fetch(ctx, query) { it.get(v1.VIEW_ID) }.filterNotNull()
     }
 
-    private fun findDeadMacroIds(): List<Long> {
+    fun deleteDeadViews(deadViewIds: List<Long>) {
+        if (deadViewIds.isEmpty()) return
+        metadata.execute(
+            ctx,
+            ctx.deleteFrom(DUCKLAKE_VIEW)
+                .where(DUCKLAKE_VIEW.VIEW_ID.`in`(deadViewIds))
+                .and(noSurvivor(DUCKLAKE_VIEW.BEGIN_SNAPSHOT, DUCKLAKE_VIEW.END_SNAPSHOT)),
+        )
+    }
+
+    /** One bounded page (ascending, ids after [after]) of fully-expired macros. */
+    fun findDeadMacroIds(after: Long?, limit: Int): List<Long> {
         val m1 = DUCKLAKE_MACRO.`as`("m1")
         val m2 = DUCKLAKE_MACRO.`as`("m2")
         val surv = DUCKLAKE_SNAPSHOT.`as`("surv")
         val surv2 = DUCKLAKE_SNAPSHOT.`as`("surv2")
         val survivesM2 = DSL.exists(ctx.selectOne().from(surv2)
             .where(surv2.SNAPSHOT_ID.ge(m2.BEGIN_SNAPSHOT)).and(surv2.SNAPSHOT_ID.lt(m2.END_SNAPSHOT)))
-        return ctx.select(m1.MACRO_ID).from(m1)
+        val query = ctx.selectDistinct(m1.MACRO_ID).from(m1)
             .where(m1.END_SNAPSHOT.isNotNull)
+            .and(after?.let { m1.MACRO_ID.gt(it) } ?: m1.MACRO_ID.isNotNull)
             .and(DSL.notExists(ctx.selectOne().from(surv)
                 .where(surv.SNAPSHOT_ID.ge(m1.BEGIN_SNAPSHOT)).and(surv.SNAPSHOT_ID.lt(m1.END_SNAPSHOT))))
             .and(DSL.notExists(ctx.selectOne().from(m2)
                 .where(m2.MACRO_ID.eq(m1.MACRO_ID))
                 .and(m2.END_SNAPSHOT.isNull.or(survivesM2))))
-            .fetch(m1.MACRO_ID)
-            .distinct()
+            .orderBy(m1.MACRO_ID)
+            .limit(limit)
+        return metadata.fetch(ctx, query) { it.get(m1.MACRO_ID) }.filterNotNull()
     }
 
-    private fun findDeadSchemaIds(): List<Long> {
+    fun deleteDeadMacros(deadMacroIds: List<Long>) {
+        if (deadMacroIds.isEmpty()) return
+        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_MACRO_IMPL)
+            .where(DUCKLAKE_MACRO_IMPL.MACRO_ID.`in`(deadMacroIds)))
+        metadata.execute(ctx, ctx.deleteFrom(DUCKLAKE_MACRO_PARAMETERS)
+            .where(DUCKLAKE_MACRO_PARAMETERS.MACRO_ID.`in`(deadMacroIds)))
+        metadata.execute(
+            ctx,
+            ctx.deleteFrom(DUCKLAKE_MACRO)
+                .where(DUCKLAKE_MACRO.MACRO_ID.`in`(deadMacroIds))
+                .and(noSurvivor(DUCKLAKE_MACRO.BEGIN_SNAPSHOT, DUCKLAKE_MACRO.END_SNAPSHOT)),
+        )
+    }
+
+    /** One bounded page (ascending `(object_id, begin_snapshot)` after [after]) of dead tag keys. */
+    fun findDeadTagKeys(after: Pair<Long, Long>?, limit: Int): List<Pair<Long, Long>> {
+        val tag = DUCKLAKE_TAG.`as`("tag")
+        val cursor = if (after == null) {
+            tag.OBJECT_ID.isNotNull.and(tag.BEGIN_SNAPSHOT.isNotNull)
+        }
+        else {
+            tag.OBJECT_ID.gt(after.first)
+                .or(tag.OBJECT_ID.eq(after.first).and(tag.BEGIN_SNAPSHOT.gt(after.second)))
+        }
+        val query = ctx.selectDistinct(tag.OBJECT_ID, tag.BEGIN_SNAPSHOT).from(tag)
+            .where(cursor)
+            .and(noSurvivor(tag.BEGIN_SNAPSHOT, tag.END_SNAPSHOT))
+            .orderBy(tag.OBJECT_ID, tag.BEGIN_SNAPSHOT)
+            .limit(limit)
+        return metadata.fetch(ctx, query) { row ->
+            val objectId = row.get(tag.OBJECT_ID)
+            val beginSnapshot = row.get(tag.BEGIN_SNAPSHOT)
+            if (objectId != null && beginSnapshot != null) objectId to beginSnapshot else null
+        }.filterNotNull()
+    }
+
+    fun deleteDeadTags(keys: List<Pair<Long, Long>>) {
+        if (keys.isEmpty()) return
+        val tag = DUCKLAKE_TAG
+        val surv = DUCKLAKE_SNAPSHOT.`as`("tagsurv")
+        val dead = tag.END_SNAPSHOT.isNotNull.andNotExists(
+            ctx.selectOne().from(surv)
+                .where(surv.SNAPSHOT_ID.ge(tag.BEGIN_SNAPSHOT))
+                .and(surv.SNAPSHOT_ID.lt(tag.END_SNAPSHOT)),
+        )
+        keys.chunked(TAG_DELETE_CHUNK_SIZE).forEach { chunk ->
+            val selected = chunk.map { (objectId, beginSnapshot) ->
+                tag.OBJECT_ID.eq(objectId).and(tag.BEGIN_SNAPSHOT.eq(beginSnapshot))
+            }
+            metadata.execute(ctx, ctx.deleteFrom(tag).where(DSL.or(selected)).and(dead))
+        }
+    }
+
+    /**
+     * One bounded page (ascending, ids after [after]) of orphaned `ducklake_name_mapping` ids.
+     * Uses `NOT EXISTS` rather than `NOT IN` so a NULL `ducklake_column_mapping.mapping_id`
+     * cannot suppress orphan cleanup via SQL three-valued logic.
+     */
+    fun findOrphanNameMappingIds(after: Long?, limit: Int): List<Long> {
+        val nm = DUCKLAKE_NAME_MAPPING.`as`("nm")
+        val cm = DUCKLAKE_COLUMN_MAPPING.`as`("cm")
+        val query = ctx.selectDistinct(nm.MAPPING_ID).from(nm)
+            .where(after?.let { nm.MAPPING_ID.gt(it) } ?: nm.MAPPING_ID.isNotNull)
+            .andNotExists(ctx.selectOne().from(cm).where(cm.MAPPING_ID.eq(nm.MAPPING_ID)))
+            .orderBy(nm.MAPPING_ID)
+            .limit(limit)
+        return metadata.fetch(ctx, query) { it.get(nm.MAPPING_ID) }.filterNotNull()
+    }
+
+    fun deleteOrphanNameMappings(mappingIds: List<Long>) {
+        if (mappingIds.isEmpty()) return
+        val nm = DUCKLAKE_NAME_MAPPING
+        val cm = DUCKLAKE_COLUMN_MAPPING.`as`("cm")
+        metadata.execute(
+            ctx,
+            ctx.deleteFrom(nm)
+                .where(nm.MAPPING_ID.`in`(mappingIds))
+                .andNotExists(ctx.selectOne().from(cm).where(cm.MAPPING_ID.eq(nm.MAPPING_ID))),
+        )
+    }
+
+    /**
+     * One bounded page (ascending, ids after [after]) of fully-expired schemas that have no
+     * referencing rows in `ducklake_table`, `ducklake_view`, or `ducklake_macro`. Filtering
+     * references in SQL avoids unbounded reference scans and prevents still-referenced dead
+     * schemas from starving later removable schemas.
+     */
+    fun findRemovableDeadSchemaIds(after: Long?, limit: Int): List<Long> {
         val s1 = DUCKLAKE_SCHEMA.`as`("s1")
-        val surv = DUCKLAKE_SNAPSHOT.`as`("surv")
-        // ducklake_schema has a PK on schema_id, so a dead schema is simply an end-snapshotted row with
-        // no surviving snapshot in [begin, end).
-        return ctx.select(s1.SCHEMA_ID).from(s1)
-            .where(s1.END_SNAPSHOT.isNotNull)
-            .and(DSL.notExists(ctx.selectOne().from(surv)
-                .where(surv.SNAPSHOT_ID.ge(s1.BEGIN_SNAPSHOT)).and(surv.SNAPSHOT_ID.lt(s1.END_SNAPSHOT))))
-            .fetch(s1.SCHEMA_ID)
-            .distinct()
+        val s2 = DUCKLAKE_SCHEMA.`as`("s2")
+        val surv2 = DUCKLAKE_SNAPSHOT.`as`("surv2")
+        val tab = DUCKLAKE_TABLE.`as`("tab")
+        val vw = DUCKLAKE_VIEW.`as`("vw")
+        val mac = DUCKLAKE_MACRO.`as`("mac")
+        val survivesS2 = DSL.exists(ctx.selectOne().from(surv2)
+            .where(surv2.SNAPSHOT_ID.ge(s2.BEGIN_SNAPSHOT)).and(surv2.SNAPSHOT_ID.lt(s2.END_SNAPSHOT)))
+        val query = ctx.selectDistinct(s1.SCHEMA_ID).from(s1)
+            .where(after?.let { s1.SCHEMA_ID.gt(it) } ?: s1.SCHEMA_ID.isNotNull)
+            .and(noSurvivor(s1.BEGIN_SNAPSHOT, s1.END_SNAPSHOT))
+            .andNotExists(ctx.selectOne().from(s2)
+                .where(s2.SCHEMA_ID.eq(s1.SCHEMA_ID))
+                .and(s2.END_SNAPSHOT.isNull.or(survivesS2)))
+            .andNotExists(ctx.selectOne().from(tab).where(tab.SCHEMA_ID.eq(s1.SCHEMA_ID)))
+            .andNotExists(ctx.selectOne().from(vw).where(vw.SCHEMA_ID.eq(s1.SCHEMA_ID)))
+            .andNotExists(ctx.selectOne().from(mac).where(mac.SCHEMA_ID.eq(s1.SCHEMA_ID)))
+            .orderBy(s1.SCHEMA_ID)
+            .limit(limit)
+        return metadata.fetch(ctx, query) { it.get(s1.SCHEMA_ID) }.filterNotNull()
+    }
+
+    fun deleteRemovableDeadSchemas(schemaIds: List<Long>) {
+        if (schemaIds.isEmpty()) return
+        val sch = DUCKLAKE_SCHEMA
+        val tab = DUCKLAKE_TABLE.`as`("tab")
+        val vw = DUCKLAKE_VIEW.`as`("vw")
+        val mac = DUCKLAKE_MACRO.`as`("mac")
+        metadata.execute(
+            ctx,
+            ctx.deleteFrom(sch)
+                .where(sch.SCHEMA_ID.`in`(schemaIds))
+                .and(noSurvivor(sch.BEGIN_SNAPSHOT, sch.END_SNAPSHOT))
+                .andNotExists(ctx.selectOne().from(tab).where(tab.SCHEMA_ID.eq(sch.SCHEMA_ID)))
+                .andNotExists(ctx.selectOne().from(vw).where(vw.SCHEMA_ID.eq(sch.SCHEMA_ID)))
+                .andNotExists(ctx.selectOne().from(mac).where(mac.SCHEMA_ID.eq(sch.SCHEMA_ID))),
+        )
     }
 
     private companion object {
         val log: System.Logger = System.getLogger(JdbcDucklakeCatalog::class.java.name)
+        const val TAG_DELETE_CHUNK_SIZE = 64
     }
 }
