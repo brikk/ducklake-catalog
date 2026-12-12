@@ -287,7 +287,19 @@ internal object FlushPathIdentity {
     }
 
     fun nonCanonicalPathCondition(pathField: Field<String?>): Condition {
-        val schemeStripped = DSL.replace(pathField, DSL.inline("://"), DSL.inline("_"))
+        val schemePos = DSL.position(pathField, DSL.inline("://"))
+        val colonPos = DSL.position(pathField, DSL.inline(":"))
+        val slashPos = DSL.position(pathField, DSL.inline("/"))
+        val spacePos = DSL.position(pathField, DSL.inline(" "))
+        val firstChar = DSL.lower(DSL.substring(pathField, 1, 1))
+        val hasLeadingScheme = schemePos.gt(1)
+            .and(colonPos.eq(schemePos))
+            .and(slashPos.eq(schemePos.plus(1)))
+            .and(spacePos.eq(0).or(spacePos.gt(schemePos)))
+            .and(firstChar.between(DSL.inline("a"), DSL.inline("z")))
+        val afterScheme = DSL.substring(pathField, schemePos.plus(3), DucklakeCleanupLimits.MAX_PATH_LENGTH + 1)
+        val repeatedSlash = hasLeadingScheme.and(afterScheme.like("%//%"))
+            .or(hasLeadingScheme.not().and(pathField.like("%//%")))
         return pathField.like("%/../%")
             .or(pathField.like("%/./%"))
             .or(pathField.like("./%"))
@@ -296,7 +308,7 @@ internal object FlushPathIdentity {
             .or(pathField.like("%/.."))
             .or(pathField.eq("."))
             .or(pathField.eq(".."))
-            .or(schemeStripped.like("%//%"))
+            .or(repeatedSlash)
     }
 
     fun parentTraversalCondition(pathField: Field<String?>): Condition =
@@ -355,10 +367,25 @@ internal object FlushPathIdentity {
     fun hasLeadingParentTraversal(normalizedPath: String): Boolean =
         normalizedPath == ".." || normalizedPath.startsWith("../")
 
+    private fun isValidSchemeChar(ch: Char): Boolean = when (ch) {
+        in 'a'..'z', in 'A'..'Z', in '0'..'9', '+', '-', '.' -> true
+        else -> false
+    }
+
+    private fun hasValidLeadingScheme(raw: String, schemeIdx: Int): Boolean {
+        if (schemeIdx <= 0) return false
+        val first = raw[0]
+        if (first !in 'a'..'z' && first !in 'A'..'Z') return false
+        for (i in 1 until schemeIdx) {
+            if (!isValidSchemeChar(raw[i])) return false
+        }
+        return true
+    }
+
     fun splitAbsolutePrefix(raw: String): Pair<String, String> {
         val schemeIdx = raw.indexOf("://")
         return when {
-            schemeIdx > 0 -> {
+            hasValidLeadingScheme(raw, schemeIdx) -> {
                 val slashAfterAuthority = raw.indexOf('/', schemeIdx + 3)
                 if (slashAfterAuthority < 0) raw.trimEnd('/') to ""
                 else raw.substring(0, slashAfterAuthority + 1) to raw.substring(slashAfterAuthority + 1)

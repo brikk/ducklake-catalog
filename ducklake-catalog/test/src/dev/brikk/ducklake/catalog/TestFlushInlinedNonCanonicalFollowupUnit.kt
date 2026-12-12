@@ -170,4 +170,99 @@ internal class TestFlushInlinedNonCanonicalFollowupUnit {
             }.isInstanceOf(DucklakeInvalidOperationException::class.java)
                 .hasMessageContaining("ducklake_files_scheduled_for_deletion")
         }
+
+    @Test
+    fun embeddedSchemeDelimiterInPosixPathNormalizesAndRejectsAliasesInDuckDb() =
+        database { ctx, reads, _ ->
+            ctx.execute("UPDATE ducklake_metadata SET value = '/lake' WHERE key = 'data_path'")
+            ctx.execute("INSERT INTO ducklake_inlined_data_tables VALUES (1, 'ducklake_inlined_data_1_0', 0)")
+            ctx.execute("CREATE TABLE ducklake_inlined_data_1_0 (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT)")
+            ctx.execute("INSERT INTO ducklake_inlined_data_1_0 VALUES (0, 1, 2)")
+
+            // Registered paths with embedded '://' in POSIX / file: / relative payloads.
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (10, 1, 1, NULL, 1, '/lake/foo://bar/abs-data.parquet', false)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (11, 1, 1, NULL, 1, 'file:/lake/foo://bar/file1-data.parquet', false)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (12, 1, 1, NULL, 1, 'file:///lake/foo://bar/file3-data.parquet', false)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (13, 1, 1, NULL, 1, 'sub/foo://bar/rel-data.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_delete_file VALUES (14, 1, 1, NULL, 10, 1, 1, '/lake/foo://bar/abs-del.parquet', false)")
+            ctx.execute("INSERT INTO ducklake_table VALUES (500, 1, 0, '/lake/foo://bar/', false)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (15, 500, 1, NULL, 1, 'sib-data.parquet', true)")
+            ctx.execute(
+                "INSERT INTO ducklake_files_scheduled_for_deletion VALUES " +
+                    "(20, '/lake/foo://bar/queued.parquet', false), " +
+                    "(21, 'file:///lake/foo://bar/queued3.parquet', false)",
+            )
+
+            fun absFrag(path: String) = DucklakeWriteFragment(
+                path = path, pathIsRelative = false, fileFormat = "parquet", fileSizeBytes = 100L,
+                footerSize = 0L, recordCount = 1L, columnStats = emptyList(), partitionValues = emptyMap(),
+                partitionId = null, nameMap = null,
+            )
+            val freshDel = DucklakeDeleteFragment(0L, "fresh-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)
+
+            // Fresh path with single ':' succeeds.
+            assertThat(
+                FlushInlinedDataValidator.validateInTransaction(
+                    ctx, reads, tableId = 1L,
+                    files = listOf(FlushedInlinedFile(absFrag("/lake/foo:/bar/fresh.parquet"), 1L, 1L, 0L, freshDel)),
+                    existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                ).inlineTablesToDrain,
+            ).hasSize(1)
+
+            // Every POSIX single-slash spelling must collide with its embedded '://' alias in DuckDB.
+            for ((badFile, expectedMsg) in listOf(
+                FlushedInlinedFile(absFrag("/lake/foo:/bar/abs-data.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(absFrag("/lake/foo:/bar/file1-data.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(absFrag("/lake/foo:/bar/file3-data.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(DucklakeWriteFragment("sub/foo:/bar/rel-data.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(absFrag("/lake/foo:/bar/abs-del.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_delete_file",
+                FlushedInlinedFile(absFrag("/lake/foo:/bar/sib-data.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(absFrag("/lake/foo:/bar/queued.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_files_scheduled_for_deletion",
+                FlushedInlinedFile(absFrag("/lake/foo:/bar/queued3.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_files_scheduled_for_deletion",
+            )) {
+                assertThatThrownBy {
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L, files = listOf(badFile),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    )
+                }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining(expectedMsg)
+            }
+
+            // Same-flush collision between embedded '://' and collapsed ':/' rejects, and rejectQueuedOutputs rejects too.
+            assertThatThrownBy {
+                FlushInlinedPathValidator.validateFreshPathsInTransaction(
+                    ctx, reads, tableId = 1L,
+                    files = listOf(
+                        FlushedInlinedFile(absFrag("/lake/foo://bar/same.parquet"), 1L, 1L, 0L, null),
+                        FlushedInlinedFile(absFrag("/lake/foo:/bar/same.parquet"), 1L, 1L, 0L, null),
+                    ),
+                    existingFileDeletes = emptyList(),
+                )
+            }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("collides with another output in the same flush")
+
+            assertThatThrownBy {
+                FlushInlinedPathValidator.rejectQueuedOutputs(ctx, reads, setOf("/lake/foo:/bar/queued.parquet"))
+            }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("ducklake_files_scheduled_for_deletion")
+        }
+
+    @Test
+    fun inlineFlushChargesOutputCountBeforeExpandingCandidatesEvenWithEmptyQueue() =
+        database { ctx, reads, recording ->
+            ctx.execute("UPDATE ducklake_metadata SET value = '/lake' WHERE key = 'data_path'")
+            val deletes = (0L until 4_097L).map { i ->
+                DucklakeDeleteFragment(i, "del_$i.parquet", 1L, 50L, 0L, 1L, "parquet", 1L, 1L)
+            }
+            recording.reset()
+            assertThatThrownBy {
+                FlushInlinedPathValidator.validateFreshPathsInTransaction(
+                    ctx, reads, tableId = 1L, files = emptyList(), existingFileDeletes = deletes,
+                )
+            }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("path validation work budget exceeded")
+            // Budget must be charged BEFORE loading table context or expanding/probing candidates.
+            assertThat(recording.sql).isEmpty()
+        }
 }

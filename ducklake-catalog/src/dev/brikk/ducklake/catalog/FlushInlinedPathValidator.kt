@@ -161,9 +161,12 @@ internal object FlushInlinedPathValidator {
         files: List<FlushedInlinedFile>,
         existingFileDeletes: List<DucklakeDeleteFragment>,
     ) {
-        val outputs = collectOutputs(files, existingFileDeletes)
-        if (outputs.isEmpty()) return
+        val outputCount = files.sumOf { if (it.deleteFragment != null) 2 else 1 } + existingFileDeletes.size
+        if (outputCount == 0) return
         val budget = FlushPathWorkBudget()
+        // Charge output count before materializing outputs, loading context, or expanding candidate variants.
+        budget.consumeWork(outputCount)
+        val outputs = collectOutputs(files, existingFileDeletes)
         val pathCtx = loadTablePathContext(ctx, reads, tableId)
         validateResolvedOutputUniqueness(outputs, pathCtx)
 
