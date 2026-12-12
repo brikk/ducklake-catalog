@@ -665,9 +665,9 @@ internal object FlushInlinedSiblingPathResolver {
         }
     }
 
-    private fun dirVariants(dir: String): List<String> = when (dir) {
-        "" -> listOf(".", "./")
-        "/", "file:/" -> listOf(dir)
+    private fun dirVariants(dir: String): List<String> = when {
+        dir.isEmpty() -> listOf(".", "./")
+        dir == "/" || dir == "file:/" || dir.endsWith(":///") -> listOf(dir)
         else -> {
             val trimmed = dir.trimEnd('/')
             if (trimmed.isEmpty()) listOf("/") else listOf(trimmed, "$trimmed/")

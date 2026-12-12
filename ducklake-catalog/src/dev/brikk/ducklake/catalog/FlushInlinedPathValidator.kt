@@ -277,8 +277,8 @@ internal object FlushInlinedPathValidator {
         val norm = normalizePath(path)
         val (prefix, body) = splitAbsolutePrefix(norm)
         if (body.isEmpty()) {
-            return when (prefix) {
-                "/", "file:/" -> prefix
+            return when {
+                prefix == "/" || prefix == "file:/" || prefix.endsWith(":///") -> prefix
                 else -> prefix.trimEnd('/')
             }
         }

@@ -418,4 +418,63 @@ internal class TestFlushInlinedPathFollowupUnit {
                 ).hasSize(1)
             }
         }
+
+    @Test
+    fun authoritylessFileUriRootPreservesPrefixForSiblingAndQueuedDataAndDeleteCollisions() =
+        database { ctx, reads, _ ->
+            assertThat(FlushInlinedPathValidator.canonicalDir("file:///")).isEqualTo("file:///")
+            ctx.execute("UPDATE ducklake_metadata SET value = 'file:///' WHERE key = 'data_path'")
+            ctx.execute("INSERT INTO ducklake_inlined_data_tables VALUES (1, 'ducklake_inlined_data_1_0', 0)")
+            ctx.execute("CREATE TABLE ducklake_inlined_data_1_0 (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT)")
+            ctx.execute("INSERT INTO ducklake_inlined_data_1_0 VALUES (0, 1, 2)")
+
+            ctx.execute("INSERT INTO ducklake_table VALUES (2, 1, 0, 't/', true), (3, 1, 0, 'other/', true)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (20, 2, 1, NULL, 1, 'sib-data.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_delete_file VALUES (21, 2, 1, NULL, 20, 1, 1, 'sib-del.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (30, 3, 1, NULL, 1, 'other-local.parquet', true)")
+            ctx.execute(
+                "INSERT INTO ducklake_files_scheduled_for_deletion VALUES " +
+                    "(600, 'main/t/queued-rel.parquet', true), " +
+                    "(601, 'main/t/sub/../queued-alias.parquet', true), " +
+                    "(602, '../main/t/queued-esc.parquet', true), " +
+                    "(603, 'file:///main/t/sub/../queued-abs.parquet', false)",
+            )
+            val freshDel = DucklakeDeleteFragment(0L, "fresh-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)
+            val freshData = DucklakeWriteFragment("fresh.parquet", 100L, 0L, 1L, emptyList())
+            fun absFrag(path: String) = DucklakeWriteFragment(
+                path = path, pathIsRelative = false, fileFormat = "parquet", fileSizeBytes = 100L,
+                footerSize = 0L, recordCount = 1L, columnStats = emptyList(), partitionValues = emptyMap(),
+                partitionId = null, nameMap = null,
+            )
+
+            for ((badFile, expectedMsg) in listOf(
+                FlushedInlinedFile(DucklakeWriteFragment("sib-data.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(absFrag("file:///main/t/sib-data.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(freshData, 1L, 1L, 0L, DucklakeDeleteFragment(0L, "sib-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "ducklake_delete_file",
+                FlushedInlinedFile(DucklakeWriteFragment("queued-rel.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_files_scheduled_for_deletion",
+                FlushedInlinedFile(DucklakeWriteFragment("queued-alias.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "scheduled for deletion (aliased)",
+                FlushedInlinedFile(DucklakeWriteFragment("queued-esc.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "scheduled for deletion (aliased)",
+                FlushedInlinedFile(absFrag("file:///main/t/queued-esc.parquet"), 1L, 1L, 0L, freshDel) to "scheduled for deletion (aliased)",
+                FlushedInlinedFile(DucklakeWriteFragment("queued-abs.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "scheduled for deletion (aliased)",
+                FlushedInlinedFile(freshData, 1L, 1L, 0L, DucklakeDeleteFragment(0L, "queued-alias.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "scheduled for deletion (aliased)",
+            )) {
+                assertThatThrownBy {
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L, files = listOf(badFile),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    )
+                }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining(expectedMsg)
+            }
+
+            for (validName in listOf("fresh.parquet", "other-local.parquet")) {
+                assertThat(
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L,
+                        files = listOf(FlushedInlinedFile(DucklakeWriteFragment(validName, 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel)),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    ).inlineTablesToDrain,
+                ).hasSize(1)
+            }
+        }
 }
