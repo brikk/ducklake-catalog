@@ -442,4 +442,83 @@ internal class TestFlushInlinedFollowupUnit {
         }.isInstanceOf(DucklakeInvalidOperationException::class.java)
             .hasMessageContaining("recordCount")
     }
+
+    @Test
+    fun mixedCaseFileUriSchemeAndAuthorityRespectCaseSensitivityOfPathPayload() =
+        database { ctx, reads, recording ->
+            ctx.execute("UPDATE ducklake_metadata SET value = '/lake' WHERE key = 'data_path'")
+            ctx.execute("INSERT INTO ducklake_inlined_data_tables VALUES (1, 'ducklake_inlined_data_1_0', 0)")
+            ctx.execute("CREATE TABLE ducklake_inlined_data_1_0 (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT)")
+            ctx.execute("INSERT INTO ducklake_inlined_data_1_0 VALUES (0, 1, 2)")
+
+            // Mixed-case local URI sibling tables (FILE://LOCALHOST, file://LOCALHOST) + remote FILE://OTHERHOST.
+            ctx.execute("INSERT INTO ducklake_table VALUES (2, 1, 0, 'FILE://LOCALHOST/lake/main/t/', false)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (20, 2, 1, NULL, 1, 'SibData.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_delete_file VALUES (21, 2, 1, NULL, 20, 1, 1, 'SibDel.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_schema VALUES (3, 0, 'file://LOCALHOST/lake/main', false)")
+            ctx.execute("INSERT INTO ducklake_table VALUES (3, 3, 0, 't/', true)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (30, 3, 1, NULL, 1, 'SchData.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_table VALUES (4, 1, 0, 'FILE://OTHERHOST/lake/main/t/', false)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (40, 4, 1, NULL, 1, 'RemoteData.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_delete_file VALUES (41, 4, 1, NULL, 40, 1, 1, 'RemoteDel.parquet', true)")
+            // Mixed-case registered absolute data/delete paths and queue entries.
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (10, 1, 1, NULL, 1, 'FILE://LOCALHOST/lake/main/t/AbsData.parquet', false)")
+            ctx.execute("INSERT INTO ducklake_delete_file VALUES (11, 1, 1, NULL, 10, 1, 1, 'FiLe:/lake/main/t/AbsDel.parquet', false)")
+            ctx.execute(
+                "INSERT INTO ducklake_files_scheduled_for_deletion VALUES " +
+                    "(810, 'FILE://LOCALHOST/lake/main/t/QExact.parquet', false), " +
+                    "(811, 'file://LocalHost/lake/main/t/sub/../QAlias.parquet', false), " +
+                    "(812, 'FILE:///lake/main/t/QTriple.parquet', false), " +
+                    "(813, 'FILE://OTHERHOST/lake/main/t/RemoteQ.parquet', false)",
+            )
+            val freshDel = DucklakeDeleteFragment(0L, "fresh-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)
+            val freshData = DucklakeWriteFragment("fresh.parquet", 100L, 0L, 1L, emptyList())
+            fun absFrag(path: String) = DucklakeWriteFragment(
+                path = path, pathIsRelative = false, fileFormat = "parquet", fileSizeBytes = 100L,
+                footerSize = 0L, recordCount = 1L, columnStats = emptyList(), partitionValues = emptyMap(),
+                partitionId = null, nameMap = null,
+            )
+
+            // 1. Mixed-case scheme/authority collisions with exact path payload case must reject (bounded SQL).
+            for ((badFile, expectedMsg) in listOf(
+                FlushedInlinedFile(DucklakeWriteFragment("SibData.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(freshData, 1L, 1L, 0L, DucklakeDeleteFragment(0L, "SibDel.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "ducklake_delete_file",
+                FlushedInlinedFile(DucklakeWriteFragment("SchData.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(DucklakeWriteFragment("AbsData.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(freshData, 1L, 1L, 0L, DucklakeDeleteFragment(0L, "AbsDel.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "ducklake_delete_file",
+                FlushedInlinedFile(DucklakeWriteFragment("QExact.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_files_scheduled_for_deletion",
+                FlushedInlinedFile(DucklakeWriteFragment("QAlias.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_files_scheduled_for_deletion",
+                FlushedInlinedFile(DucklakeWriteFragment("QTriple.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_files_scheduled_for_deletion",
+                FlushedInlinedFile(absFrag("file://otherhost/lake/main/t/RemoteData.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(absFrag("file://otherhost/lake/main/t/RemoteDel.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_delete_file",
+                FlushedInlinedFile(absFrag("file://otherhost/lake/main/t/RemoteQ.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_files_scheduled_for_deletion",
+            )) {
+                recording.reset()
+                assertThatThrownBy {
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L, files = listOf(badFile),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    )
+                }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining(expectedMsg)
+                assertThat(recording.maxRowsReturned).isLessThanOrEqualTo(65)
+            }
+
+            // 2. Path payload remains case-sensitive AND otherhost remains distinct from local.
+            for (validFile in listOf(
+                FlushedInlinedFile(DucklakeWriteFragment("sibdata.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel),
+                FlushedInlinedFile(DucklakeWriteFragment("absdata.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel),
+                FlushedInlinedFile(DucklakeWriteFragment("qexact.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel),
+                FlushedInlinedFile(DucklakeWriteFragment("RemoteData.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, DucklakeDeleteFragment(0L, "RemoteDel.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)),
+                FlushedInlinedFile(DucklakeWriteFragment("RemoteQ.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel),
+                FlushedInlinedFile(absFrag("file://otherhost/lake/main/t/remotedata.parquet"), 1L, 1L, 0L, freshDel),
+            )) {
+                assertThat(
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L, files = listOf(validFile),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    ).inlineTablesToDrain,
+                ).hasSize(1)
+            }
+        }
 }

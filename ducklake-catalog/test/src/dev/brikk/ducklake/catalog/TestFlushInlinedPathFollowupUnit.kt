@@ -390,7 +390,7 @@ internal class TestFlushInlinedPathFollowupUnit {
             ctx.execute("INSERT INTO ducklake_data_file VALUES (61, 6, 1, NULL, 1, 'tmp//main/t/dot-alias.parquet', true)")
             ctx.execute("INSERT INTO ducklake_delete_file VALUES (62, 6, 1, NULL, 60, 1, 1, 'tmp/main/t/dot-del.parquet', true)")
             ctx.execute("INSERT INTO ducklake_data_file VALUES (63, 6, 1, NULL, 1, 'tmp/main/other/dot-other.parquet', true)")
-            assertThat(FlushInlinedPathValidator.joinNormalized("", "tmp/main/t/out.parquet"))
+            assertThat(FlushPathIdentity.joinNormalized("", "tmp/main/t/out.parquet"))
                 .isEqualTo("tmp/main/t/out.parquet")
             for ((badFile, expectedTable) in listOf(
                 FlushedInlinedFile(DucklakeWriteFragment("sib-data.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
@@ -422,7 +422,7 @@ internal class TestFlushInlinedPathFollowupUnit {
     @Test
     fun authoritylessFileUriRootPreservesPrefixForSiblingAndQueuedDataAndDeleteCollisions() =
         database { ctx, reads, _ ->
-            assertThat(FlushInlinedPathValidator.canonicalDir("file:///")).isEqualTo("file:///")
+            assertThat(FlushPathIdentity.canonicalDir("file:///")).isEqualTo("file:///")
             ctx.execute("UPDATE ducklake_metadata SET value = 'file:///' WHERE key = 'data_path'")
             ctx.execute("INSERT INTO ducklake_inlined_data_tables VALUES (1, 'ducklake_inlined_data_1_0', 0)")
             ctx.execute("CREATE TABLE ducklake_inlined_data_1_0 (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT)")

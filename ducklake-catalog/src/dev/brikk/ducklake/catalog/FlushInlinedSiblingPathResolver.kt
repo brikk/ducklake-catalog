@@ -20,20 +20,22 @@ import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.NON_CANONICAL_QUEUE_
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.OutputPath
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.PREVIEW_LENGTH
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.TablePathContext
-import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.canonicalDir
-import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.computeRelativeToRoot
-import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.escapeLike
-import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.hasLeadingParentTraversal
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.hasRowMatching
-import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.joinNormalized
-import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.localComparisonIdentity
-import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.nonCanonicalPathCondition
-import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.normalizePath
-import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.parentTraversalCondition
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.rejectFirstChunkMatch
-import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.resolveScoped
-import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.splitAbsolutePrefix
-import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.stripDirectoryPrefix
+import dev.brikk.ducklake.catalog.FlushPathIdentity.canonicalDir
+import dev.brikk.ducklake.catalog.FlushPathIdentity.computeRelativeToRoot
+import dev.brikk.ducklake.catalog.FlushPathIdentity.escapeLike
+import dev.brikk.ducklake.catalog.FlushPathIdentity.hasLeadingParentTraversal
+import dev.brikk.ducklake.catalog.FlushPathIdentity.joinNormalized
+import dev.brikk.ducklake.catalog.FlushPathIdentity.localComparisonIdentity
+import dev.brikk.ducklake.catalog.FlushPathIdentity.mixedCaseFileUriCondition
+import dev.brikk.ducklake.catalog.FlushPathIdentity.nonCanonicalPathCondition
+import dev.brikk.ducklake.catalog.FlushPathIdentity.normalizePath
+import dev.brikk.ducklake.catalog.FlushPathIdentity.parentTraversalCondition
+import dev.brikk.ducklake.catalog.FlushPathIdentity.remoteFileAuthorityPrefixes
+import dev.brikk.ducklake.catalog.FlushPathIdentity.resolveScoped
+import dev.brikk.ducklake.catalog.FlushPathIdentity.splitAbsolutePrefix
+import dev.brikk.ducklake.catalog.FlushPathIdentity.stripDirectoryPrefix
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DATA_FILE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DELETE_FILE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SCHEMA
@@ -476,7 +478,12 @@ internal object FlushInlinedSiblingPathResolver {
         fileRelsByRelDir: Map<String, Set<String>>,
         budget: FlushPathWorkBudget,
     ) {
-        val nonCanonical = nonCanonicalPathCondition(tab.PATH).or(nonCanonicalPathCondition(sch.PATH))
+        val remotePrefixes = remoteFileAuthorityPrefixes(fileRelsByAbsDir.keys)
+        budget.consumeWork(remotePrefixes.size)
+        val nonCanonical = nonCanonicalPathCondition(tab.PATH)
+            .or(nonCanonicalPathCondition(sch.PATH))
+            .or(mixedCaseFileUriCondition(tab.PATH, remotePrefixes))
+            .or(mixedCaseFileUriCondition(sch.PATH, remotePrefixes))
         val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, nonCanonical, "non-canonical table/schema paths", budget)
         if (rows.isEmpty()) return
         val matchedByDir = LinkedHashMap<Pair<Boolean, String>, MutableSet<Long>>()

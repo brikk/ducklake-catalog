@@ -16,6 +16,21 @@ package dev.brikk.ducklake.catalog
 import dev.brikk.ducklake.catalog.FlushInlinedDataValidator.PAGE_SIZE
 import dev.brikk.ducklake.catalog.FlushInlinedDataValidator.corrupt
 import dev.brikk.ducklake.catalog.FlushInlinedDataValidator.invalid
+import dev.brikk.ducklake.catalog.FlushPathIdentity.canonicalDir
+import dev.brikk.ducklake.catalog.FlushPathIdentity.computeRelativeToRoot
+import dev.brikk.ducklake.catalog.FlushPathIdentity.equivalentLocalPathVariants
+import dev.brikk.ducklake.catalog.FlushPathIdentity.escapeLike
+import dev.brikk.ducklake.catalog.FlushPathIdentity.hasLeadingParentTraversal
+import dev.brikk.ducklake.catalog.FlushPathIdentity.joinNormalized
+import dev.brikk.ducklake.catalog.FlushPathIdentity.joinPaths
+import dev.brikk.ducklake.catalog.FlushPathIdentity.localComparisonIdentity
+import dev.brikk.ducklake.catalog.FlushPathIdentity.mixedCaseFileUriCondition
+import dev.brikk.ducklake.catalog.FlushPathIdentity.nonCanonicalPathCondition
+import dev.brikk.ducklake.catalog.FlushPathIdentity.normalizePath
+import dev.brikk.ducklake.catalog.FlushPathIdentity.remoteFileAuthorityPrefixes
+import dev.brikk.ducklake.catalog.FlushPathIdentity.resolveScoped
+import dev.brikk.ducklake.catalog.FlushPathIdentity.splitAbsolutePrefix
+import dev.brikk.ducklake.catalog.FlushPathIdentity.stripDirectoryPrefix
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DATA_FILE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DELETE_FILE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILES_SCHEDULED_FOR_DELETION
@@ -276,40 +291,9 @@ internal object FlushInlinedPathValidator {
             ctx, reads, table, pathField,
             relativeField.eq(false),
             candidateAbsPaths, preflightMultiChunk = true, checkNonCanonicalAliases = true,
-            aliasBaseDir = null, budget = budget,
+            checkMixedCaseFileUris = true, aliasBaseDir = null, budget = budget,
         ) { found -> "flushInlinedDataWithSnapshots: output path $found is already registered in $tableLabel" }
     }
-
-    internal fun canonicalDir(path: String): String {
-        val norm = normalizePath(path)
-        val (prefix, body) = splitAbsolutePrefix(norm)
-        if (body.isEmpty()) {
-            return when {
-                prefix == "/" || prefix == "file:/" || prefix.endsWith(":///") -> prefix
-                else -> prefix.trimEnd('/')
-            }
-        }
-        return norm.trimEnd('/')
-    }
-
-    internal fun nonCanonicalPathCondition(pathField: Field<String?>): Condition {
-        val schemeStripped = DSL.replace(pathField, DSL.inline("://"), DSL.inline("_"))
-        return pathField.like("%/../%")
-            .or(pathField.like("%/./%"))
-            .or(pathField.like("./%"))
-            .or(pathField.like("../%"))
-            .or(pathField.like("%/."))
-            .or(pathField.like("%/.."))
-            .or(pathField.eq("."))
-            .or(pathField.eq(".."))
-            .or(schemeStripped.like("%//%"))
-    }
-
-    internal fun parentTraversalCondition(pathField: Field<String?>): Condition =
-        pathField.like("../%", '!')
-            .or(pathField.like("%/../%", '!'))
-            .or(pathField.like("%/..", '!'))
-            .or(pathField.eq(".."))
 
     /** Rewrites and deletes supply both raw and table-resolved paths. Queue paths are relative to the lake root. */
     fun rejectQueuedOutputs(ctx: DSLContext, reads: JdbcDucklakeReadContext, candidates: Set<String>) {
@@ -341,7 +325,7 @@ internal object FlushInlinedPathValidator {
         rejectFirstChunkMatch(
             ctx, reads, sched, sched.PATH,
             sched.PATH_IS_RELATIVE.eq(false).or(sched.PATH_IS_RELATIVE.isNull),
-            candidateAbsPaths, preflightMultiChunk = true, budget = budget,
+            candidateAbsPaths, preflightMultiChunk = true, checkMixedCaseFileUris = true, budget = budget,
         ) { found ->
             "Output path $found is already scheduled for deletion " +
                 "in ducklake_files_scheduled_for_deletion"
@@ -366,6 +350,7 @@ internal object FlushInlinedPathValidator {
         candidates: Set<String>,
         preflightMultiChunk: Boolean,
         checkNonCanonicalAliases: Boolean = false,
+        checkMixedCaseFileUris: Boolean = false,
         aliasBaseDir: String? = null,
         budget: FlushPathWorkBudget = FlushPathWorkBudget(),
         message: (String) -> String,
@@ -387,35 +372,49 @@ internal object FlushInlinedPathValidator {
             ) { it.get(0, String::class.java) }.firstOrNull()
             if (found != null) invalid(message(found))
         }
-        if (checkNonCanonicalAliases) {
-            rejectNonCanonicalTablePathAliases(
-                ctx, reads, table, pathField, scopeCondition, candidates, aliasBaseDir, budget, message,
+        if (checkNonCanonicalAliases || checkMixedCaseFileUris) {
+            rejectAliasedTablePaths(
+                ctx, reads, table, pathField, scopeCondition, candidates,
+                checkNonCanonicalAliases, checkMixedCaseFileUris, aliasBaseDir, budget, message,
             )
         }
     }
 
     /**
-     * Checks bounded non-canonical registered paths (e.g. `sub//out.parquet`, `sub/./out.parquet`,
-     * `../b/out.parquet`) within [scopeCondition] by preflighting non-canonical rows, narrowing to
-     * candidate leaf filenames, resolving against [aliasBaseDir] when known, and failing closed if
-     * the bounded alias or work budget is exceeded.
+     * Checks bounded non-canonical registered paths (`sub//out.parquet`, `sub/./out.parquet`,
+     * `../b/out.parquet`) and/or mixed-case `file:` URI scheme/authority variants
+     * (`FILE://LOCALHOST/...`, `FiLe:/...`) within [scopeCondition] by preflighting matching rows,
+     * narrowing to case-sensitive candidate leaf filenames, comparing via [localComparisonIdentity],
+     * and failing closed if the bounded alias or work budget is exceeded.
      */
-    private fun rejectNonCanonicalTablePathAliases(
+    private fun rejectAliasedTablePaths(
         ctx: DSLContext,
         reads: JdbcDucklakeReadContext,
         table: Table<*>,
         pathField: Field<String?>,
         scopeCondition: Condition,
         candidates: Set<String>,
+        checkNonCanonical: Boolean,
+        checkMixedCaseFileUris: Boolean,
         aliasBaseDir: String?,
         budget: FlushPathWorkBudget,
         message: (String) -> String,
     ) {
-        val nonCanonical = nonCanonicalPathCondition(pathField)
-        if (!hasRowMatching(ctx, reads, table, scopeCondition.and(nonCanonical), budget)) return
         val normCandidates = candidates.mapTo(HashSet(candidates.size)) {
             localComparisonIdentity(if (aliasBaseDir != null) joinNormalized(aliasBaseDir, it) else it)
         }
+        val remotePrefixes = if (checkMixedCaseFileUris) remoteFileAuthorityPrefixes(normCandidates) else emptySet()
+        budget.consumeWork(remotePrefixes.size)
+        val hasLocalOrFile = checkMixedCaseFileUris &&
+            (remotePrefixes.isNotEmpty() || normCandidates.any { it.startsWith("/") })
+        val aliasCond = when {
+            checkNonCanonical && hasLocalOrFile ->
+                nonCanonicalPathCondition(pathField).or(mixedCaseFileUriCondition(pathField, remotePrefixes))
+            checkNonCanonical -> nonCanonicalPathCondition(pathField)
+            hasLocalOrFile -> mixedCaseFileUriCondition(pathField, remotePrefixes)
+            else -> return
+        }
+        if (!hasRowMatching(ctx, reads, table, scopeCondition.and(aliasCond), budget)) return
         val leaves = normCandidates.mapTo(LinkedHashSet()) { it.substringAfterLast('/') }
         val boundedPath = DSL.substring(pathField, 1, DucklakeCleanupLimits.MAX_PATH_LENGTH + 1).`as`("p")
         for (leafChunk in leaves.chunked(LEAF_ALIAS_CHUNK_SIZE)) {
@@ -430,13 +429,13 @@ internal object FlushInlinedPathValidator {
                 ctx.select(boundedPath)
                     .from(table)
                     .where(scopeCondition)
-                    .and(nonCanonical)
+                    .and(aliasCond)
                     .and(leafCond)
                     .limit(NON_CANONICAL_QUEUE_BUDGET + 1),
             ) { it.get(0, String::class.java) }
             if (rows.size > NON_CANONICAL_QUEUE_BUDGET) {
                 invalid(
-                    "flushInlinedDataWithSnapshots: more than $NON_CANONICAL_QUEUE_BUDGET non-canonical " +
+                    "flushInlinedDataWithSnapshots: more than $NON_CANONICAL_QUEUE_BUDGET aliased " +
                         "registered paths match candidate outputs; cannot safely verify path freshness",
                 )
             }
@@ -444,7 +443,7 @@ internal object FlushInlinedPathValidator {
             for (registered in rows) {
                 if (registered.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {
                     invalid(
-                        "flushInlinedDataWithSnapshots: oversized non-canonical registered path; " +
+                        "flushInlinedDataWithSnapshots: oversized aliased registered path; " +
                             "cannot safely verify path freshness",
                     )
                 }
@@ -455,13 +454,6 @@ internal object FlushInlinedPathValidator {
                     invalid(message(registered.take(PREVIEW_LENGTH)))
                 }
             }
-        }
-    }
-
-    internal fun escapeLike(value: String, escape: Char): String = buildString(value.length) {
-        for (ch in value) {
-            if (ch == escape || ch == '%' || ch == '_') append(escape)
-            append(ch)
         }
     }
 
@@ -608,107 +600,5 @@ internal object FlushInlinedPathValidator {
             rawTableRelToRoot = rawTableRelToRoot,
             normTableRelToRoot = rawTableRelToRoot?.let(::normalizePath),
         )
-    }
-
-    internal fun resolveScoped(path: String?, isRelative: Boolean?, parent: String?): String? = when {
-        path.isNullOrBlank() -> parent
-        isRelative == true -> parent?.let { joinPaths(it, path) }
-        else -> path
-    }
-
-    internal fun computeRelativeToRoot(
-        schemaPath: String?,
-        schemaRel: Boolean?,
-        tablePath: String?,
-        tableRel: Boolean?,
-    ): String? {
-        if (schemaPath?.isNotBlank() == true && schemaRel == false) return null
-        if (tablePath?.isNotBlank() == true && tableRel == false) return null
-        val schemaPart = schemaPath?.takeIf { it.isNotBlank() }
-        val tablePart = tablePath?.takeIf { it.isNotBlank() }
-        return when {
-            schemaPart != null && tablePart != null -> joinPaths(schemaPart, tablePart)
-            schemaPart != null -> schemaPart
-            tablePart != null -> tablePart
-            else -> null
-        }
-    }
-
-    internal fun stripDirectoryPrefix(path: String, dir: String?): String? {
-        if (dir == null) return null
-        if (dir.isEmpty()) return if (splitAbsolutePrefix(path).first.isEmpty() && path.isNotEmpty()) path else null
-        val prefix = if (dir.endsWith("/")) dir else "$dir/"
-        return if (path.startsWith(prefix) && path.length > prefix.length) path.substring(prefix.length) else null
-    }
-
-    internal fun joinPaths(parent: String, child: String): String = when {
-        parent.isEmpty() -> child
-        parent.endsWith("/") -> "$parent$child"
-        else -> "$parent/$child"
-    }
-
-    internal fun joinNormalized(parent: String, child: String): String =
-        normalizePath(joinPaths(parent, child))
-
-    /**
-     * Maps equivalent local filesystem path spellings (`/a/b`, `file:/a/b`, `file:///a/b`,
-     * `file://localhost/a/b`) to a shared POSIX comparison identity (`/a/b`), leaving non-local
-     * authorities (e.g. `file://otherhost/...`, `s3://...`) and relative paths intact.
-     */
-    internal fun localComparisonIdentity(raw: String): String {
-        val norm = normalizePath(raw)
-        return when {
-            norm.startsWith("file:///") -> "/" + norm.substring(8)
-            norm.equals("file://localhost", ignoreCase = true) -> "/"
-            norm.startsWith("file://localhost/", ignoreCase = true) -> "/" + norm.substring(17)
-            norm.startsWith("file:/") && !norm.startsWith("file://") -> "/" + norm.substring(6)
-            else -> norm
-        }
-    }
-
-    internal fun equivalentLocalPathVariants(raw: String): List<String> {
-        val norm = normalizePath(raw)
-        val posix = localComparisonIdentity(norm)
-        if (!posix.startsWith("/")) return listOf(norm)
-        val variants = linkedSetOf(posix, "file:$posix", "file://$posix", "file://localhost$posix")
-        if (posix == "/") variants.add("file://localhost")
-        variants.add(norm)
-        return variants.toList()
-    }
-
-    internal fun hasLeadingParentTraversal(normalizedPath: String): Boolean =
-        normalizedPath == ".." || normalizedPath.startsWith("../")
-
-    internal fun splitAbsolutePrefix(raw: String): Pair<String, String> {
-        val schemeIdx = raw.indexOf("://")
-        return when {
-            schemeIdx > 0 -> {
-                val slashAfterAuthority = raw.indexOf('/', schemeIdx + 3)
-                if (slashAfterAuthority < 0) raw.trimEnd('/') to ""
-                else raw.substring(0, slashAfterAuthority + 1) to raw.substring(slashAfterAuthority + 1)
-            }
-            raw.startsWith("file:/") -> "file:/" to raw.substring(6)
-            raw.startsWith("/") -> "/" to raw.substring(1)
-            else -> "" to raw
-        }
-    }
-
-    internal fun normalizePath(raw: String): String {
-        val (prefix, body) = splitAbsolutePrefix(raw)
-        if (prefix.isNotEmpty() && !prefix.endsWith("/") && body.isEmpty()) return prefix
-        val segments = ArrayDeque<String>()
-        val isAbsolute = prefix.isNotEmpty()
-        for (part in body.split('/')) {
-            when (part) {
-                "", "." -> Unit
-                ".." -> if (segments.isNotEmpty() && segments.last() != "..") {
-                    segments.removeLast()
-                } else if (!isAbsolute) {
-                    segments.addLast("..")
-                }
-                else -> segments.addLast(part)
-            }
-        }
-        return prefix + segments.joinToString("/")
     }
 }
