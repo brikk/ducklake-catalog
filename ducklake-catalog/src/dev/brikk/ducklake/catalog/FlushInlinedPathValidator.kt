@@ -24,10 +24,9 @@ import dev.brikk.ducklake.catalog.FlushPathIdentity.hasLeadingParentTraversal
 import dev.brikk.ducklake.catalog.FlushPathIdentity.joinNormalized
 import dev.brikk.ducklake.catalog.FlushPathIdentity.joinPaths
 import dev.brikk.ducklake.catalog.FlushPathIdentity.localComparisonIdentity
-import dev.brikk.ducklake.catalog.FlushPathIdentity.mixedCaseFileUriCondition
+import dev.brikk.ducklake.catalog.FlushPathIdentity.mixedCaseFileUriExactCondition
 import dev.brikk.ducklake.catalog.FlushPathIdentity.nonCanonicalPathCondition
 import dev.brikk.ducklake.catalog.FlushPathIdentity.normalizePath
-import dev.brikk.ducklake.catalog.FlushPathIdentity.remoteFileAuthorityPrefixes
 import dev.brikk.ducklake.catalog.FlushPathIdentity.resolveScoped
 import dev.brikk.ducklake.catalog.FlushPathIdentity.splitAbsolutePrefix
 import dev.brikk.ducklake.catalog.FlushPathIdentity.stripDirectoryPrefix
@@ -181,7 +180,7 @@ internal object FlushInlinedPathValidator {
             "ducklake_delete_file", candidateTableRelPaths, candidateAbsPaths, budget,
         )
         FlushInlinedSiblingPathResolver.rejectSiblingTableRelativeCollisions(ctx, reads, tableId, outputs, pathCtx, budget)
-        FlushInlinedSiblingPathResolver.rejectParentTraversalRelativeCollisions(
+        FlushInlinedParentTraversalResolver.rejectParentTraversalRelativeCollisions(
             ctx, reads, tableId, pathCtx, outputs, candidateAbsPaths, candidateRootRelPaths, budget,
         )
         rejectScheduledDeletionPaths(ctx, reads, candidateAbsPaths, candidateRootRelPaths, pathCtx.normDataRoot, budget)
@@ -372,49 +371,68 @@ internal object FlushInlinedPathValidator {
             ) { it.get(0, String::class.java) }.firstOrNull()
             if (found != null) invalid(message(found))
         }
-        if (checkNonCanonicalAliases || checkMixedCaseFileUris) {
-            rejectAliasedTablePaths(
-                ctx, reads, table, pathField, scopeCondition, candidates,
-                checkNonCanonicalAliases, checkMixedCaseFileUris, aliasBaseDir, budget, message,
+        if (checkMixedCaseFileUris) {
+            rejectMixedCaseExactFileUris(ctx, reads, table, pathField, scopeCondition, candidates, budget, message)
+        }
+        if (checkNonCanonicalAliases) {
+            rejectNonCanonicalTablePathAliases(
+                ctx, reads, table, pathField, scopeCondition, candidates, aliasBaseDir, budget, message,
             )
         }
     }
 
     /**
-     * Checks bounded non-canonical registered paths (`sub//out.parquet`, `sub/./out.parquet`,
-     * `../b/out.parquet`) and/or mixed-case `file:` URI scheme/authority variants
-     * (`FILE://LOCALHOST/...`, `FiLe:/...`) within [scopeCondition] by preflighting matching rows,
-     * narrowing to case-sensitive candidate leaf filenames, comparing via [localComparisonIdentity],
-     * and failing closed if the bounded alias or work budget is exceeded.
+     * Exact case-sensitive path-payload probe for mixed-case `file:` URI schemes/authorities
+     * (`FILE://LOCALHOST/...`, `FiLe:/...`, `FILE://OTHERHOST/...`), bounded by `LIMIT 1` per
+     * chunk so unrelated mixed-case `file:` rows never affect the probe budget or block valid flushes.
      */
-    private fun rejectAliasedTablePaths(
+    private fun rejectMixedCaseExactFileUris(
         ctx: DSLContext,
         reads: JdbcDucklakeReadContext,
         table: Table<*>,
         pathField: Field<String?>,
         scopeCondition: Condition,
         candidates: Set<String>,
-        checkNonCanonical: Boolean,
-        checkMixedCaseFileUris: Boolean,
+        budget: FlushPathWorkBudget,
+        message: (String) -> String,
+    ) {
+        val identities = candidates.mapTo(LinkedHashSet(candidates.size)) { localComparisonIdentity(it) }
+        val preview = DSL.substring(pathField, 1, PREVIEW_LENGTH).`as`("p")
+        for (idChunk in identities.chunked(PAGE_SIZE)) {
+            val exactCond = mixedCaseFileUriExactCondition(
+                pathField, idChunk, includeTrailingSlash = false, budget = budget,
+            ) ?: continue
+            budget.consumeQuery()
+            val found = reads.metadata.fetch(
+                ctx,
+                ctx.select(preview).from(table).where(scopeCondition).and(exactCond).limit(1),
+            ) { it.get(0, String::class.java) }.firstOrNull()
+            if (found != null) invalid(message(found))
+        }
+    }
+
+    /**
+     * Checks bounded non-canonical registered paths (`sub//out.parquet`, `sub/./out.parquet`,
+     * `../b/out.parquet`) within [scopeCondition] by preflighting non-canonical rows, narrowing to
+     * case-sensitive candidate leaf filenames, comparing via [localComparisonIdentity], and failing
+     * closed if the bounded alias or work budget is exceeded.
+     */
+    private fun rejectNonCanonicalTablePathAliases(
+        ctx: DSLContext,
+        reads: JdbcDucklakeReadContext,
+        table: Table<*>,
+        pathField: Field<String?>,
+        scopeCondition: Condition,
+        candidates: Set<String>,
         aliasBaseDir: String?,
         budget: FlushPathWorkBudget,
         message: (String) -> String,
     ) {
+        val nonCanonical = nonCanonicalPathCondition(pathField)
+        if (!hasRowMatching(ctx, reads, table, scopeCondition.and(nonCanonical), budget)) return
         val normCandidates = candidates.mapTo(HashSet(candidates.size)) {
             localComparisonIdentity(if (aliasBaseDir != null) joinNormalized(aliasBaseDir, it) else it)
         }
-        val remotePrefixes = if (checkMixedCaseFileUris) remoteFileAuthorityPrefixes(normCandidates) else emptySet()
-        budget.consumeWork(remotePrefixes.size)
-        val hasLocalOrFile = checkMixedCaseFileUris &&
-            (remotePrefixes.isNotEmpty() || normCandidates.any { it.startsWith("/") })
-        val aliasCond = when {
-            checkNonCanonical && hasLocalOrFile ->
-                nonCanonicalPathCondition(pathField).or(mixedCaseFileUriCondition(pathField, remotePrefixes))
-            checkNonCanonical -> nonCanonicalPathCondition(pathField)
-            hasLocalOrFile -> mixedCaseFileUriCondition(pathField, remotePrefixes)
-            else -> return
-        }
-        if (!hasRowMatching(ctx, reads, table, scopeCondition.and(aliasCond), budget)) return
         val leaves = normCandidates.mapTo(LinkedHashSet()) { it.substringAfterLast('/') }
         val boundedPath = DSL.substring(pathField, 1, DucklakeCleanupLimits.MAX_PATH_LENGTH + 1).`as`("p")
         for (leafChunk in leaves.chunked(LEAF_ALIAS_CHUNK_SIZE)) {
@@ -429,13 +447,13 @@ internal object FlushInlinedPathValidator {
                 ctx.select(boundedPath)
                     .from(table)
                     .where(scopeCondition)
-                    .and(aliasCond)
+                    .and(nonCanonical)
                     .and(leafCond)
                     .limit(NON_CANONICAL_QUEUE_BUDGET + 1),
             ) { it.get(0, String::class.java) }
             if (rows.size > NON_CANONICAL_QUEUE_BUDGET) {
                 invalid(
-                    "flushInlinedDataWithSnapshots: more than $NON_CANONICAL_QUEUE_BUDGET aliased " +
+                    "flushInlinedDataWithSnapshots: more than $NON_CANONICAL_QUEUE_BUDGET non-canonical " +
                         "registered paths match candidate outputs; cannot safely verify path freshness",
                 )
             }
@@ -443,7 +461,7 @@ internal object FlushInlinedPathValidator {
             for (registered in rows) {
                 if (registered.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {
                     invalid(
-                        "flushInlinedDataWithSnapshots: oversized aliased registered path; " +
+                        "flushInlinedDataWithSnapshots: oversized non-canonical registered path; " +
                             "cannot safely verify path freshness",
                     )
                 }

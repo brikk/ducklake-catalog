@@ -58,41 +58,86 @@ internal object FlushPathIdentity {
 
     fun equivalentLocalPathVariants(raw: String): List<String> {
         val norm = normalizePath(raw)
-        val posix = localComparisonIdentity(norm)
-        if (!posix.startsWith("/")) return listOf(norm)
-        val variants = linkedSetOf(posix, "file:$posix", "file://$posix", "file://localhost$posix")
-        if (posix == "/") variants.add("file://localhost")
+        val id = localComparisonIdentity(norm)
+        if (!id.startsWith("/")) {
+            return if (id == norm) listOf(norm) else listOf(norm, id)
+        }
+        val variants = linkedSetOf(id, "file:$id", "file://$id", "file://localhost$id")
+        if (id == "/") variants.add("file://localhost")
         variants.add(norm)
         return variants.toList()
     }
 
-    fun remoteFileAuthorityPrefixes(identities: Iterable<String>): Set<String> {
-        val prefixes = LinkedHashSet<String>()
+    /**
+     * Matches rows whose `file:` scheme/authority has mixed case (case-insensitive) AND whose
+     * path payload matches one of the exact case-sensitive [identities] (plus trailing `/` variants
+     * when [includeTrailingSlash] is true). Excludes canonical all-lowercase prefixes already
+     * covered by exact `IN` probes, and never lowercases the path payload.
+     */
+    fun mixedCaseFileUriExactCondition(
+        pathField: Field<String?>,
+        identities: Collection<String>,
+        includeTrailingSlash: Boolean,
+        budget: FlushPathWorkBudget,
+    ): Condition? {
+        val localPayloads = LinkedHashSet<String>()
+        var hasLocalRoot = false
+        val remoteByHost = LinkedHashMap<String, MutableSet<String>>()
+        val remoteRoots = LinkedHashSet<String>()
         for (id in identities) {
-            if (!id.startsWith("file://")) continue
-            val (prefix, _) = splitAbsolutePrefix(id)
-            if (prefix.isNotEmpty()) {
-                val lower = prefix.lowercase()
-                prefixes.add(lower)
-                prefixes.add(lower.trimEnd('/'))
+            when {
+                id == "/" -> hasLocalRoot = true
+                id.startsWith("/") -> {
+                    val trimmed = id.trimEnd('/')
+                    localPayloads.add(trimmed)
+                    if (includeTrailingSlash) localPayloads.add("$trimmed/")
+                }
+                id.startsWith("file://") -> {
+                    val (prefix, body) = splitAbsolutePrefix(id)
+                    val lowerHost = prefix.trimEnd('/').lowercase()
+                    if (body.isEmpty()) {
+                        remoteRoots.add(lowerHost)
+                        remoteRoots.add("$lowerHost/")
+                    } else {
+                        val suffix = "/" + body.trimEnd('/')
+                        val sink = remoteByHost.getOrPut(lowerHost) { LinkedHashSet() }
+                        sink.add(suffix)
+                        if (includeTrailingSlash) sink.add("$suffix/")
+                    }
+                }
             }
         }
-        return prefixes
-    }
-
-    fun mixedCaseFileUriCondition(
-        pathField: Field<String?>,
-        remoteFilePrefixes: Set<String> = emptySet(),
-    ): Condition {
-        val scheme5 = DSL.substring(pathField, 1, 5)
-        val host17 = DSL.substring(pathField, 1, 17)
-        val host16 = DSL.substring(pathField, 1, 16)
-        var cond: Condition = DSL.lower(scheme5).eq("file:").and(scheme5.ne("file:"))
-            .or(DSL.lower(host17).eq("file://localhost/").and(host17.ne("file://localhost/")))
-            .or(DSL.lower(host16).eq("file://localhost").and(host16.ne("file://localhost")))
-        for (lowerPrefix in remoteFilePrefixes) {
-            val slice = DSL.substring(pathField, 1, lowerPrefix.length)
-            cond = cond.or(DSL.lower(slice).eq(lowerPrefix).and(slice.ne(lowerPrefix)))
+        val maxTail = DucklakeCleanupLimits.MAX_PATH_LENGTH + 1
+        var cond: Condition? = null
+        fun addOr(c: Condition) {
+            cond = cond?.or(c) ?: c
+        }
+        if (hasLocalRoot) {
+            budget.consumeWork(1)
+            val localRoots = listOf("file:/", "file:///", "file://localhost", "file://localhost/")
+            addOr(DSL.lower(pathField).`in`(localRoots).and(pathField.notIn(localRoots)))
+        }
+        if (localPayloads.isNotEmpty()) {
+            budget.consumeWork(localPayloads.size)
+            val p5 = DSL.substring(pathField, 1, 5)
+            val p7 = DSL.substring(pathField, 1, 7)
+            val p16 = DSL.substring(pathField, 1, 16)
+            val tailAfter5 = DSL.substring(pathField, 6, maxTail)
+            val tailAfter7 = DSL.substring(pathField, 8, maxTail)
+            val tailAfter16 = DSL.substring(pathField, 17, maxTail)
+            addOr(DSL.lower(p5).eq("file:").and(p5.ne("file:")).and(tailAfter5.`in`(localPayloads)))
+            addOr(DSL.lower(p7).eq("file://").and(p7.ne("file://")).and(tailAfter7.`in`(localPayloads)))
+            addOr(DSL.lower(p16).eq("file://localhost").and(p16.ne("file://localhost")).and(tailAfter16.`in`(localPayloads)))
+        }
+        if (remoteRoots.isNotEmpty()) {
+            budget.consumeWork(remoteRoots.size)
+            addOr(DSL.lower(pathField).`in`(remoteRoots).and(pathField.notIn(remoteRoots)))
+        }
+        for ((lowerHost, suffixes) in remoteByHost) {
+            budget.consumeWork(suffixes.size)
+            val hostSlice = DSL.substring(pathField, 1, lowerHost.length)
+            val tailSlice = DSL.substring(pathField, lowerHost.length + 1, maxTail)
+            addOr(DSL.lower(hostSlice).eq(lowerHost).and(hostSlice.ne(lowerHost)).and(tailSlice.`in`(suffixes)))
         }
         return cond
     }

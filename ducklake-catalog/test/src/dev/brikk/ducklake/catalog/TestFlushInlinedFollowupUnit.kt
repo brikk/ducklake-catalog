@@ -521,4 +521,74 @@ internal class TestFlushInlinedFollowupUnit {
                 ).hasSize(1)
             }
         }
+
+    @Test
+    fun unrelatedMixedCaseFileUriSiblingTablesDoNotBlockValidFlushWhileRealCollisionRejects() =
+        database { ctx, reads, recording ->
+            ctx.execute("UPDATE ducklake_metadata SET value = '/lake' WHERE key = 'data_path'")
+            ctx.execute("INSERT INTO ducklake_inlined_data_tables VALUES (1, 'ducklake_inlined_data_1_0', 0)")
+            ctx.execute("CREATE TABLE ducklake_inlined_data_1_0 (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT)")
+            ctx.execute("INSERT INTO ducklake_inlined_data_1_0 VALUES (0, 1, 2)")
+
+            // 65 unrelated mixed-case sibling tables + 65 unrelated tables under a matching mixed-case schema +
+            // 65 unrelated mixed-case queued paths with the SAME leaf filename 'fresh.parquet'.
+            ctx.execute(
+                "INSERT INTO ducklake_table " +
+                    "SELECT 100 + i, 1, 0, 'FILE://LOCALHOST/unrelated/t' || i || '/', false FROM range(65) t(i)",
+            )
+            ctx.execute("INSERT INTO ducklake_schema VALUES (5, 0, 'file://LOCALHOST/lake/main', false)")
+            ctx.execute(
+                "INSERT INTO ducklake_table " +
+                    "SELECT 200 + i, 5, 0, 'other_' || i || '/', true FROM range(65) t(i)",
+            )
+            ctx.execute(
+                "INSERT INTO ducklake_files_scheduled_for_deletion " +
+                    "SELECT 900 + i, 'FILE://LOCALHOST/unrelated/t' || i || '/fresh.parquet', false FROM range(65) t(i)",
+            )
+
+            // Actual colliding siblings + case-distinct sibling (/Lake vs /lake) + actual colliding queued entry.
+            ctx.execute("INSERT INTO ducklake_table VALUES (300, 1, 0, 'FILE://LOCALHOST/lake/main/t/', false)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (300, 300, 1, NULL, 1, 'RealData.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_delete_file VALUES (301, 300, 1, NULL, 300, 1, 1, 'RealDel.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_table VALUES (301, 5, 0, 't/', true)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (302, 301, 1, NULL, 1, 'SchReal.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_table VALUES (302, 1, 0, 'FILE://LOCALHOST/Lake/main/t/', false)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (303, 302, 1, NULL, 1, 'CaseOnly.parquet', true)")
+            ctx.execute(
+                "INSERT INTO ducklake_files_scheduled_for_deletion VALUES " +
+                    "(999, 'FILE://LOCALHOST/lake/main/t/QueuedReal.parquet', false)",
+            )
+
+            val freshDel = DucklakeDeleteFragment(0L, "fresh-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)
+            val freshData = DucklakeWriteFragment("fresh.parquet", 100L, 0L, 1L, emptyList())
+
+            // 1. Valid fresh output and case-distinct /Lake path must NOT be blocked by the 65+ unrelated FILE tables/queue entries.
+            for (validName in listOf("fresh.parquet", "CaseOnly.parquet")) {
+                recording.reset()
+                assertThat(
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L,
+                        files = listOf(FlushedInlinedFile(DucklakeWriteFragment(validName, 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel)),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    ).inlineTablesToDrain,
+                ).hasSize(1)
+                assertThat(recording.maxRowsReturned).isLessThanOrEqualTo(65)
+            }
+
+            // 2. Actual mixed-case alias collisions still reject for sibling data/delete, schema+table, and queue.
+            for ((badFile, expectedMsg) in listOf(
+                FlushedInlinedFile(DucklakeWriteFragment("RealData.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(freshData, 1L, 1L, 0L, DucklakeDeleteFragment(0L, "RealDel.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "ducklake_delete_file",
+                FlushedInlinedFile(DucklakeWriteFragment("SchReal.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(DucklakeWriteFragment("QueuedReal.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_files_scheduled_for_deletion",
+            )) {
+                assertThatThrownBy {
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L, files = listOf(badFile),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    )
+                }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining(expectedMsg)
+            }
+        }
 }
