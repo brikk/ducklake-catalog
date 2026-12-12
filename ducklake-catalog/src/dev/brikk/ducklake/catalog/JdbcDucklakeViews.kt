@@ -471,56 +471,94 @@ internal class JdbcDucklakeViewChanges(
         if (tx.dsl().dialect().family() != SQLDialect.MYSQL) return
         val nonNull = tags.entries.filter { it.value != null }
         if (nonNull.isEmpty()) return
-        val charsets = loadMySqlTagColumnCharsets()
-        val keyCharset = charsets["key"]
-        val valueCharset = charsets["value"]
+        val specs = loadMySqlTagColumnSpecs()
+        val keySpec = specs["key"]
+        val valueSpec = specs["value"]
         for ((key, value) in nonNull) {
-            if (keyCharset != null && keyCharset != "utf8mb4") {
-                requireMySqlCharsetRoundTrips("key", keyCharset, key)
+            if (keySpec != null) {
+                requireMySqlColumnCanStore("key", keySpec, key)
             }
-            if (value != null && valueCharset != null && valueCharset != "utf8mb4") {
-                requireMySqlCharsetRoundTrips("value", valueCharset, value)
+            if (value != null && valueSpec != null) {
+                requireMySqlColumnCanStore("value", valueSpec, value)
             }
         }
     }
 
-    private fun loadMySqlTagColumnCharsets(): Map<String, String> {
+    private fun loadMySqlTagColumnSpecs(): Map<String, MySqlTagColumnSpec> {
         val columns = DSL.table(DSL.sql("information_schema.columns"))
         val tableSchema = DSL.field(DSL.name("table_schema"), String::class.java)
         val tableName = DSL.field(DSL.name("table_name"), String::class.java)
         val columnName = DSL.field(DSL.name("column_name"), String::class.java)
+        val dataType = DSL.field(DSL.name("data_type"), String::class.java)
         val charsetName = DSL.field(DSL.name("character_set_name"), String::class.java)
-        return tx.dsl().select(columnName, charsetName)
+        val charMax = DSL.field(DSL.name("character_maximum_length"), Long::class.javaObjectType)
+        val octetMax = DSL.field(DSL.name("character_octet_length"), Long::class.javaObjectType)
+        return tx.dsl().select(columnName, dataType, charsetName, charMax, octetMax)
             .from(columns)
             .where(tableSchema.eq(Spec11SqlBackend.schema(tx.dsl())))
             .and(tableName.eq("ducklake_tag"))
             .and(columnName.`in`("key", "value"))
-            .fetchMap(
-                { it.get(columnName)?.lowercase(Locale.ROOT) ?: "" },
-                { it.get(charsetName)?.lowercase(Locale.ROOT) ?: "" },
-            )
+            .fetch()
+            .associate { row ->
+                val name = row.get(columnName)?.lowercase(Locale.ROOT) ?: ""
+                name to MySqlTagColumnSpec(
+                    dataType = row.get(dataType)?.lowercase(Locale.ROOT) ?: "",
+                    charset = row.get(charsetName)?.lowercase(Locale.ROOT) ?: "",
+                    charMaxLength = row.get(charMax),
+                    octetMaxLength = row.get(octetMax),
+                )
+            }
     }
 
-    private fun requireMySqlCharsetRoundTrips(column: String, charset: String, text: String) {
+    private fun requireMySqlColumnCanStore(column: String, spec: MySqlTagColumnSpec, text: String) {
         if (text.isEmpty()) return
+        if (spec.dataType !in MYSQL_LOB_TEXT_TYPES && spec.charMaxLength != null) {
+            val codePoints = text.codePointCount(0, text.length).toLong()
+            if (codePoints > spec.charMaxLength) {
+                throw DucklakeInvalidOperationException(
+                    "View tag $column length ($codePoints chars) exceeds MySQL ducklake_tag.$column " +
+                        "capacity (${spec.charMaxLength} chars)",
+                )
+            }
+        }
+        val encodedOctets = if (spec.charset == "utf8mb4") {
+            encodeStrictUtf8(column, text).size.toLong()
+        } else {
+            measureMySqlNonUtf8mb4Octets(column, spec.charset, text)
+        }
+        if (spec.octetMaxLength != null && encodedOctets > spec.octetMaxLength) {
+            throw DucklakeInvalidOperationException(
+                "View tag $column size ($encodedOctets bytes in ${spec.charset}) exceeds MySQL " +
+                    "ducklake_tag.$column capacity (${spec.octetMaxLength} bytes)",
+            )
+        }
+    }
+
+    private fun measureMySqlNonUtf8mb4Octets(column: String, charset: String, text: String): Long {
         require(MYSQL_CHARSET_TOKEN.matches(charset)) { "Unexpected MySQL charset name: $charset" }
         val hex = DSL.`val`(utf8Hex(text))
-        val roundTripped = tx.dsl().select(
-            DSL.field(
-                "cast(convert(convert(convert(unhex({0}) using utf8mb4) using $charset) using utf8mb4) " +
-                    "as binary) = unhex({1})",
-                Boolean::class.java,
-                hex,
-                hex,
-            ),
-        ).fetchOne(0, Boolean::class.java)
-        if (roundTripped != true) {
+        val target = "convert(convert(unhex({0}) using utf8mb4) using $charset)"
+        val row = tx.dsl().select(
+            DSL.field("cast(convert($target using utf8mb4) as binary) = unhex({1})", Boolean::class.java, hex, hex),
+            DSL.field("octet_length($target)", Long::class.javaObjectType, hex),
+        ).fetchOne()
+        val roundTripped = row?.get(0, Boolean::class.java)
+        val octets = row?.get(1, Long::class.javaObjectType)
+        if (roundTripped != true || octets == null) {
             throw DucklakeInvalidOperationException(
                 "Cannot store view tag $column in MySQL ducklake_tag.$column " +
                     "(charset $charset) without lossy conversion",
             )
         }
+        return octets
     }
+
+    private data class MySqlTagColumnSpec(
+        val dataType: String,
+        val charset: String,
+        val charMaxLength: Long?,
+        val octetMaxLength: Long?,
+    )
 
     private fun utf8Hex(text: String): String = HEX_FORMAT.formatHex(encodeStrictUtf8("text", text))
 
@@ -572,6 +610,7 @@ internal class JdbcDucklakeViewChanges(
         internal const val DEFAULT_ALTERED_VIEW_CHANGE_PAGE_SIZE: Int = JdbcDucklakeCatalog.CONFLICT_CHANGE_PAGE_SIZE
         private val HEX_FORMAT: HexFormat = HexFormat.of()
         private val MYSQL_CHARSET_TOKEN = Regex("^[a-z0-9_]+$")
+        private val MYSQL_LOB_TEXT_TYPES = setOf("tinytext", "text", "mediumtext", "longtext")
 
         /**
          * Encodes [text] as UTF-8 with strict malformed/unmappable reporting so unpaired UTF-16
