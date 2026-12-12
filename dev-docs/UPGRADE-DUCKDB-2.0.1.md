@@ -19,12 +19,13 @@ format or automatic migration is changed by this preparation.
 | Signed PostgreSQL scanner | `8b9d0bbe8d`, from core |
 | Signed MySQL scanner | `e04d8eef94`, from core |
 | Java Quack JDBC | `dev.brikk.duckdb:quack-jdbc:0.14.0`, owner-verified existing release |
-| Pristine maintained corpus | `417a9117f590e8141742ac0579d02f6a90162e37`, unchanged |
+| Pristine maintained corpus | `1f386d5185002281360be5b51771da273a72f1d5` (DuckLake v2.0 branch matching DuckDB 2.0.1; previously `417a9117f590e8141742ac0579d02f6a90162e37`) |
 | Nested corpus DuckDB fixtures | `804b3f2070e3e604f1bcc7a1fbbf9f9ebc2fafbd`, unchanged |
 
-The corpus remains the existing regression input, not a claim of matching the new
-extension source. Frozen preview/layout fixtures, source-file digests and historical
-wire/provenance goldens remain unchanged. The active release lock moves to 2.0.1.
+The corpus submodule was subsequently advanced to pristine upstream
+`1f386d5185002281360be5b51771da273a72f1d5` (see December 12 section below).
+Frozen preview/layout fixtures and historical wire/provenance goldens remain unchanged.
+The active release lock moves to 2.0.1.
 
 SHA-256:
 
@@ -347,3 +348,39 @@ actual evaluated Gradle main/SNAPSHOT preflight pass. Recovery promotion by ID i
 disabled without a payload-to-verified-SHA receipt. No remote workflow, upload,
 tag/push or pending-deployment action was performed. The unchanged TIME, row-group,
 native interval and deferred MySQL boundaries above still prevent broad promotion.
+
+## December 12: pristine corpus submodule updated to `1f386d51`
+
+The `ducklake-test-corpus-replay/ducklake` submodule advanced to pristine upstream
+**`1f386d5185002281360be5b51771da273a72f1d5`** (DuckLake's `v2.0` branch matching
+DuckDB `v2.0.1`), and `dev-docs/probes/duckdb2-release-lock.json`'s `corpus_sha`
+updated to match. No submodule contents, matchers, skips or semantic goldens were
+modified.
+
+- `metadata/row_group_count.test` (commits `313427be` and `8f6a960e`) now compares the
+  compacted `compact_me` table's `row_group_count` against the actual Parquet footer
+  (`getvariable('compacted_rg_count')`) rather than assuming `1`. Its pristine
+  SHA-256 updates from `603a0107...` to
+  `16ac5343288feaefdda17c66995d144298f2009c7c67907d6514e142c6a3e4a1`.
+  `Spec11MetadataCorpusMirror` binds `added_rg_count` and `compacted_rg_count` from
+  actual Parquet footers resolved through public JVM `readHierarchy().listRetainedFiles`,
+  raising mirrored coverage from **6 to 7** queries on Java Quack and PostgreSQL.
+- `TestReplaySetupFormat`: under DuckDB 2.0.1, `ducklake_default_version='1.0'` reopens
+  existing 1.1 catalogs preserving version `1.1` and sentinel rows (while explicit
+  `DUCKLAKE_VERSION '1.0'` still fails with `Cannot downgrade a DuckLake catalog`).
+  In addition, 2.0.1 `postgres_scanner` (`8b9d0bbe8d`) maps DuckDB's `main` schema to
+  PostgreSQL `public`; the rewrite-scope test positively verifies that `ALL_ATTACHES`
+  rewrites `view/view_null_column_aliases.test` to PostgreSQL (and breaks a genuinely
+  local `.db` raw-attach fixture), while `CONNECTION_ENV_ONLY` keeps hardcoded local
+  fixtures off PostgreSQL.
+- `TestReplayFormatRefusals`: under DuckDB 2.0.1, explicit `AUTOMATIC_MIGRATION TRUE`
+  on line 37 of `partitioning/epoch_version_gate.test` migrates the 1.0 catalog to 1.1
+  even with `ducklake_default_version='1.0'`, so 1.0-scoped execution passes the line 25
+  expected refusal and halts earlier at line 37 (`format-out-of-scope: stored DuckLake 1.1`).
+- **Remaining production follow-up:** `TestShippingCorpusCapabilities` fails on
+  `add_files/add_files_json_without_extension.test` because upstream commit `3d26649b`
+  switched three `add_files` tests (`add_files_json_without_extension.test`,
+  `add_files_legacy_parquet_types.test`, `add_files_repeated_columns.test`) to resolve
+  `parquet-testing` via `{BUILD_DIR}/../../data/parquet-testing/fixed.parquet`, and
+  production `DuckDbOracle.substitute` does not substitute `{BUILD_DIR}` (the unloaded-JSON
+  query also moved from line 16 to line 25).

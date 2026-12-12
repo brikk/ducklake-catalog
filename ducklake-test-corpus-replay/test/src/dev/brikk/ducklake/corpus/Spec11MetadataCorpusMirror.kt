@@ -1,6 +1,7 @@
 package dev.brikk.ducklake.corpus
 
 import dev.brikk.ducklake.catalog.DucklakeCatalogConfig
+import dev.brikk.ducklake.catalog.DucklakeFileKind
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import dev.brikk.ducklake.catalog.TestingDucklakeDuckDbQuackCatalogServer
 import java.sql.DriverManager
@@ -36,7 +37,8 @@ internal class Spec11MetadataCorpusMirror(
 
     override fun accepts(sql: String): Boolean = sql.contains("dl.ducklake_", ignoreCase = true) &&
         (sql.contains("row_group_count", ignoreCase = true) || sql.contains("min_is_exact", ignoreCase = true)) &&
-        !sql.contains("getvariable", ignoreCase = true)
+        (!sql.contains("getvariable", ignoreCase = true) ||
+            FOOTER_ROW_GROUP_VARS.keys.any { sql.contains("getvariable('$it')", ignoreCase = true) })
 
     override fun executeQuery(sql: String): List<List<String?>> {
         resetScratchMetadata()
@@ -90,10 +92,35 @@ internal class Spec11MetadataCorpusMirror(
                         )
                     }
                 }
+                bindFooterRowGroupVariables(sql, c)
             }
         )
         mirrors++
         return scratch.createStatement().use { it.executeQuery(sql).use(GoldenComparator::readRows) }
+    }
+
+    private fun bindFooterRowGroupVariables(sql: String, catalog: JdbcDucklakeCatalog) {
+        for ((variable, tableName) in FOOTER_ROW_GROUP_VARS) {
+            if (!sql.contains("getvariable('$variable')", ignoreCase = true)) continue
+            val activeFile = catalog.readHierarchy()
+                .listRetainedFiles(DucklakeFileKind.DATA, null, 1024)
+                .single { it.owner.table.tableName == tableName && it.endSnapshot == null }
+            val rowGroups = scratch.prepareStatement("SELECT num_row_groups FROM parquet_file_metadata(?)").use { st ->
+                st.setString(1, activeFile.resolvedPath)
+                st.executeQuery().use { rs ->
+                    check(rs.next()) { "Missing parquet footer metadata for ${activeFile.resolvedPath}" }
+                    rs.getLong(1)
+                }
+            }
+            scratch.createStatement().use { it.execute("SET VARIABLE $variable = $rowGroups") }
+        }
+    }
+
+    private companion object {
+        val FOOTER_ROW_GROUP_VARS = mapOf(
+            "added_rg_count" to "added",
+            "compacted_rg_count" to "compact_me",
+        )
     }
 
     private fun resetScratchMetadata() {

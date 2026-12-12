@@ -37,9 +37,9 @@ class TestUpstreamSpec11DuckDbBackends {
     fun `Java Quack mirrors pristine file and Puffin row group metadata`() =
         quack(
             "metadata/row_group_count.test",
-            "603a0107ddf93c03a058bed34166bff23ad26c2a6d796d551950baeaee7bf357",
+            "16ac5343288feaefdda17c66995d144298f2009c7c67907d6514e142c6a3e4a1",
             "metadata",
-            6,
+            7,
         )
 
     @Test

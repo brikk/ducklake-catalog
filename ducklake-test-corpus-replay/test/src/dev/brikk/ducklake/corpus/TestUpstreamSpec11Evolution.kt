@@ -51,7 +51,7 @@ class TestUpstreamSpec11Evolution {
         val root = Path.of(System.getProperty("ducklake.corpus.root")).parent.parent
         val bytes = Files.readAllBytes(root.resolve("test/sql/$path"))
         assertThat(MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) })
-            .`as`("pristine upstream DuckLake 417a9117 $path")
+            .`as`("pristine upstream DuckLake 1f386d51 $path")
             .isEqualTo(digest)
         val file = SltParser.parse(path, String(bytes, Charsets.UTF_8))
         TestingDucklakeDuckDbQuackCatalogServer().use { server ->

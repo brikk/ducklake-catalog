@@ -82,6 +82,7 @@ class TestReplaySetupFormat {
         format: ReplaySetupFormat?,
         scope: Set<ReplaySetupFormat>? = null,
         rewrite: MetadataRewriteScope = MetadataRewriteScope.ALL_ATTACHES,
+        inspectServer: (TestingDucklakePostgreSqlCatalogServer) -> Unit = {},
     ): Pair<FileResult, OneZeroCountMirror> =
         TestingDucklakePostgreSqlCatalogServer().use { server ->
             OneZeroCountMirror(server).use { engine ->
@@ -91,6 +92,7 @@ class TestReplaySetupFormat {
                     metadataRewriter = { server.getDuckDbAttachUri().removePrefix("ducklake:") }, setupFormat = format,
                     mirrorFormatScope = scope, metadataRewriteScope = rewrite)
                     .replay(source.copy(records = listOf(setup) + source.records))
+                inspectServer(server)
                 result to engine
             }
         }
@@ -144,33 +146,49 @@ class TestReplaySetupFormat {
     }
 
     @Test
-    fun `an existing newer catalog fails loudly instead of being downgraded`() {
-        val file = SltParser.parse("downgrade.test", """
+    fun `an existing newer catalog reopens at its stored version preserving sentinel rows`() {
+        val file = SltParser.parse("reopen-newer.test", """
             require ducklake
 
             statement ok
             ATTACH 'ducklake:{TEST_DIR}/newer.db' AS lake (DATA_PATH '{TEST_DIR}/newer', DUCKLAKE_VERSION '1.1')
 
             statement ok
+            CREATE TABLE lake.sentinel AS SELECT 42 AS id, 'keep' AS label
+
+            statement ok
+            DETACH lake
+
+            statement ok
+            ATTACH 'ducklake:{TEST_DIR}/newer.db' AS lake
+
+            query TIT
+            SELECT (SELECT value FROM __ducklake_metadata_lake.ducklake_metadata WHERE key = 'version' AND scope IS NULL), id, label
+            FROM lake.sentinel
+            ----
+            1.1	42	keep
+
+            statement ok
             DETACH lake
 
             statement error
-            ATTACH 'ducklake:{TEST_DIR}/newer.db' AS lake
+            ATTACH 'ducklake:{TEST_DIR}/newer.db' AS lake (DUCKLAKE_VERSION '1.0')
             ----
             Cannot downgrade a DuckLake catalog
 
             statement ok
-            ATTACH 'ducklake:{TEST_DIR}/newer.db' AS again (DUCKLAKE_VERSION '1.1')
+            ATTACH 'ducklake:{TEST_DIR}/newer.db' AS again
 
-            query I
-            SELECT value FROM __ducklake_metadata_again.ducklake_metadata WHERE key = 'version'
+            query TIT
+            SELECT (SELECT value FROM __ducklake_metadata_again.ducklake_metadata WHERE key = 'version' AND scope IS NULL), id, label
+            FROM again.sentinel
             ----
-            1.1
+            1.1	42	keep
         """.trimIndent())
         val result = ReplayDriver(repoRoot = repoRoot, setupFormat = ReplaySetupFormat.DUCKLAKE_1_0).replay(file)
         assertThat(result.fileSkipReason).isNull()
         assertThat(result.failed).isEmpty()
-        assertThat(result.passed).isEqualTo(5)
+        assertThat(result.passed).isEqualTo(9)
     }
 
     @Test
@@ -286,10 +304,38 @@ class TestReplaySetupFormat {
     fun `connection-env rewrite scope keeps hardcoded local metadata fixtures local and measured`() {
         val path = "view/view_null_column_aliases.test"
         val (source, digest) = corpusFile(path)
-        val (forced, _) = mirrorRun(source, ReplaySetupFormat.DUCKLAKE_1_0)
-        assertThat(forced.failed).hasSize(2)
+        // DuckDB 2.0.1's postgres_scanner maps DuckDB's default `main` schema to PostgreSQL `public`,
+        // so forced rewriting now runs the fixture against PostgreSQL metadata directly. Verify positively
+        // that ALL_ATTACHES actually wrote to PostgreSQL while CONNECTION_ENV_ONLY kept it local.
+        val (forced, forcedEngine) = mirrorRun(source, ReplaySetupFormat.DUCKLAKE_1_0) { server ->
+            java.sql.DriverManager.getConnection(server.getJdbcUrl(), server.getUser(), server.getPassword()).use { c ->
+                c.createStatement().use { s ->
+                    s.executeQuery("SELECT view_name, column_aliases IS NULL FROM public.ducklake_view ORDER BY view_name")
+                        .use { r ->
+                            val rows = buildList { while (r.next()) add(r.getString(1) to r.getBoolean(2)) }
+                            assertThat(rows).contains("v_plain_null" to true, "v_alias" to false)
+                        }
+                }
+            }
+        }
+        assertThat(forced.fileSkipReason).isNull()
+        assertThat(forced.failed).isEmpty()
+        assertThat(forcedEngine.storedVersions).containsExactly("1.0", "1.0")
+        assertThat(requireNotNull(forced.queryCoverage).mirrorSkipReasons.keys).containsOnly("dialect-rejected")
+
         val (scoped, engine) =
-            mirrorRun(source, ReplaySetupFormat.DUCKLAKE_1_0, rewrite = MetadataRewriteScope.CONNECTION_ENV_ONLY)
+            mirrorRun(source, ReplaySetupFormat.DUCKLAKE_1_0, rewrite = MetadataRewriteScope.CONNECTION_ENV_ONLY) { server ->
+                java.sql.DriverManager.getConnection(server.getJdbcUrl(), server.getUser(), server.getPassword()).use { c ->
+                    c.createStatement().use { s ->
+                        s.executeQuery(
+                            "SELECT table_name FROM information_schema.tables " +
+                                "WHERE table_schema = 'public' AND table_name LIKE 'ducklake_%'"
+                        ).use { r ->
+                            assertThat(r.next()).isFalse()
+                        }
+                    }
+                }
+            }
         assertThat(scoped.fileSkipReason).isNull()
         assertThat(scoped.failed).isEmpty()
         assertThat(engine.storedVersions).isEmpty()
@@ -297,6 +343,40 @@ class TestReplaySetupFormat {
         assertThat(coverage.mirrorPasses).isZero()
         assertThat(coverage.mirrorSkipReasons.keys).containsOnly("backend-local-fixture")
         assertThat(sha256(Files.readAllBytes(corpusRoot.resolve(path)))).isEqualTo(digest)
+
+        val localOnly = SltParser.parse(
+            "local-only.test",
+            """
+                require ducklake
+
+                statement ok
+                ATTACH 'ducklake:{TEST_DIR}/local_only.db' AS dl (DATA_PATH '{TEST_DIR}/local_only')
+
+                statement ok
+                CREATE TABLE dl.t AS SELECT 42 AS a
+
+                statement ok
+                DETACH dl
+
+                statement ok
+                ATTACH '{TEST_DIR}/local_only.db' AS raw_meta (TYPE duckdb, READ_ONLY)
+
+                query I
+                SELECT COUNT(*) FROM raw_meta.ducklake_table WHERE table_name = 't'
+                ----
+                1
+            """.trimIndent(),
+        )
+        val (forcedLocal, forcedLocalEngine) = mirrorRun(localOnly, ReplaySetupFormat.DUCKLAKE_1_0)
+        assertThat(forcedLocalEngine.storedVersions).containsExactly("1.0")
+        assertThat(forcedLocal.failed).hasSize(2)
+        assertThat(forcedLocal.failed[0].reason).contains("database does not exist")
+        val (scopedLocal, scopedLocalEngine) =
+            mirrorRun(localOnly, ReplaySetupFormat.DUCKLAKE_1_0, rewrite = MetadataRewriteScope.CONNECTION_ENV_ONLY)
+        assertThat(scopedLocal.failed).isEmpty()
+        assertThat(scopedLocalEngine.storedVersions).isEmpty()
+        assertThat(requireNotNull(scopedLocal.queryCoverage).mirrorSkipReasons.keys)
+            .containsOnly("backend-local-fixture")
 
         val (env, envEngine) =
             mirrorRun(

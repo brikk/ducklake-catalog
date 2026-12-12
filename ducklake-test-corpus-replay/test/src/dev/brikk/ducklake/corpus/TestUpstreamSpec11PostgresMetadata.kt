@@ -14,7 +14,7 @@ import java.security.MessageDigest
 class TestUpstreamSpec11PostgresMetadata {
     @Test
     fun `PostgreSQL row groups including Puffin reach direct JDBC`() = replayAndAssert(
-        "metadata/row_group_count.test", "603a0107ddf93c03a058bed34166bff23ad26c2a6d796d551950baeaee7bf357", 6)
+        "metadata/row_group_count.test", "16ac5343288feaefdda17c66995d144298f2009c7c67907d6514e142c6a3e4a1", 7)
 
     @Test
     fun `PostgreSQL migrated row groups remain unknown`() = replayAndAssert(

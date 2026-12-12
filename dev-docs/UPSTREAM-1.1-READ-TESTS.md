@@ -1,9 +1,14 @@
 # Upstream DuckLake 1.1 read-test adoption
 
-The maintained corpus remains **`417a9117f590e8141742ac0579d02f6a90162e37`**,
-matching signed DuckLake `417a9117f5` shipped with official DuckDB 2.0.0. Upstream
-main was separately fetched at **`ea543c719a4e88a8154f9db897aa7c580da3308e`**.
-No checkout, corpus pin or golden SQL was changed to adopt individual regressions.
+The maintained corpus submodule now sits at **`1f386d5185002281360be5b51771da273a72f1d5`**
+(DuckLake's `v2.0` branch matching DuckDB `2.0.1`; updated from
+`417a9117f590e8141742ac0579d02f6a90162e37`). Among the mirrored files below, only
+`metadata/row_group_count.test` changed upstream (`313427be`/`8f6a960e`, SHA-256
+`16ac5343288feaefdda17c66995d144298f2009c7c67907d6514e142c6a3e4a1`), comparing the
+compacted file's `row_group_count` against its actual Parquet footer; `Spec11MetadataCorpusMirror`
+now mirrors **7** queries per run on that file (up from 6). The milestone tables below
+retain the original R01–R06 qualification record at `417a9117f590e8141742ac0579d02f6a90162e37`
+and upstream main **`ea543c719a4e88a8154f9db897aa7c580da3308e`** as historical evidence.
 
 ## R01 defaults — actual JVM read mirrors
 

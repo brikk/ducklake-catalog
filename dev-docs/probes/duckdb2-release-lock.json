@@ -7,7 +7,7 @@
   "quack_extension": "3bc63c01f8",
   "postgres_extension": "8b9d0bbe8d",
   "mysql_extension": "e04d8eef94",
-  "corpus_sha": "417a9117f590e8141742ac0579d02f6a90162e37",
+  "corpus_sha": "1f386d5185002281360be5b51771da273a72f1d5",
   "corpus_duckdb_sha": "804b3f2070e3e604f1bcc7a1fbbf9f9ebc2fafbd",
   "catalog_versions": ["1.0", "1.1"]
 }

@@ -30,7 +30,7 @@ class TestUpstreamSpec11Defaults {
         val root = Path.of(System.getProperty("ducklake.corpus.root")).parent.parent
         val bytes = Files.readAllBytes(root.resolve("test/sql/$path"))
         val actual = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-        assertThat(actual).`as`("pristine DuckLake 417a9117f590e8141742ac0579d02f6a90162e37 $path").isEqualTo(digest)
+        assertThat(actual).`as`("pristine DuckLake 1f386d5185002281360be5b51771da273a72f1d5 $path").isEqualTo(digest)
         val file = SltParser.parse(path, String(bytes, Charsets.UTF_8))
         TestingDucklakeDuckDbQuackCatalogServer().use { server ->
             Spec11InlineCorpusMirror(server).use { engine ->

@@ -419,7 +419,7 @@ class TestReplayFormatRefusals {
     }
 
     @Test
-    fun `the upstream epoch version test passes its expected refusal before halting on the unexpected one`() {
+    fun `the upstream epoch version test passes its expected refusal then halts at the migrated 1_1 attach`() {
         val root = Path.of(System.getProperty("ducklake.corpus.root"))
         val report = CorpusRunner(
             root,
@@ -428,12 +428,13 @@ class TestReplayFormatRefusals {
         ).run(listOf(root.resolve("partitioning/epoch_version_gate.test")))
         val result = report.files.single()
         assertThat(result.failed).isEmpty()
+        assertThat(result.skipped).isEmpty()
         assertThat(result.outcomes.single { it.record?.line == 25 }).isInstanceOf(RecordOutcome.Pass::class.java)
-        assertThat(result.skipped).singleElement().satisfies({
-            assertThat(it.record!!.line).isEqualTo(43)
-            assertThat(it.reason).contains("the epoch_day partition transform")
-        })
-        assertThat(result.outcomes).allSatisfy { assertThat(it.record!!.line).isLessThanOrEqualTo(43) }
+        assertThat(result.outcomes.single { it.record?.line == 37 }).isInstanceOf(RecordOutcome.Pass::class.java)
+        assertThat(result.haltedMidFile).isTrue()
+        assertThat(result.fileSkipReason)
+            .isEqualTo("format-out-of-scope: stored DuckLake 1.1 outside execution scope 1.0 at line 37 ('ducklake')")
+        assertThat(result.outcomes).allSatisfy { assertThat(it.record!!.line).isLessThanOrEqualTo(37) }
         assertThat(report.ranFiles).isEmpty()
         assertThat(report.skippedFiles).containsExactly(result)
     }
