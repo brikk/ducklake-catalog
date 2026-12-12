@@ -85,7 +85,7 @@ internal object FlushInlinedDataValidator {
         f: FlushedInlinedFile,
         readSnapshotId: Long,
     ) {
-        FlushInlinedPathValidator.validateInputPath(f.fragment.path, "output file")
+        FlushInlinedPathValidator.validateInputPath(f.fragment.path, f.fragment.pathIsRelative, "output file")
         require(f.fragment.fileSizeBytes >= 0 && f.fragment.footerSize >= 0) {
             "flushInlinedDataWithSnapshots: negative size/footer for ${f.fragment.path}"
         }
@@ -104,7 +104,7 @@ internal object FlushInlinedDataValidator {
                 "$readSnapshotId for ${f.fragment.path}"
         }
         f.deleteFragment?.let { del ->
-            FlushInlinedPathValidator.validateInputPath(del.path, "delete fragment")
+            FlushInlinedPathValidator.validateInputPath(del.path, pathIsRelative = true, "delete fragment")
             require(del.format.isNotBlank()) {
                 "flushInlinedDataWithSnapshots: delete fragment format for ${del.path} must not be blank"
             }
@@ -143,7 +143,7 @@ internal object FlushInlinedDataValidator {
         readSnapshotId: Long,
         seenFileIds: MutableSet<Long>,
     ) {
-        FlushInlinedPathValidator.validateInputPath(deletion.path, "existing-file delete")
+        FlushInlinedPathValidator.validateInputPath(deletion.path, pathIsRelative = true, "existing-file delete")
         require(deletion.format.isNotBlank()) {
             "flushInlinedDataWithSnapshots: existing-file delete format for ${deletion.path} must not be blank"
         }
