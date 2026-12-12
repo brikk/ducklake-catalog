@@ -1973,8 +1973,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         fragments: List<DucklakeWriteFragment>,
         mode: InsertMode = InsertMode.INSERT,
         preservedRowIdStart: Long? = null,
-    ) {
+    ): List<Long> {
         require(mode != InsertMode.FLUSH || preservedRowIdStart != null) { "FLUSH requires preservedRowIdStart" }
+        val (batchRecords, batchFileSize) = validateWriteFragments(tableId, fragments)
         val ctx = tx.dsl()
         val partitions = PartitionWriteValidation(ctx, metadata, tableId, tx.getCurrentSnapshotId())
         fragments.forEach(partitions::validate)
@@ -1990,14 +1991,14 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         val existingStats: DucklakeTableStatsRecord? = ctx.selectFrom(tabstats)
             .where(tabstats.TABLE_ID.eq(tableId))
             .fetchOne()
-        if (mode == InsertMode.REWRITE && existingStats?.nextRowId == null) {
-            throw DucklakeCatalogCorruptionException("Cannot rewrite table $tableId without its next_row_id allocator")
-        }
+        val initialRowId: Long = resolveRowIdStartAndValidateStats(
+            ctx, tableId, mode, preservedRowIdStart, existingStats, batchRecords, batchFileSize,
+        )
         val initializeColumnStats = existingStats == null && !ctx.fetchExists(
             ctx.selectOne().from(file).where(file.TABLE_ID.eq(tableId)).and(activeAt(file, tx.getCurrentSnapshotId())),
         ) && !hasInlinedTables(ctx, tableId)
 
-        var runningRowId: Long = preservedRowIdStart ?: orZero(existingStats?.nextRowId)
+        var runningRowId: Long = initialRowId
         var totalRecords: Long = 0
         var totalFileSize: Long = 0
         val partitionValueRecords: MutableList<DucklakeFilePartitionValueRecord> = mutableListOf()
@@ -2148,7 +2149,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                 upd = upd.set(tabstats.RECORD_COUNT, recordCount.plus(totalRecords))
             }
             if (advanceRowIds) {
-                upd = upd.set(tabstats.NEXT_ROW_ID, orZero(existingStats.nextRowId) + totalRecords)
+                upd = upd.set(tabstats.NEXT_ROW_ID, initialRowId + totalRecords)
             }
             metadata.execute(ctx, upd.where(tabstats.TABLE_ID.eq(tableId)))
         }
@@ -2158,7 +2159,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             ctx.insertInto(tabstats)
                 .set(tabstats.TABLE_ID, tableId)
                 .set(tabstats.RECORD_COUNT, totalRecords)
-                .set(tabstats.NEXT_ROW_ID, (preservedRowIdStart ?: 0L) + totalRecords)
+                .set(tabstats.NEXT_ROW_ID, initialRowId + totalRecords)
                 .set(tabstats.FILE_SIZE_BYTES, totalFileSize)
                 .execute()
         }
@@ -2212,6 +2213,111 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         }
         if (insertRecords.isNotEmpty()) {
             ctx.batchInsert(insertRecords).execute()
+        }
+        return dataFileRecords.map { it.dataFileId }
+    }
+
+    private fun corrupt(message: String): Nothing =
+        throw DucklakeCatalogCorruptionException(message)
+
+    private fun validateWriteFragments(tableId: Long, fragments: List<DucklakeWriteFragment>): Pair<Long, Long> {
+        var totalRecords = 0L
+        var totalFileSize = 0L
+        for (fragment in fragments) {
+            if (fragment.recordCount < 0 || fragment.fileSizeBytes < 0 || fragment.footerSize < 0) {
+                invalidOperation(
+                    "Write fragment ${fragment.path}: recordCount (${fragment.recordCount}), " +
+                        "fileSizeBytes (${fragment.fileSizeBytes}) and footerSize (${fragment.footerSize}) " +
+                        "must be nonnegative",
+                )
+            }
+            if (fragment.recordCount > Long.MAX_VALUE - totalRecords) {
+                invalidOperation("Write batch for table $tableId overflows record_count at ${fragment.path}")
+            }
+            if (fragment.fileSizeBytes > Long.MAX_VALUE - totalFileSize) {
+                invalidOperation("Write batch for table $tableId overflows file_size_bytes at ${fragment.path}")
+            }
+            totalRecords += fragment.recordCount
+            totalFileSize += fragment.fileSizeBytes
+        }
+        return totalRecords to totalFileSize
+    }
+
+    private fun resolveRowIdStartAndValidateStats(
+        ctx: DSLContext,
+        tableId: Long,
+        mode: InsertMode,
+        preservedRowIdStart: Long?,
+        existingStats: DucklakeTableStatsRecord?,
+        batchRecords: Long,
+        batchFileSize: Long,
+    ): Long {
+        if (mode == InsertMode.REWRITE) {
+            val nextRowId = existingStats?.nextRowId
+                ?: corrupt("Cannot rewrite table $tableId without its next_row_id allocator")
+            if (nextRowId < 0) {
+                corrupt("Cannot rewrite table $tableId with negative next_row_id allocator ($nextRowId)")
+            }
+            checkExistingStatsOverflow(tableId, existingStats, batchRecords, batchFileSize, countRecords = true)
+            return nextRowId
+        }
+        if (mode == InsertMode.FLUSH) {
+            val start = requireNotNull(preservedRowIdStart) { "FLUSH requires preservedRowIdStart" }
+            if (start < 0 || batchRecords > Long.MAX_VALUE - start) {
+                invalidOperation("Flush for table $tableId overflows row_id range starting at $start")
+            }
+            if (existingStats != null) {
+                checkExistingStatsOverflow(tableId, existingStats, batchRecords, batchFileSize, countRecords = false)
+            }
+            return start
+        }
+        val baseNextRowId = if (existingStats != null) {
+            val nextRowId = existingStats.nextRowId
+                ?: corrupt("Cannot insert into table $tableId: next_row_id allocator is NULL")
+            if (nextRowId < 0) {
+                corrupt("Cannot insert into table $tableId: next_row_id allocator is negative ($nextRowId)")
+            }
+            checkExistingStatsOverflow(tableId, existingStats, batchRecords, batchFileSize, countRecords = true)
+            nextRowId
+        }
+        else {
+            val file = DUCKLAKE_DATA_FILE.`as`("file")
+            val hasPriorData = ctx.fetchExists(ctx.selectOne().from(file).where(file.TABLE_ID.eq(tableId))) ||
+                hasInlinedTables(ctx, tableId)
+            if (hasPriorData) {
+                corrupt("Cannot insert into populated table $tableId without its next_row_id allocator")
+            }
+            0L
+        }
+        if (batchRecords > Long.MAX_VALUE - baseNextRowId) {
+            invalidOperation(
+                "Cannot insert $batchRecords row(s) into table $tableId: " +
+                    "next_row_id allocator ($baseNextRowId) would overflow Long.MAX_VALUE",
+            )
+        }
+        return baseNextRowId
+    }
+
+    private fun checkExistingStatsOverflow(
+        tableId: Long,
+        existingStats: DucklakeTableStatsRecord,
+        batchRecords: Long,
+        batchFileSize: Long,
+        countRecords: Boolean,
+    ) {
+        if (countRecords) {
+            val existingRecords = existingStats.recordCount
+            if (existingRecords != null && existingRecords >= 0 && batchRecords > Long.MAX_VALUE - existingRecords) {
+                invalidOperation(
+                    "Write batch for table $tableId overflows record_count ($existingRecords + $batchRecords)",
+                )
+            }
+        }
+        val existingFileSize = existingStats.fileSizeBytes
+        if (existingFileSize != null && existingFileSize >= 0 && batchFileSize > Long.MAX_VALUE - existingFileSize) {
+            invalidOperation(
+                "Write batch for table $tableId overflows file_size_bytes ($existingFileSize + $batchFileSize)",
+            )
         }
     }
 
@@ -2338,6 +2444,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             return
         }
         executeWriteTransaction("rewrite data files for table $tableId", registersFiles = true) { tx ->
+            assertValidReadSnapshot(tx, readSnapshotId, "rewrite data files for table $tableId")
             assertNoNewerDeleteOnRewriteSources(tx, sourceDataFileIds, readSnapshotId)
             val inlined = "ducklake_inlined_delete_$tableId"
             if (reads.dynamicTableExists(tx.dsl(), inlined)) {
@@ -2374,23 +2481,27 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         val file = DUCKLAKE_DATA_FILE.`as`("file")
         executeWriteTransaction("partial-rewrite data files for table $tableId", registersFiles = true) { tx ->
             val ctx = tx.dsl()
+            assertValidReadSnapshot(tx, readSnapshotId, "partial-rewrite data files for table $tableId")
+            validatePartialMergedFiles(tableId, mergedFiles, readSnapshotId)
             // Recheck eligibility on every attempt before registering output or deleting history.
             // Applying deletes requires the ordinary, end-snapshotting rewrite instead.
             assertNoNewerDeleteOnRewriteSources(tx, sourceDataFileIds, readSnapshotId)
-            assertPartialRewriteSourcesEligible(tx, tableId, sourceDataFileIds)
+            val inlined = "ducklake_inlined_delete_$tableId"
+            if (reads.dynamicTableExists(ctx, inlined)) {
+                RewriteInlinedDeleteGuard.check(ctx, metadata, inlined, sourceDataFileIds, readSnapshotId)
+            }
+            assertPartialRewriteSourcesEligible(tx, tableId, sourceDataFileIds, readSnapshotId)
             val retired = sumActiveSourceStats(tx, tableId, sourceDataFileIds)
 
             for (merged in mergedFiles) {
-                applyInsertFragments(tx, tableId, listOf(merged.fragment), InsertMode.REWRITE)
+                val insertedId = applyInsertFragments(tx, tableId, listOf(merged.fragment), InsertMode.REWRITE).single()
                 // Back-date the just-registered merged file to begin = MIN row snapshot + tag it
                 // partial (partial_max = MAX row snapshot); rows newer than a time-travel read are
                 // filtered via the file's _ducklake_internal_snapshot_id column.
                 metadata.execute(ctx, ctx.update(file)
                     .set(file.BEGIN_SNAPSHOT, merged.beginSnapshot)
                     .set(file.PARTIAL_MAX, merged.partialMax)
-                    .where(file.TABLE_ID.eq(tableId))
-                    .and(file.PATH.eq(merged.fragment.path))
-                    .and(file.BEGIN_SNAPSHOT.eq(tx.getNewSnapshotId()))
+                    .where(file.DATA_FILE_ID.eq(insertedId))
                     )
             }
 
@@ -2401,15 +2512,38 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         }
     }
 
+    private fun validatePartialMergedFiles(
+        tableId: Long,
+        mergedFiles: List<PartialMergedFile>,
+        readSnapshotId: Long,
+    ) {
+        validateWriteFragments(tableId, mergedFiles.map { it.fragment })
+        for (merged in mergedFiles) {
+            if (merged.beginSnapshot < 0 || merged.beginSnapshot > merged.partialMax) {
+                invalidOperation(
+                    "Partial rewrite output ${merged.fragment.path}: invalid snapshot range " +
+                        "[${merged.beginSnapshot}, ${merged.partialMax}]",
+                )
+            }
+            if (merged.partialMax > readSnapshotId) {
+                invalidOperation(
+                    "Partial rewrite output ${merged.fragment.path}: partialMax (${merged.partialMax}) " +
+                        "exceeds planning readSnapshotId ($readSnapshotId)",
+                )
+            }
+        }
+    }
+
     /** Partial output replaces all source history, so its sources must be active, non-partial and delete-free. */
     private fun assertPartialRewriteSourcesEligible(
         tx: DucklakeWriteTransaction,
         tableId: Long,
         sourceDataFileIds: Set<Long>,
+        readSnapshotId: Long,
     ) {
         val ctx = tx.dsl()
         val file = DUCKLAKE_DATA_FILE.`as`("file")
-        val sources = ctx.select(file.DATA_FILE_ID, file.PARTIAL_MAX)
+        val sources = ctx.select(file.DATA_FILE_ID, file.BEGIN_SNAPSHOT, file.PARTIAL_MAX)
             .from(file)
             .where(file.TABLE_ID.eq(tableId))
             .and(file.DATA_FILE_ID.`in`(sourceDataFileIds))
@@ -2421,6 +2555,19 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             throw LogicalConflictException(
                 "Failed to partial-rewrite data files for table $tableId: source data_file_id(s) $missing " +
                     "are no longer active (a concurrent DROP/compaction removed them). Not retried.")
+        }
+        val sourceBegins = sources.map {
+            val begin = it.get(file.BEGIN_SNAPSHOT)
+            if (begin == null || begin < 0) {
+                corrupt("Invalid begin_snapshot ($begin) on partial-rewrite source for table $tableId")
+            }
+            begin
+        }
+        if (sourceBegins.any { it > readSnapshotId }) {
+            invalidOperation(
+                "Cannot partial-rewrite table $tableId: source data file begin_snapshot exceeds " +
+                    "planning readSnapshotId $readSnapshotId",
+            )
         }
         // Any delete-file history matters, not only the currently active delete file (upstream
         // merge-adjacent eligibility). A live-only replacement cannot represent earlier deleted rows.
