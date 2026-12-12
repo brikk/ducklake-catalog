@@ -124,16 +124,9 @@ internal class JdbcDucklakeStatistics(
     fun recomputeTableStats(ctx: DSLContext, tableId: Long, snapshotId: Long, schemaVersion: Long) {
         val tabstats = DUCKLAKE_TABLE_STATS.`as`("tabstats")
         val file = DUCKLAKE_DATA_FILE.`as`("file")
-        // Non-partial files allocate contiguous [row_id_start, row_id_start + record_count);
-        // partial (flushed) files can carry multiple physical UPDATE versions of the same row_id,
-        // so only row_id_start + 1 (when nonempty) is a safe lower bound on next_row_id.
-        val knownActiveEnd = DSL.`when`(file.PARTIAL_MAX.isNull, file.ROW_ID_START.plus(file.RECORD_COUNT))
-            .`when`(file.RECORD_COUNT.gt(0L), file.ROW_ID_START.plus(1L))
-            .otherwise(DSL.castNull(Long::class.javaObjectType))
         val counts = ctx.select(
             DSL.sum(file.RECORD_COUNT),
             DSL.sum(file.FILE_SIZE_BYTES),
-            DSL.max(knownActiveEnd),
         )
             .from(file)
             .where(file.TABLE_ID.eq(tableId))
@@ -143,11 +136,8 @@ internal class JdbcDucklakeStatistics(
         val inlined = summarizeGrossInlinedRows(ctx, tableId, snapshotId, schemaVersion)
         val grossRecordCount = fileRecordCount + inlined.grossCount
         val totalFileSize = counts.get(1, Long::class.java) ?: 0L
-        val maxActiveFileEnd = counts.get(2, Long::class.java)
-        val minRequiredNextRowId = maxOf(
-            maxActiveFileEnd ?: 0L,
-            inlined.maxRowId?.let { if (it < Long.MAX_VALUE) it + 1L else Long.MAX_VALUE } ?: 0L,
-        )
+        val minRequiredInlinedNextRowId =
+            inlined.maxRowId?.let { if (it < Long.MAX_VALUE) it + 1L else Long.MAX_VALUE } ?: 0L
 
         beforePublication()
 
@@ -171,12 +161,15 @@ internal class JdbcDucklakeStatistics(
             ctx, reads, tableId, existing, "analyze", allowFreshEmpty = grossRecordCount == 0L,
         )
         if (existing != null) {
-            if (nextRowId < minRequiredNextRowId) {
+            if (nextRowId < minRequiredInlinedNextRowId) {
                 throw DucklakeCatalogCorruptionException(
                     "Cannot analyze table $tableId: next_row_id allocator ($nextRowId) is below " +
-                        "active row-ID high-water mark ($minRequiredNextRowId)",
+                        "active row-ID high-water mark ($minRequiredInlinedNextRowId)",
                 )
             }
+            TableRowIdAllocator.assertAllocatorNotBelowActiveFiles(
+                ctx, reads, tableId, nextRowId, "analyze", activeAtSnapshotId = snapshotId,
+            )
             metadata.execute(
                 ctx,
                 ctx.update(tabstats)
