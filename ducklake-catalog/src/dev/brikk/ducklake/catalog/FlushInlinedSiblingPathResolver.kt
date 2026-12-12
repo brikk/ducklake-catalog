@@ -31,6 +31,7 @@ import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.normalizePath
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.parentTraversalCondition
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.rejectFirstChunkMatch
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.resolveScoped
+import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.splitAbsolutePrefix
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.stripDirectoryPrefix
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DATA_FILE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DELETE_FILE
@@ -633,11 +634,14 @@ internal object FlushInlinedSiblingPathResolver {
         externalDirs: MutableMap<String, MutableSet<String>>,
         budget: FlushPathWorkBudget,
     ) {
-        val split = splitAbsPath(resolvedPath) ?: return
-        val (prefix, segs) = split
+        val (prefix, body) = splitAbsolutePrefix(resolvedPath)
+        if (prefix.isNotEmpty() && !prefix.endsWith("/")) return
+        val segs = body.split('/').filter { it.isNotEmpty() }
         if (segs.isEmpty()) return
-        budget.consumeWork(segs.size)
-        for (idx in (segs.size - 1) downTo 0) {
+        val minIdx = if (prefix.isNotEmpty()) 0 else 1
+        if (segs.size - 1 < minIdx) return
+        budget.consumeWork(segs.size - minIdx)
+        for (idx in (segs.size - 1) downTo minIdx) {
             val dir = canonicalDir(if (idx == 0) prefix else prefix + segs.subList(0, idx).joinToString("/"))
             val rel = segs.subList(idx, segs.size).joinToString("/")
             val bucket = if (isUnderOrEqualRoot(dir, normDataRoot)) underRootDirs else externalDirs
@@ -663,22 +667,11 @@ internal object FlushInlinedSiblingPathResolver {
         }
     }
 
-    private fun dirVariants(dir: String): List<String> {
-        val trimmed = dir.trimEnd('/')
-        return if (trimmed.isEmpty()) listOf("/") else listOf(trimmed, "$trimmed/")
-    }
-
-    private fun splitAbsPath(path: String): Pair<String, List<String>>? {
-        val schemeIdx = path.indexOf("://")
-        val (prefix, body) = when {
-            schemeIdx > 0 -> {
-                val slashAfterAuthority = path.indexOf('/', schemeIdx + 3)
-                if (slashAfterAuthority < 0) return null
-                path.substring(0, slashAfterAuthority + 1) to path.substring(slashAfterAuthority + 1)
-            }
-            path.startsWith("/") -> "/" to path.substring(1)
-            else -> return null
+    private fun dirVariants(dir: String): List<String> = when (dir) {
+        "/", "file:/" -> listOf(dir)
+        else -> {
+            val trimmed = dir.trimEnd('/')
+            if (trimmed.isEmpty()) listOf("/") else listOf(trimmed, "$trimmed/")
         }
-        return prefix to body.split('/').filter { it.isNotEmpty() }
     }
 }

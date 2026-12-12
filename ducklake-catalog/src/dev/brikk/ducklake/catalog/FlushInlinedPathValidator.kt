@@ -108,7 +108,7 @@ internal object FlushInlinedPathValidator {
             "flushInlinedDataWithSnapshots: $role path must name a file, not a directory: $raw"
         }
         if (pathIsRelative) {
-            require(!raw.startsWith("/") && "://" !in raw) {
+            require(splitAbsolutePrefix(raw).first.isEmpty()) {
                 "flushInlinedDataWithSnapshots: relative $role path must not be absolute or a URI: $raw"
             }
             require(raw.split('/').none { it == ".." }) {
@@ -275,11 +275,12 @@ internal object FlushInlinedPathValidator {
 
     internal fun canonicalDir(path: String): String {
         val norm = normalizePath(path)
-        if (norm == "/") return "/"
-        val schemeIdx = norm.indexOf("://")
-        if (schemeIdx > 0) {
-            val slashAfterAuthority = norm.indexOf('/', schemeIdx + 3)
-            if (slashAfterAuthority == norm.length - 1) return norm.substring(0, slashAfterAuthority)
+        val (prefix, body) = splitAbsolutePrefix(norm)
+        if (body.isEmpty()) {
+            return when (prefix) {
+                "/", "file:/" -> prefix
+                else -> prefix.trimEnd('/')
+            }
         }
         return norm.trimEnd('/')
     }
@@ -642,18 +643,23 @@ internal object FlushInlinedPathValidator {
     internal fun hasLeadingParentTraversal(normalizedPath: String): Boolean =
         normalizedPath == ".." || normalizedPath.startsWith("../")
 
-    internal fun normalizePath(raw: String): String {
+    internal fun splitAbsolutePrefix(raw: String): Pair<String, String> {
         val schemeIdx = raw.indexOf("://")
-        val (prefix, body) = when {
+        return when {
             schemeIdx > 0 -> {
                 val slashAfterAuthority = raw.indexOf('/', schemeIdx + 3)
-                if (slashAfterAuthority < 0) return raw.trimEnd('/')
-                raw.substring(0, slashAfterAuthority + 1) to raw.substring(slashAfterAuthority + 1)
+                if (slashAfterAuthority < 0) raw.trimEnd('/') to ""
+                else raw.substring(0, slashAfterAuthority + 1) to raw.substring(slashAfterAuthority + 1)
             }
             raw.startsWith("file:/") -> "file:/" to raw.substring(6)
             raw.startsWith("/") -> "/" to raw.substring(1)
             else -> "" to raw
         }
+    }
+
+    internal fun normalizePath(raw: String): String {
+        val (prefix, body) = splitAbsolutePrefix(raw)
+        if (prefix.isNotEmpty() && !prefix.endsWith("/") && body.isEmpty()) return prefix
         val segments = ArrayDeque<String>()
         val isAbsolute = prefix.isNotEmpty()
         for (part in body.split('/')) {

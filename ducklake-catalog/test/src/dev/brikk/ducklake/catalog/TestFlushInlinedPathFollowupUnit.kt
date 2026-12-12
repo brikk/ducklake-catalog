@@ -326,4 +326,86 @@ internal class TestFlushInlinedPathFollowupUnit {
             }.isInstanceOf(DucklakeInvalidOperationException::class.java)
                 .hasMessageContaining("ducklake_files_scheduled_for_deletion")
         }
+
+    @Test
+    fun fileSingleSlashAndNonAbsoluteDataRootsEnforceSiblingDataAndDeleteCollisions() =
+        database { ctx, reads, _ ->
+            ctx.execute("INSERT INTO ducklake_inlined_data_tables VALUES (1, 'ducklake_inlined_data_1_0', 0)")
+            ctx.execute("CREATE TABLE ducklake_inlined_data_1_0 (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT)")
+            ctx.execute("INSERT INTO ducklake_inlined_data_1_0 VALUES (0, 1, 2)")
+            val freshDel = DucklakeDeleteFragment(0L, "fresh-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)
+            val freshData = DucklakeWriteFragment("fresh.parquet", 100L, 0L, 1L, emptyList())
+            fun absFrag(path: String) = DucklakeWriteFragment(
+                path = path, pathIsRelative = false, fileFormat = "parquet", fileSizeBytes = 100L,
+                footerSize = 0L, recordCount = 1L, columnStats = emptyList(), partitionValues = emptyMap(),
+                partitionId = null, nameMap = null,
+            )
+
+            // 1. Single-slash file:/tmp root: sibling table sharing file:/tmp/main/t and external file:/ext/archive.
+            ctx.execute("UPDATE ducklake_metadata SET value = 'file:/tmp' WHERE key = 'data_path'")
+            ctx.execute("INSERT INTO ducklake_table VALUES (2, 1, 0, 't/', true)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (20, 2, 1, NULL, 1, 'sib-data.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_delete_file VALUES (21, 2, 1, NULL, 20, 1, 1, 'sib-del.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_table VALUES (3, 1, 0, 'file:/ext/archive/', false)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (30, 3, 1, NULL, 1, 'p/ext-data.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_delete_file VALUES (31, 3, 1, NULL, 30, 1, 1, 'p/ext-del.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_table VALUES (4, 1, 0, 'other/', true)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (40, 4, 1, NULL, 1, 'other-local.parquet', true)")
+
+            for ((badFile, expectedTable) in listOf(
+                FlushedInlinedFile(DucklakeWriteFragment("sib-data.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(absFrag("file:/tmp/main/t/sib-data.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(freshData, 1L, 1L, 0L, DucklakeDeleteFragment(0L, "sib-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "ducklake_delete_file",
+                FlushedInlinedFile(absFrag("file:/ext/archive/p/ext-data.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(absFrag("file:/ext/archive/p/ext-del.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_delete_file",
+            )) {
+                assertThatThrownBy {
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L, files = listOf(badFile),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    )
+                }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining(expectedTable)
+            }
+            for (validFrag in listOf(
+                freshData,
+                DucklakeWriteFragment("other-local.parquet", 100L, 0L, 1L, emptyList()),
+                absFrag("file:/ext/archive/p/fresh.parquet"),
+            )) {
+                assertThat(
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L, files = listOf(FlushedInlinedFile(validFrag, 1L, 1L, 0L, freshDel)),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    ).inlineTablesToDrain,
+                ).hasSize(1)
+            }
+
+            // 2. Non-absolute 'tmp' data_path: sibling tables sharing tmp/main/t (both relative and non-relative
+            //    table paths) must reject data and delete collisions while preserving distinct table-local outputs.
+            ctx.execute("UPDATE ducklake_metadata SET value = 'tmp' WHERE key = 'data_path'")
+            ctx.execute("INSERT INTO ducklake_table VALUES (5, 1, 0, 'tmp/main/t/', false)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (50, 5, 1, NULL, 1, 'tmp-abs-tab.parquet', true)")
+            for ((badFile, expectedTable) in listOf(
+                FlushedInlinedFile(DucklakeWriteFragment("sib-data.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(freshData, 1L, 1L, 0L, DucklakeDeleteFragment(0L, "sib-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "ducklake_delete_file",
+                FlushedInlinedFile(DucklakeWriteFragment("tmp-abs-tab.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+            )) {
+                assertThatThrownBy {
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L, files = listOf(badFile),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    )
+                }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining(expectedTable)
+            }
+            for (validName in listOf("fresh.parquet", "other-local.parquet")) {
+                assertThat(
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L,
+                        files = listOf(FlushedInlinedFile(DucklakeWriteFragment(validName, 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel)),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    ).inlineTablesToDrain,
+                ).hasSize(1)
+            }
+        }
 }
