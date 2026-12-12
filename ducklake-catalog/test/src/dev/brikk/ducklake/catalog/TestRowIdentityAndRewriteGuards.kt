@@ -472,16 +472,19 @@ internal class TestRowIdentityAndRewriteGuards {
                         .hasMessageContaining("next_row_id")
                 }
 
-                // Stale positive, NULL, and negative next_row_id fail closed in analyzeTable too.
+                // Stale positive, NULL, and negative next_row_id fail closed in analyzeTable AND commitInsert.
                 f.metadata(
                     "INSERT INTO ducklake_table_stats (table_id, record_count, next_row_id, file_size_bytes) " +
                         "VALUES ($tableId, 10000, 10000, 100)",
                 )
-                for (badNext in listOf("10000", "NULL", "-1")) {
+                for (badNext in listOf("10000", "15000", "NULL", "-1")) {
                     f.metadata("UPDATE ducklake_table_stats SET next_row_id = $badNext WHERE table_id = $tableId")
                     f.reader().use { c ->
                         val before = c.currentSnapshotId
                         assertThatThrownBy { c.analyzeTable(tableId) }
+                            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                            .hasMessageContaining("next_row_id")
+                        assertThatThrownBy { c.commitInsert(tableId, listOf(frag("stale-ins.parquet", colId, 1L))) }
                             .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
                             .hasMessageContaining("next_row_id")
                         assertThat(c.currentSnapshotId).isEqualTo(before)
@@ -566,6 +569,37 @@ internal class TestRowIdentityAndRewriteGuards {
                     assertThat(c.currentSnapshotId).isEqualTo(flSnap + 1)
                 }
                 assertThat(nextRowId(f, flTableId)).isEqualTo(savedAllocator)
+
+                // Valid native repeated inlined UPDATEs -> native flush -> JVM analyzeTable + commitInsert:
+                // flushed partial file has record_count > next_row_id due to repeated UPDATE row versions,
+                // so neither analyzeTable nor commitInsert may treat row_id_start + record_count as an upper bound.
+                f.native(
+                    "CALL lake.set_option('data_inlining_row_limit', 20); " +
+                        "CREATE TABLE lake.native_rep_upd(id INTEGER); " +
+                        "INSERT INTO lake.native_rep_upd VALUES (1), (2); " +
+                        "UPDATE lake.native_rep_upd SET id = 10 WHERE id = 1; " +
+                        "UPDATE lake.native_rep_upd SET id = 20 WHERE id = 10; " +
+                        "UPDATE lake.native_rep_upd SET id = 30 WHERE id = 20; " +
+                        "CALL ducklake_flush_inlined_data('lake', schema_name => 'main', table_name => 'native_rep_upd')",
+                )
+                val (repId, repCol) = f.reader().use { c ->
+                    val s = c.currentSnapshotId
+                    val tid = c.getTable("main", "native_rep_upd", s)!!.tableId
+                    val flushed = c.getDataFiles(tid, s).single()
+                    assertThat(flushed.partialMax).isNotNull()
+                    assertThat(flushed.rowIdStart).isEqualTo(0L)
+                    assertThat(flushed.recordCount).isGreaterThan(nextRowId(f, tid)!!.toLong())
+                    tid to c.getTableColumns(tid, s).single().columnId
+                }
+                val expectedAlloc = nextRowId(f, repId)!!.toLong()
+                f.reader().use { c ->
+                    c.analyzeTable(repId)
+                    assertThat(nextRowId(f, repId)!!.toLong()).isEqualTo(expectedAlloc)
+                    c.commitInsert(repId, listOf(frag("after-rep-upd.parquet", repCol, 1L)))
+                    val added = c.getDataFiles(repId, c.currentSnapshotId).single { it.path == "after-rep-upd.parquet" }
+                    assertThat(added.rowIdStart).isEqualTo(expectedAlloc)
+                }
+                assertThat(nextRowId(f, repId)!!.toLong()).isEqualTo(expectedAlloc + 1L)
             }
     }
 

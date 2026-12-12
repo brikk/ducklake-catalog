@@ -124,7 +124,7 @@ internal class TestPartialRewriteInvariants {
                         )
                     }
                         .isInstanceOf(DucklakeInvalidOperationException::class.java)
-                        .hasMessageContaining("exceeds source rows")
+                        .hasMessageContaining("cannot be feasibly assigned")
 
                     // 6. Duplicate output path rejected.
                     assertThatThrownBy {
@@ -176,7 +176,7 @@ internal class TestPartialRewriteInvariants {
                         )
                     }
                         .isInstanceOf(DucklakeInvalidOperationException::class.java)
-                        .hasMessageContaining("does not cover nonempty source begin_snapshot $sC")
+                        .hasMessageContaining("cannot be feasibly assigned")
                     assertThat(c.currentSnapshotId).isEqualTo(sD)
 
                     // 9. Valid arbitrary split with snapshot gap: [sA, sC] (4 rows) + [sB, sB] (2 rows) succeeds.
@@ -192,12 +192,36 @@ internal class TestPartialRewriteInvariants {
                     val after = c.getDataFiles(tid, c.currentSnapshotId).associateBy { it.path }
                     assertThat(after.keys)
                         .containsExactlyInAnyOrder("split-ac.parquet", "split-b.parquet", "src-d.parquet")
-                    assertThat(after.getValue("split-ac.parquet").beginSnapshot).isEqualTo(sA)
-                    assertThat(after.getValue("split-ac.parquet").partialMax).isEqualTo(sC)
+                    val partialAc = after.getValue("split-ac.parquet")
+                    assertThat(partialAc.beginSnapshot).isEqualTo(sA)
+                    assertThat(partialAc.partialMax).isEqualTo(sC)
                     assertThat(after.getValue("split-b.parquet").beginSnapshot).isEqualTo(sB)
                     assertThat(after.getValue("split-b.parquet").partialMax).isEqualTo(sB)
 
-                    // 10. Reusing src-a.parquet (now in ducklake_files_scheduled_for_deletion) is rejected.
+                    // 10. Ordinary rewrite of partial source [sA, sC] planned at sB (< partial_max sC) is rejected;
+                    // planning at sC (or later) succeeds.
+                    val beforePartialOrd = c.currentSnapshotId
+                    assertThatThrownBy {
+                        c.rewriteDataFiles(
+                            tid,
+                            setOf(partialAc.dataFileId),
+                            listOf(frag("ord-truncates-partial.parquet", cid, 2L)),
+                            sB,
+                        )
+                    }
+                        .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                        .hasMessageContaining("partial_max")
+                    assertThat(c.currentSnapshotId).isEqualTo(beforePartialOrd)
+
+                    c.rewriteDataFiles(
+                        tid,
+                        setOf(partialAc.dataFileId),
+                        listOf(frag("ord-full-partial.parquet", cid, 4L)),
+                        sC,
+                    )
+                    assertThat(c.currentSnapshotId).isEqualTo(beforePartialOrd + 1)
+
+                    // 11. Reusing src-a.parquet (now in ducklake_files_scheduled_for_deletion) is rejected.
                     val freshFile = after.getValue("src-d.parquet")
                     val beforeReuse = c.currentSnapshotId
                     assertThatThrownBy {
@@ -213,6 +237,70 @@ internal class TestPartialRewriteInvariants {
                     assertThat(c.currentSnapshotId).isEqualTo(beforeReuse)
                 }
             }
+
+        @Test
+        fun greedyAssignmentRejectsEndpointOverdemandAndAcceptsNestedValidGaps() = fixture().use { f ->
+            f.seed()
+            f.reader().use { c ->
+                // Astra counterexample: sources 3:1 and 5:3, two 2-row outputs [3,5] both demand a row from 3.
+                c.createTable("main", "prw_ep", listOf(TableColumnSpec.leaf("id", "int32", true)), null, null)
+                val tid = c.getTable("main", "prw_ep", c.currentSnapshotId)!!.tableId
+                val cid = c.getTableColumns(tid, c.currentSnapshotId).single().columnId
+                c.commitInsert(tid, listOf(frag("ep-1.parquet", cid, 1L)))
+                val s1 = c.currentSnapshotId
+                c.commitInsert(tid, listOf(frag("ep-3.parquet", cid, 3L)))
+                val s2 = c.currentSnapshotId
+                val epSources = c.getDataFiles(tid, s2).mapTo(linkedSetOf()) { it.dataFileId }
+
+                assertThatThrownBy {
+                    c.rewriteDataFilesPartial(
+                        tid,
+                        epSources,
+                        listOf(
+                            PartialMergedFile(frag("out-1.parquet", cid, 2L), s1, s2),
+                            PartialMergedFile(frag("out-2.parquet", cid, 2L), s1, s2),
+                        ),
+                        s2,
+                    )
+                }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("insufficient source rows at begin_snapshot $s1")
+                assertThat(c.currentSnapshotId).isEqualTo(s2)
+
+                // Valid assignment for 1+3 rows: [s1, s2] (2 rows) + [s2, s2] (2 rows) succeeds.
+                c.rewriteDataFilesPartial(
+                    tid,
+                    epSources,
+                    listOf(
+                        PartialMergedFile(frag("valid-1.parquet", cid, 2L), s1, s2),
+                        PartialMergedFile(frag("valid-2.parquet", cid, 2L), s2, s2),
+                    ),
+                    s2,
+                )
+                assertThat(c.currentSnapshotId).isEqualTo(s2 + 1)
+
+                // Valid nested gap split: 4 single-row sources {a, b, c, d} -> [a, d] (2 rows) + [b, c] (2 rows).
+                c.createTable("main", "prw_nested", listOf(TableColumnSpec.leaf("id", "int32", true)), null, null)
+                val nid = c.getTable("main", "prw_nested", c.currentSnapshotId)!!.tableId
+                val ncid = c.getTableColumns(nid, c.currentSnapshotId).single().columnId
+                val snaps = (1..4).map { idx ->
+                    c.commitInsert(nid, listOf(frag("n-$idx.parquet", ncid, 1L)))
+                    c.currentSnapshotId
+                }
+                val nestedSources = c.getDataFiles(nid, snaps.last()).mapTo(linkedSetOf()) { it.dataFileId }
+                c.rewriteDataFilesPartial(
+                    nid,
+                    nestedSources,
+                    listOf(
+                        PartialMergedFile(frag("outer.parquet", ncid, 2L), snaps[0], snaps[3]),
+                        PartialMergedFile(frag("inner.parquet", ncid, 2L), snaps[1], snaps[2]),
+                    ),
+                    snaps.last(),
+                )
+                assertThat(c.getDataFiles(nid, c.currentSnapshotId).map { it.path })
+                    .containsExactlyInAnyOrder("outer.parquet", "inner.parquet")
+            }
+        }
     }
 
     companion object {
