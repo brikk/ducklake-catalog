@@ -14,15 +14,17 @@
 package dev.brikk.ducklake.catalog
 
 import dev.brikk.ducklake.catalog.SnapshotRange.activeAt
-import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SNAPSHOT_CHANGES
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_TAG
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_VIEW
 import dev.brikk.ducklake.catalog.schema.tables.DucklakeTagTable
 import dev.brikk.ducklake.catalog.schema.tables.DucklakeViewTable
 import org.jooq.Condition
 import org.jooq.DSLContext
+import org.jooq.Field
 import org.jooq.Record
+import org.jooq.SQLDialect
 import org.jooq.impl.DSL
+import org.jooq.impl.SQLDataType
 import java.util.UUID
 
 /** View reads on the caller's read context. */
@@ -290,42 +292,24 @@ internal class JdbcDucklakeViewChanges(
 
     /**
      * Scans `ducklake_snapshot_changes` in `(fromSnapshotExclusive, toSnapshotInclusive]` using
-     * SQL-filtered, keyset-paged batches for `altered_view:<viewId>` entries. Avoids loading
-     * unrelated intervening commits into coordinator memory while still catching already-absent
-     * tag clear markers and expired-tag conflict history.
+     * SQL-bounded keyset pages (`ORDER BY snapshot_id LIMIT pageSize`) without a collation- or
+     * formatting-sensitive SQL prefilter, checking every parsed `altered_view` entry via
+     * [InterveningChanges.parse].
      */
     private fun hasAlteredViewChangeAfterReadSnapshot(
         viewId: Long,
         fromSnapshotExclusive: Long,
         toSnapshotInclusive: Long,
     ): Boolean {
-        val snapchg = DUCKLAKE_SNAPSHOT_CHANGES.`as`("snapchg")
-        val targetPattern = "%altered_view:$viewId%"
-        var afterSnapshotId = fromSnapshotExclusive
         var found = false
-        var hasMore = afterSnapshotId < toSnapshotInclusive
-        while (!found && hasMore) {
-            val page = tx.dsl().select(snapchg.SNAPSHOT_ID, snapchg.CHANGES_MADE)
-                .from(snapchg)
-                .where(snapchg.SNAPSHOT_ID.gt(afterSnapshotId))
-                .and(snapchg.SNAPSHOT_ID.le(toSnapshotInclusive))
-                .and(DSL.lower(snapchg.CHANGES_MADE).like(targetPattern))
-                .orderBy(snapchg.SNAPSHOT_ID)
-                .limit(alteredViewChangePageSize)
-                .fetch()
-            found = page.any { row -> viewId in InterveningChanges.parse(row.get(snapchg.CHANGES_MADE)).alteredViews }
-            if (found || page.size < alteredViewChangePageSize) {
-                hasMore = false
-            } else {
-                val lastSnapshotId = page.last().get(snapchg.SNAPSHOT_ID)
-                if (lastSnapshotId == null || lastSnapshotId <= afterSnapshotId) {
-                    throw DucklakeCatalogCorruptionException(
-                        "Invalid snapshot_id cursor in ducklake_snapshot_changes: $lastSnapshotId",
-                    )
-                }
-                afterSnapshotId = lastSnapshotId
-                hasMore = afterSnapshotId < toSnapshotInclusive
-            }
+        JdbcDucklakeCatalog.forEachSnapshotChangePage(
+            tx.dsl(),
+            fromSnapshotExclusive,
+            toSnapshotInclusive,
+            alteredViewChangePageSize,
+        ) { pageRows ->
+            found = pageRows.any { viewId in InterveningChanges.parse(it).alteredViews }
+            !found
         }
         return found
     }
@@ -425,16 +409,34 @@ internal class JdbcDucklakeViewChanges(
     private fun endSnapshotActiveViewTag(viewId: Long, tagKey: String) {
         val tag = DUCKLAKE_TAG.`as`("tag")
         val keyField = DSL.field(DSL.quotedName("tag", "key"), String::class.java)
-        val exactKey = Spec11SqlBackend.bytes(tx.dsl(), keyField)
-            .eq(Spec11SqlBackend.bytes(tx.dsl(), DSL.`val`(tagKey)))
         metadata.execute(
             tx.dsl(),
             tx.dsl().update(tag)
                 .set(tag.END_SNAPSHOT, tx.getNewSnapshotId())
                 .where(tag.OBJECT_ID.eq(viewId))
-                .and(exactKey)
+                .and(exactTagKeyCondition(keyField, tagKey))
                 .and(tag.END_SNAPSHOT.isNull),
         )
+    }
+
+    /**
+     * Exact case- and trailing-space-sensitive key match independent of column charset/collation.
+     * On MySQL, both sides are transcoded to `utf8mb4` before binary comparison so `latin1` /
+     * `utf8mb4_unicode_ci` columns match identical logical keys (e.g. `café`) without conflating
+     * case (`CAFÉ` / `COMMENT`).
+     */
+    private fun exactTagKeyCondition(keyField: Field<String>, tagKey: String): Condition {
+        val ctx = tx.dsl()
+        if (ctx.dialect().family() == SQLDialect.MYSQL) {
+            val columnBytes = DSL.field("cast(convert({0} using utf8mb4) as binary)", SQLDataType.VARBINARY, keyField)
+            val paramBytes = DSL.field(
+                "cast(convert({0} using utf8mb4) as binary)",
+                SQLDataType.VARBINARY,
+                DSL.`val`(tagKey),
+            )
+            return columnBytes.eq(paramBytes)
+        }
+        return Spec11SqlBackend.bytes(ctx, keyField).eq(Spec11SqlBackend.bytes(ctx, DSL.`val`(tagKey)))
     }
 
     private fun endSnapshotActiveView(viewId: Long, expectedBeginSnapshot: Long? = null) {
@@ -482,7 +484,7 @@ internal class JdbcDucklakeViewChanges(
     }
 
     companion object {
-        internal const val DEFAULT_ALTERED_VIEW_CHANGE_PAGE_SIZE: Int = 64
+        internal const val DEFAULT_ALTERED_VIEW_CHANGE_PAGE_SIZE: Int = JdbcDucklakeCatalog.CONFLICT_CHANGE_PAGE_SIZE
     }
 }
 
