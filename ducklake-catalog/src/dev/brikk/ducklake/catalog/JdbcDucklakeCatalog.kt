@@ -2224,11 +2224,10 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         var totalRecords = 0L
         var totalFileSize = 0L
         for (fragment in fragments) {
-            if (fragment.recordCount < 0 || fragment.fileSizeBytes < 0 || fragment.footerSize < 0) {
+            if (fragment.recordCount < 0 || fragment.fileSizeBytes < 0) {
                 invalidOperation(
-                    "Write fragment ${fragment.path}: recordCount (${fragment.recordCount}), " +
-                        "fileSizeBytes (${fragment.fileSizeBytes}) and footerSize (${fragment.footerSize}) " +
-                        "must be nonnegative",
+                    "Write fragment ${fragment.path}: recordCount (${fragment.recordCount}) and " +
+                        "fileSizeBytes (${fragment.fileSizeBytes}) must be nonnegative",
                 )
             }
             if (fragment.recordCount > Long.MAX_VALUE - totalRecords) {
@@ -2252,44 +2251,23 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         batchRecords: Long,
         batchFileSize: Long,
     ): Long {
-        if (mode == InsertMode.REWRITE) {
-            val nextRowId = existingStats?.nextRowId
-                ?: corrupt("Cannot rewrite table $tableId without its next_row_id allocator")
-            if (nextRowId < 0) {
-                corrupt("Cannot rewrite table $tableId with negative next_row_id allocator ($nextRowId)")
-            }
-            checkExistingStatsOverflow(tableId, existingStats, batchRecords, batchFileSize, countRecords = true)
-            return nextRowId
-        }
         if (mode == InsertMode.FLUSH) {
             val start = requireNotNull(preservedRowIdStart) { "FLUSH requires preservedRowIdStart" }
+            TableRowIdAllocator.requireNextRowId(ctx, reads, tableId, existingStats, "flush", allowFreshEmpty = false)
             if (start < 0 || batchRecords > Long.MAX_VALUE - start) {
                 invalidOperation("Flush for table $tableId overflows row_id range starting at $start")
             }
-            if (existingStats != null) {
-                checkExistingStatsOverflow(tableId, existingStats, batchRecords, batchFileSize, countRecords = false)
-            }
+            checkExistingStatsOverflow(tableId, existingStats!!, batchRecords, batchFileSize, countRecords = false)
             return start
         }
-        val baseNextRowId = if (existingStats != null) {
-            val nextRowId = existingStats.nextRowId
-                ?: corrupt("Cannot insert into table $tableId: next_row_id allocator is NULL")
-            if (nextRowId < 0) {
-                corrupt("Cannot insert into table $tableId: next_row_id allocator is negative ($nextRowId)")
-            }
+        val operation = if (mode == InsertMode.REWRITE) "rewrite" else "insert into"
+        val baseNextRowId = TableRowIdAllocator.requireNextRowId(
+            ctx, reads, tableId, existingStats, operation, allowFreshEmpty = mode == InsertMode.INSERT,
+        )
+        if (existingStats != null) {
             checkExistingStatsOverflow(tableId, existingStats, batchRecords, batchFileSize, countRecords = true)
-            nextRowId
         }
-        else {
-            val file = DUCKLAKE_DATA_FILE.`as`("file")
-            val hasPriorData = ctx.fetchExists(ctx.selectOne().from(file).where(file.TABLE_ID.eq(tableId))) ||
-                hasInlinedTables(ctx, tableId)
-            if (hasPriorData) {
-                corrupt("Cannot insert into populated table $tableId without its next_row_id allocator")
-            }
-            0L
-        }
-        if (batchRecords > Long.MAX_VALUE - baseNextRowId) {
+        if (mode == InsertMode.INSERT && batchRecords > Long.MAX_VALUE - baseNextRowId) {
             invalidOperation(
                 "Cannot insert $batchRecords row(s) into table $tableId: " +
                     "next_row_id allocator ($baseNextRowId) would overflow Long.MAX_VALUE",
@@ -2895,11 +2873,10 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         commitSnapshotId: Long,
         requireCommitSnapshotMatch: Boolean,
     ) {
-        if (fragment.deleteCount < 0 || fragment.fileSizeBytes < 0 || fragment.footerSize < 0) {
+        if (fragment.deleteCount < 0 || fragment.fileSizeBytes < 0) {
             invalidOperation(
-                "Delete file ${fragment.path}: deleteCount (${fragment.deleteCount}), " +
-                    "fileSizeBytes (${fragment.fileSizeBytes}) and footerSize (${fragment.footerSize}) " +
-                    "must be nonnegative",
+                "Delete file ${fragment.path}: deleteCount (${fragment.deleteCount}) and " +
+                    "fileSizeBytes (${fragment.fileSizeBytes}) must be nonnegative",
             )
         }
         val min = fragment.embeddedSnapshotMin

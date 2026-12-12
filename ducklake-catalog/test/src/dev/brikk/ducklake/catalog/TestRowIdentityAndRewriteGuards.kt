@@ -162,13 +162,12 @@ internal class TestRowIdentityAndRewriteGuards {
             val sourceId = seed[2]
             val sourceBegin = seed[3]
 
-            // Negative recordCount, fileSizeBytes, footerSize rejected across insert, merge, rewrite, partial rewrite.
+            // Negative recordCount and fileSizeBytes rejected across insert, merge, rewrite, partial rewrite.
             f.reader().use { c ->
                 val before = c.currentSnapshotId
                 for (bad in listOf(
                     DucklakeWriteFragment("neg-rec.parquet", 100L, 0L, -5L, emptyList()),
                     DucklakeWriteFragment("neg-size.parquet", -1L, 0L, 1L, emptyList()),
-                    DucklakeWriteFragment("neg-foot.parquet", 100L, -1L, 1L, emptyList()),
                 )) {
                     assertThatThrownBy { c.commitInsert(tableId, listOf(bad)) }
                         .isInstanceOf(DucklakeInvalidOperationException::class.java)
@@ -193,6 +192,38 @@ internal class TestRowIdentityAndRewriteGuards {
                 assertThat(c.currentSnapshotId).isEqualTo(before)
             }
             assertThat(nextRowId(f, tableId)).isEqualTo("5")
+
+            // Legacy negative footerSize hint is treated as absent and persisted as SQL NULL on write.
+            f.reader().use { c ->
+                val negFooterInsert = DucklakeWriteFragment("neg-footer-hint.parquet", 100L, -1L, 1L, emptyList())
+                c.commitInsert(tableId, listOf(negFooterInsert))
+                val written = c.getDataFiles(tableId, c.currentSnapshotId).single { it.path == "neg-footer-hint.parquet" }
+                assertThat(written.footerSize).isEqualTo(0L)
+                assertThat(
+                    f.native(
+                        "SELECT footer_size FROM __ducklake_metadata_lake.ducklake_data_file " +
+                            "WHERE data_file_id = ${written.dataFileId}",
+                    ),
+                ).containsExactly(listOf(null))
+
+                val snap = c.currentSnapshotId
+                c.commitDelete(
+                    tableId,
+                    listOf(DucklakeDeleteFragment(written.dataFileId, "neg-del-footer.parquet", 1, 64, -1, 1)),
+                    snap,
+                )
+                assertThat(
+                    c.getDataFiles(tableId, c.currentSnapshotId).single { it.dataFileId == written.dataFileId }
+                        .deleteFileFooterSize,
+                ).isNull()
+                assertThat(
+                    f.native(
+                        "SELECT footer_size FROM __ducklake_metadata_lake.ducklake_delete_file " +
+                            "WHERE data_file_id = ${written.dataFileId}",
+                    ),
+                ).containsExactly(listOf(null))
+            }
+            assertThat(nextRowId(f, tableId)).isEqualTo("6")
 
             // Long.MAX_VALUE allocator + 2 (and + 1) rejected without mutation.
             f.metadata("UPDATE ducklake_table_stats SET next_row_id = ${Long.MAX_VALUE} WHERE table_id = $tableId")
@@ -401,6 +432,136 @@ internal class TestRowIdentityAndRewriteGuards {
                     listOf("0", "1"), listOf("2", "3"), listOf("3", "4"), listOf("4", "5"), listOf("5", "6"),
                 )
         }
+
+        @Test
+        fun analyzeAndFlushFailClosedOnMissingInvalidOrStaleAllocatorWhilePreservingFreshEmptyAnalyze() =
+            fixture().use { f ->
+                // Confirmed real-file repro: 10000 rows -> truncate -> 10000 more (rowids 10000..19999)
+                // -> remove ducklake_table_stats -> analyzeTable MUST NOT seed next_row_id = 10000.
+                f.native(
+                    "CALL lake.set_option('data_inlining_row_limit', 0); " +
+                        "CREATE TABLE lake.trunc_an AS SELECT * FROM range(10000) t(id)",
+                )
+                f.reader().use { it.truncateTable("main", "trunc_an") }
+                f.native("INSERT INTO lake.trunc_an SELECT * FROM range(10000, 20000)")
+                assertThat(f.native("SELECT min(rowid), max(rowid) FROM lake.trunc_an"))
+                    .containsExactly(listOf("10000", "19999"))
+
+                val (tableId, colId) = f.reader().use { c ->
+                    val s = c.currentSnapshotId
+                    val tid = c.getTable("main", "trunc_an", s)!!.tableId
+                    tid to c.getTableColumns(tid, s).single().columnId
+                }
+                assertThat(nextRowId(f, tableId)).isEqualTo("20000")
+
+                f.metadata("DELETE FROM ducklake_table_stats WHERE table_id = $tableId")
+                f.reader().use { c ->
+                    val before = c.currentSnapshotId
+                    assertThatThrownBy { c.analyzeTable(tableId) }
+                        .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                        .hasMessageContaining("next_row_id")
+                    assertThat(c.currentSnapshotId).isEqualTo(before)
+                    assertThat(c.getTableStats(tableId)).isNull()
+                    assertThatThrownBy { c.commitInsert(tableId, listOf(frag("collide.parquet", colId, 1L))) }
+                        .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                        .hasMessageContaining("next_row_id")
+                }
+
+                // Stale positive, NULL, and negative next_row_id fail closed in analyzeTable too.
+                f.metadata(
+                    "INSERT INTO ducklake_table_stats (table_id, record_count, next_row_id, file_size_bytes) " +
+                        "VALUES ($tableId, 10000, 10000, 100)",
+                )
+                for (badNext in listOf("10000", "NULL", "-1")) {
+                    f.metadata("UPDATE ducklake_table_stats SET next_row_id = $badNext WHERE table_id = $tableId")
+                    f.reader().use { c ->
+                        val before = c.currentSnapshotId
+                        assertThatThrownBy { c.analyzeTable(tableId) }
+                            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                            .hasMessageContaining("next_row_id")
+                        assertThat(c.currentSnapshotId).isEqualTo(before)
+                    }
+                }
+                // Restoring valid next_row_id = 20000 allows analyzeTable and preserves next_row_id.
+                f.metadata("UPDATE ducklake_table_stats SET next_row_id = 20000 WHERE table_id = $tableId")
+                f.reader().use { c -> c.analyzeTable(tableId) }
+                assertThat(nextRowId(f, tableId)).isEqualTo("20000")
+
+                // Fresh empty table retains valid analyzeTable behavior (seeds 0, 0, 0) and first insert starts at 0.
+                f.reader().use { c ->
+                    c.createTable("main", "empty_an", listOf(TableColumnSpec.leaf("id", "int32", true)), null, null)
+                    val s = c.currentSnapshotId
+                    val emptyId = c.getTable("main", "empty_an", s)!!.tableId
+                    val emptyCol = c.getTableColumns(emptyId, s).single().columnId
+                    c.analyzeTable(emptyId)
+                    assertThat(c.getTableStats(emptyId)!!.recordCount).isZero()
+                    assertThat(nextRowId(f, emptyId)).isEqualTo("0")
+                    c.commitInsert(emptyId, listOf(frag("first-after-an.parquet", emptyCol, 2L)))
+                    assertThat(c.getDataFiles(emptyId, c.currentSnapshotId).single().rowIdStart).isEqualTo(0L)
+                    assertThat(nextRowId(f, emptyId)).isEqualTo("2")
+                }
+
+                // Truncated-now-empty table with deleted stats fails closed on analyzeTable (does not seed 0).
+                f.reader().use { it.truncateTable("main", "empty_an") }
+                val truncatedEmptyId = f.reader().use { it.getTable("main", "empty_an", it.currentSnapshotId)!!.tableId }
+                f.metadata("DELETE FROM ducklake_table_stats WHERE table_id = $truncatedEmptyId")
+                f.reader().use { c ->
+                    val before = c.currentSnapshotId
+                    assertThatThrownBy { c.analyzeTable(truncatedEmptyId) }
+                        .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                        .hasMessageContaining("next_row_id")
+                    assertThat(c.currentSnapshotId).isEqualTo(before)
+                }
+
+                // FLUSH with missing, NULL, or negative allocator fails closed instead of seeding from first file.
+                f.native(
+                    "CALL lake.set_option('data_inlining_row_limit', 20); " +
+                        "CREATE TABLE lake.fl_alloc(id INTEGER); " +
+                        "INSERT INTO lake.fl_alloc VALUES (1), (2); " +
+                        "UPDATE lake.fl_alloc SET id = 10 WHERE id = 1; " +
+                        "UPDATE lake.fl_alloc SET id = 20 WHERE id = 10",
+                )
+                val (flTableId, flColId, flSnap) = f.reader().use { c ->
+                    val s = c.currentSnapshotId
+                    val tid = c.getTable("main", "fl_alloc", s)!!.tableId
+                    Triple(tid, c.getTableColumns(tid, s).single().columnId, s)
+                }
+                val savedAllocator = nextRowId(f, flTableId)!!
+                val flushFile = FlushedInlinedFile(frag("fl.parquet", flColId, 4L), flSnap - 2, flSnap, 0L)
+
+                f.metadata("DELETE FROM ducklake_table_stats WHERE table_id = $flTableId")
+                f.reader().use { c ->
+                    assertThatThrownBy {
+                        c.flushInlinedDataWithSnapshots(flTableId, listOf(flushFile), emptyList(), flSnap)
+                    }
+                        .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                        .hasMessageContaining("next_row_id")
+                    assertThat(c.currentSnapshotId).isEqualTo(flSnap)
+                    assertThat(c.getTableStats(flTableId)).isNull()
+                }
+                f.metadata(
+                    "INSERT INTO ducklake_table_stats (table_id, record_count, next_row_id, file_size_bytes) " +
+                        "VALUES ($flTableId, 4, NULL, 0)",
+                )
+                for (badAlloc in listOf("NULL", "-1")) {
+                    f.metadata("UPDATE ducklake_table_stats SET next_row_id = $badAlloc WHERE table_id = $flTableId")
+                    f.reader().use { c ->
+                        assertThatThrownBy {
+                            c.flushInlinedDataWithSnapshots(flTableId, listOf(flushFile), emptyList(), flSnap)
+                        }
+                            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                            .hasMessageContaining("next_row_id")
+                        assertThat(c.currentSnapshotId).isEqualTo(flSnap)
+                    }
+                }
+                // Restoring valid allocator allows repeated-UPDATE non-contiguous flush without advancing next_row_id.
+                f.metadata("UPDATE ducklake_table_stats SET next_row_id = $savedAllocator WHERE table_id = $flTableId")
+                f.reader().use { c ->
+                    c.flushInlinedDataWithSnapshots(flTableId, listOf(flushFile), emptyList(), flSnap)
+                    assertThat(c.currentSnapshotId).isEqualTo(flSnap + 1)
+                }
+                assertThat(nextRowId(f, flTableId)).isEqualTo(savedAllocator)
+            }
     }
 
     @Test

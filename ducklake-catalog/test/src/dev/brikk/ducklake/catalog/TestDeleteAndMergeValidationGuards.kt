@@ -160,11 +160,10 @@ internal class TestDeleteAndMergeValidationGuards {
                     .isInstanceOf(DucklakeInvalidOperationException::class.java)
                     .hasMessageContaining("embedded snapshot range")
 
-                // Negative delete metrics.
+                // Negative delete counts/sizes are rejected.
                 for (bad in listOf(
                     DucklakeDeleteFragment(targetId, "neg-cnt.parquet", -1, 100, 0, 1),
                     DucklakeDeleteFragment(targetId, "neg-size.parquet", 1, -100, 0, 1),
-                    DucklakeDeleteFragment(targetId, "neg-footer.parquet", 1, 100, -1, 1),
                 )) {
                     assertThatThrownBy { c.commitDelete(tableId, listOf(bad), before) }
                         .isInstanceOf(DucklakeInvalidOperationException::class.java)
