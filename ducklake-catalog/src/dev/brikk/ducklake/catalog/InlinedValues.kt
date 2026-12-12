@@ -97,17 +97,18 @@ object InlinedValues {
     }
 
     /** Decodes one physical [raw] value under [type]; `null` stays `null`. */
-    fun decode(raw: Any?, type: InlinedTypeNode): Any? = decodeValue(raw, type, false)
+    fun decode(raw: Any?, type: InlinedTypeNode): Any? = decodeValue(raw, type, false, null)
 
     /** Text-backed final-1.1 storage has no native STRUCT/leaf domain enforcement. */
-    internal fun decodeStrict(raw: Any?, type: InlinedTypeNode): Any? = decodeValue(raw, type, true)
+    internal fun decodeStrict(raw: Any?, type: InlinedTypeNode): Any? = decodeValue(raw, type, true, StrictBudget())
 
-    private fun decodeValue(raw: Any?, type: InlinedTypeNode, strict: Boolean): Any? {
+    private fun decodeValue(raw: Any?, type: InlinedTypeNode, strict: Boolean, budget: StrictBudget?): Any? {
+        budget?.spend()
         if (raw == null) {
             return null
         }
         return try {
-            decodeNonNull(raw, type, strict)
+            decodeNonNull(raw, type, strict, budget)
         }
         catch (e: DucklakeException) {
             throw e // Preserve corruption vs explicit unsupported-value classification.
@@ -125,7 +126,12 @@ object InlinedValues {
         }
     }
 
-    private fun decodeNonNull(raw: Any, type: InlinedTypeNode, strict: Boolean = false): Any {
+    private fun decodeNonNull(
+        raw: Any,
+        type: InlinedTypeNode,
+        strict: Boolean = false,
+        budget: StrictBudget? = null,
+    ): Any {
         val t = type.type
         if (strict) requireStrictStorage(raw, t)
         return when {
@@ -138,7 +144,7 @@ object InlinedValues {
             t == "blob" -> toBytes(raw)
             t == "uuid" -> toUuid(raw)
             isTemporal(t) -> decodeTemporal(raw, t)
-            DucklakeTypeNames.isNested(t) -> decodeNested(raw, type, strict)
+            DucklakeTypeNames.isNested(t) -> decodeNested(raw, type, strict, budget)
             else -> raw // unknown / unsupported type: pass through untouched
         }
     }
@@ -176,8 +182,11 @@ object InlinedValues {
 
     private fun toUuid(raw: Any): UUID = raw as? UUID ?: UUID.fromString(text(raw))
 
-    private fun toText(raw: Any, strict: Boolean): String =
-        if (strict && raw is ByteArray) strictUtf8(raw) else text(raw)
+    private fun toText(raw: Any, strict: Boolean): String = when {
+        strict && raw is ByteArray -> strictUtf8(raw)
+        strict && raw is java.sql.Blob -> strictUtf8(raw.getBytes(1, raw.length().toInt()))
+        else -> text(raw)
+    }
 
     private fun strictUtf8(raw: ByteArray): String = try {
         Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(raw)).toString()
@@ -349,25 +358,103 @@ object InlinedValues {
         return InlinedTemporalValues.interval(text(raw))
     }
 
-    private fun decodeNested(raw: Any, type: InlinedTypeNode, strict: Boolean): Any {
+    private fun decodeNested(raw: Any, type: InlinedTypeNode, strict: Boolean, budget: StrictBudget?): Any {
         // Native driver objects (DuckDB backend) first; everything else is DuckDB's text form.
         nativeNested(raw, type)?.let { native ->
-            when {
-                native is Map<*, *> && type.type == "map" ->
-                    return LinkedHashMap<Any?, Any?>().also { out ->
-                        native.forEach { (k, v) -> out[decode(k, type.children[0])] = decode(v, type.children[1]) }
-                    }
-                native is Map<*, *> && type.type == "struct" ->
-                    return type.children.associateTo(LinkedHashMap<String, Any?>()) {
-                        it.name to decode(native[it.name], it)
-                    }
-                native is List<*> && type.type == "list" -> return native.map { decode(it, type.children[0]) }
-            }
+            return decodeNativeNested(native, raw, type, strict, budget)
         }
-        val parser = NestedTextParser(text(raw), strict)
-        val value = parser.parseValue(type) ?: throw IllegalArgumentException("nested value text is NULL")
+        val parser = NestedTextParser(toText(raw, strict), strict, budget)
+        val value = parser.parseRoot(type) ?: throw IllegalArgumentException("nested value text is NULL")
         parser.expectEnd()
         return value
+    }
+
+    private fun decodeNativeNested(
+        native: Any,
+        raw: Any,
+        type: InlinedTypeNode,
+        strict: Boolean,
+        budget: StrictBudget?,
+    ): Any = when {
+        native is Map<*, *> && type.type == "map" -> decodeNativeMap(native, type, strict, budget)
+        native is Map<*, *> && type.type == "struct" -> decodeNativeStruct(native, type, strict, budget)
+        native is List<*> && type.type == "list" -> decodeNativeList(native, type, strict, budget)
+        else -> {
+            if (strict) {
+                throw IllegalArgumentException("native ${raw.javaClass.simpleName} does not match ${type.type}")
+            }
+            val parser = NestedTextParser(text(raw), false, null)
+            val value = parser.parseRoot(type) ?: throw IllegalArgumentException("nested value text is NULL")
+            parser.expectEnd()
+            value
+        }
+    }
+
+    private fun decodeNativeList(
+        native: List<*>,
+        type: InlinedTypeNode,
+        strict: Boolean,
+        budget: StrictBudget?,
+    ): List<Any?> {
+        require(type.children.size == 1) { "LIST type requires one element child" }
+        val element = type.children[0]
+        return native.map { decodeValue(it, element, strict, budget) }
+    }
+
+    private fun decodeNativeStruct(
+        native: Map<*, *>,
+        type: InlinedTypeNode,
+        strict: Boolean,
+        budget: StrictBudget?,
+    ): LinkedHashMap<String, Any?> {
+        if (!strict) {
+            return type.children.associateTo(LinkedHashMap<String, Any?>(type.children.size)) {
+                it.name to decodeValue(native[it.name], it, false, null)
+            }
+        }
+        val declared = HashMap<String, InlinedTypeNode>(type.children.size)
+        for (child in type.children) {
+            val folded = Spec11InlineTypes.identifierKey(child.name)
+            require(declared.put(folded, child) == null) {
+                "ambiguous declared STRUCT field '${child.name}'"
+            }
+        }
+        val rawByDeclaredName = HashMap<String, Any?>(type.children.size)
+        for ((rawKey, rawValue) in native) {
+            require(rawKey is String) { "non-string STRUCT field name" }
+            val child = declared[Spec11InlineTypes.identifierKey(rawKey)]
+            requireNotNull(child) {
+                "struct field '$rawKey' is not declared (fields: ${type.children.map { it.name }})"
+            }
+            require(!rawByDeclaredName.containsKey(child.name)) { "duplicate STRUCT field" }
+            rawByDeclaredName[child.name] = rawValue
+        }
+        require(rawByDeclaredName.size == type.children.size) { "missing STRUCT fields" }
+        return type.children.associateTo(LinkedHashMap<String, Any?>(type.children.size)) { child ->
+            child.name to decodeValue(rawByDeclaredName[child.name], child, true, budget)
+        }
+    }
+
+    private fun decodeNativeMap(
+        native: Map<*, *>,
+        type: InlinedTypeNode,
+        strict: Boolean,
+        budget: StrictBudget?,
+    ): LinkedHashMap<Any?, Any?> {
+        require(type.children.size == 2) { "MAP type requires key and value children" }
+        val out = LinkedHashMap<Any?, Any?>(native.size)
+        val identities = if (strict) HashSet<Any>(native.size) else null
+        for ((rawKey, rawValue) in native) {
+            if (strict && rawKey == null) throw IllegalArgumentException("NULL MAP key")
+            val key = decodeValue(rawKey, type.children[0], strict, budget)
+            if (strict) {
+                val nonNullKey = requireNotNull(key) { "NULL MAP key" }
+                require(!out.containsKey(nonNullKey)) { "duplicate MAP key" }
+                require(identities!!.add(Spec11InlineValues.keyIdentity(nonNullKey))) { "duplicate MAP key" }
+            }
+            out[key] = decodeValue(rawValue, type.children[1], strict, budget)
+        }
+        return out
     }
 
     /**
@@ -380,7 +467,12 @@ object InlinedValues {
             raw is java.sql.Array -> (raw.array as Array<*>).toList()
             raw is Map<*, *> -> raw
             raw is List<*> -> raw
-            raw.javaClass.simpleName == "DuckDBStruct" -> raw.javaClass.getMethod("getMap").invoke(raw) as? Map<*, *>
+            raw.javaClass.simpleName == "DuckDBStruct" -> {
+                require(type.type == "struct") { "DuckDBStruct does not match ${type.type}" }
+                requireNotNull(raw.javaClass.getMethod("getMap").invoke(raw) as? Map<*, *>) {
+                    "DuckDBStruct.getMap() returned null"
+                }
+            }
             raw.javaClass.simpleName == "DuckDBArray" ->
                 (raw.javaClass.getMethod("getArray").invoke(raw) as? Array<*>)?.toList()
             raw is java.sql.Struct -> standardStructFields(raw, type)
@@ -406,12 +498,29 @@ object InlinedValues {
 
     private val NULL_TERMINATORS = setOf(',', ']', '}', ' ')
 
-    private class NestedTextParser(private val text: String, private val strict: Boolean) {
-        private var pos = 0
+    private const val MAX_STRICT_NODES = 65536
+
+    private class StrictBudget {
         private var nodes = 0
 
-        fun parseValue(type: InlinedTypeNode): Any? {
-            if (strict && ++nodes > 65536) throw DucklakeInvalidOperationException("Inline value node budget exceeded")
+        fun spend() {
+            if (++nodes > MAX_STRICT_NODES) {
+                throw DucklakeInvalidOperationException("Inline value node budget exceeded")
+            }
+        }
+    }
+
+    private class NestedTextParser(
+        private val text: String,
+        private val strict: Boolean,
+        private val budget: StrictBudget?,
+    ) {
+        private var pos = 0
+
+        fun parseRoot(type: InlinedTypeNode): Any? = parseValue(type, countNode = false)
+
+        fun parseValue(type: InlinedTypeNode, countNode: Boolean = true): Any? {
+            if (countNode) budget?.spend()
             skipWs()
             if (peekBareNull()) {
                 pos += "NULL".length

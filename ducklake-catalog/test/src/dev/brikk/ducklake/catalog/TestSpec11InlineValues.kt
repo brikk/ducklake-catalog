@@ -16,9 +16,23 @@ import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
+import java.sql.DriverManager
 import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.OffsetTime
+import java.time.ZoneOffset
 
 class TestSpec11InlineValues {
+    class DuckDBStruct(private val fields: Map<Any?, Any?>) {
+        fun getMap(): Map<Any?, Any?> = fields
+    }
+
+    private fun jdbcStruct(values: Array<Any?>): java.sql.Struct = object : java.sql.Struct {
+        override fun getSQLTypeName() = "STRUCT"
+        override fun getAttributes(): Array<Any?> = values.clone()
+        override fun getAttributes(map: MutableMap<String, Class<*>>?): Array<Any?> = values.clone()
+    }
+
     private fun leaf(type: String) = InlinedTypeNode(type, "v")
     private fun decode(raw: Any?, type: String) = Spec11InlineValues.decode(raw, leaf(type))
 
@@ -33,6 +47,187 @@ class TestSpec11InlineValues {
             assertThatThrownBy { Spec11InlineValues.decode(text, type) }
                 .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
         }
+    }
+
+    @Test
+    fun strictNativeStructMatchesTextValidationCaseFoldingAndNullPreservation() {
+        val type =
+            InlinedTypeNode("struct", "s", listOf(InlinedTypeNode("int32", "a"), InlinedTypeNode("varchar", "b")))
+
+        // Reordered ASCII case-folded keys match text decoding and preserve declared key order.
+        val expected = Spec11InlineValues.decode("{'B':'NULL','A':1}", type) as Map<*, *>
+        for (native in listOf(
+            linkedMapOf<Any?, Any?>("B" to "NULL", "A" to 1),
+            DuckDBStruct(linkedMapOf("B" to "NULL", "A" to 1)),
+        )) {
+            val decoded = Spec11InlineValues.decode(native, type) as Map<*, *>
+            assertThat(decoded).isEqualTo(expected)
+            assertThat(decoded.keys.toList()).containsExactly("a", "b")
+        }
+
+        // Explicit NULL field values remain NULL.
+        val expectedNull = Spec11InlineValues.decode("{'A':1,'B':NULL}", type)
+        assertThat(Spec11InlineValues.decode(linkedMapOf<Any?, Any?>("A" to 1, "B" to null), type))
+            .isEqualTo(expectedNull)
+        assertThat(Spec11InlineValues.decode(DuckDBStruct(linkedMapOf("A" to null, "B" to null)), type))
+            .isEqualTo(linkedMapOf("a" to null, "b" to null))
+        assertThat(Spec11InlineValues.decode(jdbcStruct(arrayOf(1, null)), type))
+            .isEqualTo(expectedNull)
+
+        // Missing, extra, case-folded duplicate (including null-valued), and non-string keys fail.
+        for (bad in listOf<Map<Any?, Any?>>(
+            emptyMap(),
+            linkedMapOf("a" to 1),
+            linkedMapOf("a" to 1, "b" to null, "extra" to 9),
+            linkedMapOf("a" to 1, "A" to 2, "b" to null),
+            linkedMapOf("a" to null, "A" to 2, "b" to "x"),
+            linkedMapOf(null to 1, "b" to "x"),
+            linkedMapOf(1 to 1, "b" to "x"),
+        )) {
+            assertThatThrownBy { Spec11InlineValues.decode(bad, type) }
+                .`as`("native map $bad")
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            assertThatThrownBy { Spec11InlineValues.decode(DuckDBStruct(bad), type) }
+                .`as`("DuckDBStruct $bad")
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        }
+
+        // Structural validation runs before child value decoding/reconstruction.
+        assertThatThrownBy {
+            Spec11InlineValues.decode(linkedMapOf<Any?, Any?>("a" to "not-an-int"), type)
+        }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            .hasMessageContaining("missing STRUCT fields")
+        assertThatThrownBy {
+            Spec11InlineValues.decode(
+                linkedMapOf<Any?, Any?>("a" to 1, "b" to byteArrayOf(0xff.toByte()), "extra" to 9),
+                type,
+            )
+        }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            .hasMessageContaining("not declared")
+
+        // Established DuckDB ASCII-only case folding: non-ASCII characters are not folded.
+        val unicodeSingle = InlinedTypeNode("struct", "s", listOf(InlinedTypeNode("int32", "ä")))
+        assertThat(Spec11InlineValues.decode(mapOf("ä" to 7), unicodeSingle))
+            .isEqualTo(Spec11InlineValues.decode("{'ä':7}", unicodeSingle))
+        assertThatThrownBy { Spec11InlineValues.decode(mapOf("Ä" to 7), unicodeSingle) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy { Spec11InlineValues.decode("{'Ä':7}", unicodeSingle) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+
+        val unicodeBoth =
+            InlinedTypeNode("struct", "s", listOf(InlinedTypeNode("int32", "ä"), InlinedTypeNode("varchar", "Ä")))
+        assertThat(Spec11InlineValues.decode(mapOf("ä" to 7, "Ä" to "ok"), unicodeBoth))
+            .isEqualTo(Spec11InlineValues.decode("{'ä':7,'Ä':'ok'}", unicodeBoth))
+    }
+
+    @Test
+    fun strictNativeContainersPropagateStrictLeafAndNestedChecks() {
+        val listVarchar = InlinedTypeNode("list", "l", listOf(leaf("varchar")))
+        val listBlob = InlinedTypeNode("list", "l", listOf(leaf("blob")))
+        val structVarchar = InlinedTypeNode("struct", "s", listOf(InlinedTypeNode("varchar", "v")))
+        val mapVarchar = InlinedTypeNode("map", "m", listOf(leaf("varchar"), leaf("varchar")))
+
+        // Invalid UTF-8 rejected in native LIST / STRUCT / MAP / java.sql.Struct, while BLOB bytes remain intact.
+        val invalidUtf8 = byteArrayOf(0xff.toByte())
+        assertThatThrownBy { Spec11InlineValues.decode(listOf(invalidUtf8), listVarchar) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy { Spec11InlineValues.decode(mapOf("v" to invalidUtf8), structVarchar) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy { Spec11InlineValues.decode(jdbcStruct(arrayOf(invalidUtf8)), structVarchar) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy { Spec11InlineValues.decode(mapOf(invalidUtf8 to "ok"), mapVarchar) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy { Spec11InlineValues.decode(mapOf("ok" to invalidUtf8), mapVarchar) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThat((Spec11InlineValues.decode(listOf(invalidUtf8, null), listBlob) as List<*>)[0] as ByteArray)
+            .containsExactly(0xff.toByte())
+
+        // Finite float text overflow rejected inside native containers; explicit infinities remain valid.
+        val listFloat = InlinedTypeNode("list", "l", listOf(leaf("float32")))
+        val structDouble = InlinedTypeNode("struct", "s", listOf(InlinedTypeNode("float64", "f")))
+        assertThatThrownBy { Spec11InlineValues.decode(listOf("1e100"), listFloat) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy { Spec11InlineValues.decode(mapOf("f" to "1e1000"), structDouble) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThat(Spec11InlineValues.decode(listOf("inf", null), listFloat))
+            .isEqualTo(listOf(Float.POSITIVE_INFINITY, null))
+
+        // Zoned temporals without explicit offset rejected inside native containers; explicit offsets match text.
+        val listTimeTz = InlinedTypeNode("list", "l", listOf(leaf("timetz")))
+        val structTsTz = InlinedTypeNode("struct", "s", listOf(InlinedTypeNode("timestamptz_ns", "ts")))
+        assertThatThrownBy { Spec11InlineValues.decode(listOf("12:34:56"), listTimeTz) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy { Spec11InlineValues.decode(mapOf("ts" to "2020-01-01 00:00:00"), structTsTz) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThat(Spec11InlineValues.decode(listOf("12:34:56+02"), listTimeTz))
+            .isEqualTo(listOf(OffsetTime.of(12, 34, 56, 0, ZoneOffset.ofHours(2))))
+        assertThat(Spec11InlineValues.decode(mapOf("ts" to "2020-01-01 00:00:00+00"), structTsTz))
+            .isEqualTo(mapOf("ts" to OffsetDateTime.of(2020, 1, 1, 0, 0, 0, 0, ZoneOffset.UTC)))
+
+        // Non-null values in logical NULL storage rejected inside native LIST / STRUCT / MAP; NULL preserved.
+        val listNull = InlinedTypeNode("list", "l", listOf(leaf("null")))
+        val structNull = InlinedTypeNode("struct", "s", listOf(InlinedTypeNode("null", "n")))
+        val mapNull = InlinedTypeNode("map", "m", listOf(leaf("varchar"), leaf("null")))
+        assertThat(Spec11InlineValues.decode(listOf(null), listNull)).isEqualTo(listOf(null))
+        assertThat(Spec11InlineValues.decode(mapOf("n" to null), structNull)).isEqualTo(mapOf("n" to null))
+        assertThat(Spec11InlineValues.decode(mapOf("k" to null), mapNull)).isEqualTo(mapOf("k" to null))
+        assertThatThrownBy { Spec11InlineValues.decode(listOf(0), listNull) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy { Spec11InlineValues.decode(mapOf("n" to 0), structNull) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy { Spec11InlineValues.decode(mapOf("k" to 0), mapNull) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+
+        // Nested struct inside native list (native and text) keeps strictness; mismatched native containers fail.
+        val innerStruct =
+            InlinedTypeNode("struct", "element", listOf(InlinedTypeNode("int32", "a"), InlinedTypeNode("varchar", "b")))
+        val listOfStruct = InlinedTypeNode("list", "l", listOf(innerStruct))
+        assertThat(Spec11InlineValues.decode(listOf(mapOf("B" to null, "A" to 3), null), listOfStruct))
+            .isEqualTo(Spec11InlineValues.decode("[{'B':NULL,'A':3},NULL]", listOfStruct))
+        assertThatThrownBy { Spec11InlineValues.decode(listOf(mapOf("a" to 1)), listOfStruct) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy { Spec11InlineValues.decode(listOf("{'a':1,'b':'x','a':2}"), listOfStruct) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy { Spec11InlineValues.decode(mapOf("a" to 1), listVarchar) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy { Spec11InlineValues.decode(listOf("a"), structVarchar) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy { Spec11InlineValues.decode(DuckDBStruct(mapOf("k" to "v")), mapVarchar) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+    }
+
+    @Test
+    fun strictNativeMapsRejectNullAndDuplicateKeysBeforeNormalization() {
+        val mapVarcharInt = InlinedTypeNode("map", "m", listOf(leaf("varchar"), leaf("int32")))
+        assertThat(Spec11InlineValues.decode(linkedMapOf("NULL" to null, "k" to 2), mapVarcharInt))
+            .isEqualTo(Spec11InlineValues.decode("{'NULL'=NULL,'k'=2}", mapVarcharInt))
+        assertThatThrownBy { Spec11InlineValues.decode(linkedMapOf<Any?, Any?>(null to 1), mapVarcharInt) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+
+        // Distinct raw Java keys that decode to the same logical key must not overwrite each other.
+        val mapIntInt = InlinedTypeNode("map", "m", listOf(leaf("int32"), leaf("int32")))
+        assertThatThrownBy { Spec11InlineValues.decode(linkedMapOf<Any?, Any?>("1" to 10, 1 to 20), mapIntInt) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+
+        val mapDecimal = InlinedTypeNode("map", "m", listOf(leaf("decimal(4,2)"), leaf("int32")))
+        assertThatThrownBy { Spec11InlineValues.decode(linkedMapOf("1.0" to 1, "1.00" to 2), mapDecimal) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy {
+            Spec11InlineValues.decode(linkedMapOf(BigDecimal("1.0") to 1, BigDecimal("1.00") to 2), mapDecimal)
+        }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+
+        val mapBlob = InlinedTypeNode("map", "m", listOf(leaf("blob"), leaf("int32")))
+        assertThatThrownBy {
+            Spec11InlineValues.decode(linkedMapOf(byteArrayOf(1) to 1, byteArrayOf(1) to 2), mapBlob)
+        }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+
+        val mapDouble = InlinedTypeNode("map", "m", listOf(leaf("float64"), leaf("int32")))
+        assertThatThrownBy { Spec11InlineValues.decode(linkedMapOf(-0.0 to 1, 0.0 to 2), mapDouble) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
     }
 
     @Test
@@ -111,11 +306,83 @@ class TestSpec11InlineValues {
     }
 
     @Test
+    fun realDuckDbNativeObjectsMatchDuckDbTextInStrictDecoding() {
+        val structType =
+            InlinedTypeNode("struct", "s", listOf(InlinedTypeNode("int32", "a"), InlinedTypeNode("varchar", "b")))
+        val listVarchar = InlinedTypeNode("list", "l", listOf(leaf("varchar")))
+        val listFloat = InlinedTypeNode("list", "l", listOf(leaf("float32")))
+        val mapInt = InlinedTypeNode("map", "m", listOf(leaf("int32"), leaf("int32")))
+        val mapVarchar = InlinedTypeNode("map", "m", listOf(leaf("varchar"), leaf("int32")))
+        val structNull = InlinedTypeNode("struct", "s", listOf(InlinedTypeNode("null", "n")))
+
+        DriverManager.getConnection("jdbc:duckdb:").use { conn ->
+            fun pair(expr: String): Pair<Any?, String> = conn.createStatement().use { st ->
+                st.executeQuery("SELECT $expr, CAST($expr AS VARCHAR)").use { rs ->
+                    assertThat(rs.next()).isTrue()
+                    rs.getObject(1) to rs.getString(2)
+                }
+            }
+
+            // Real org.duckdb.DuckDBStruct with ASCII case-folded keys & explicit NULL matches text.
+            val (foldedObj, foldedText) = pair("{'B': 'NULL', 'A': 1}::STRUCT(B VARCHAR, A INTEGER)")
+            val (nullObj, nullText) = pair("{'A': 2, 'B': NULL}::STRUCT(A INTEGER, B VARCHAR)")
+            assertThat(foldedObj!!.javaClass.simpleName).isEqualTo("DuckDBStruct")
+            val decodedFolded = Spec11InlineValues.decode(foldedObj, structType) as Map<*, *>
+            assertThat(decodedFolded).isEqualTo(Spec11InlineValues.decode(foldedText, structType))
+            assertThat(decodedFolded).isEqualTo(linkedMapOf("a" to 1, "b" to "NULL"))
+            assertThat(decodedFolded.keys.toList()).containsExactly("a", "b")
+            assertThat(Spec11InlineValues.decode(nullObj, structType))
+                .isEqualTo(Spec11InlineValues.decode(nullText, structType))
+                .isEqualTo(linkedMapOf("a" to 2, "b" to null))
+
+            // Real DuckDBStruct missing/extra fields and logical NULL non-null values fail just like text.
+            val (missingObj, missingText) = pair("{'a': 1}")
+            val (extraObj, extraText) = pair("{'a': 1, 'b': 'x', 'extra': 9}")
+            val (badNullObj, badNullText) = pair("{'n': 0}")
+            for ((obj, text, type) in listOf(
+                Triple(missingObj, missingText, structType),
+                Triple(extraObj, extraText, structType),
+                Triple(badNullObj, badNullText, structNull),
+            )) {
+                assertThatThrownBy { Spec11InlineValues.decode(obj, type) }
+                    .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                assertThatThrownBy { Spec11InlineValues.decode(text, type) }
+                    .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            }
+
+            // Real DuckDBArray with invalid UTF-8 BLOB element and overflowing float text fail strictly.
+            val (badBlobArray, _) = pair("['\\xFF'::BLOB]")
+            assertThatThrownBy { Spec11InlineValues.decode(badBlobArray, listVarchar) }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            val (overflowArray, overflowText) = pair("['1e100']::VARCHAR[]")
+            assertThatThrownBy { Spec11InlineValues.decode(overflowArray, listFloat) }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            assertThatThrownBy { Spec11InlineValues.decode(overflowText, listFloat) }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+
+            // Real DuckDB MAP: valid NULL string key/null value matches text; distinct raw keys collapsing to
+            // duplicate decoded integer keys fail just like text.
+            val (validMapObj, validMapText) = pair("MAP {'NULL': NULL, 'k': 2}")
+            assertThat(Spec11InlineValues.decode(validMapObj, mapVarchar))
+                .isEqualTo(Spec11InlineValues.decode(validMapText, mapVarchar))
+                .isEqualTo(linkedMapOf("NULL" to null, "k" to 2))
+
+            val (dupMapObj, dupMapText) = pair("MAP {'1': 10, '01': 20}")
+            assertThatThrownBy { Spec11InlineValues.decode(dupMapObj, mapInt) }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            assertThatThrownBy { Spec11InlineValues.decode(dupMapText, mapInt) }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        }
+    }
+
+    @Test
     fun valueAndNodeBudgetsRejectRatherThanTruncate() {
         assertThatThrownBy { decode("x".repeat(Spec11InlineValues.MAX_BYTES + 1), "varchar") }
             .isInstanceOf(DucklakeInvalidOperationException::class.java)
         val list = InlinedTypeNode("list", "l", listOf(leaf("int32")))
         assertThatThrownBy { Spec11InlineValues.decode(List(65537) { "0" }.joinToString(",", "[", "]"), list) }
+            .isInstanceOf(DucklakeInvalidOperationException::class.java)
+        assertThatThrownBy { Spec11InlineValues.decode(List(65537) { 0 }, list) }
             .isInstanceOf(DucklakeInvalidOperationException::class.java)
     }
 

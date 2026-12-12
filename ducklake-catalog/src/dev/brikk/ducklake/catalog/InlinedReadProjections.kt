@@ -39,13 +39,14 @@ internal class InlinedReadProjections(
         val fields: List<Field<*>>,
         val types: List<InlinedTypeNode?>,
         val transforms: List<((Any?, Boolean) -> Any?)?>,
+        private val strict: Boolean = false,
     ) {
         fun value(index: Int, raw: Any?, decode: Boolean): Any? {
             val transform = transforms[index]
             if (transform != null) return transform(raw, decode)
             val type = types[index] ?: return raw
             // Raw final-1.1 temporal text still passes value validation: no edge-value bypass.
-            val value = InlinedValues.decode(raw, type)
+            val value = if (strict) InlinedValues.decodeStrict(raw, type) else InlinedValues.decode(raw, type)
             return if (decode) value else raw
         }
     }
@@ -64,6 +65,7 @@ internal class InlinedReadProjections(
             columnReads.mapIndexed { index, read -> read.field.`as`("c$index") },
             columnReads.map { it.type },
             columnIds.map { readProjections[it]?.transform },
+            reads.strictReads,
         )
     }
 

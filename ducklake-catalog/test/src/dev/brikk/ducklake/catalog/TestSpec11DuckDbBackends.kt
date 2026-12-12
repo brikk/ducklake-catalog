@@ -395,6 +395,45 @@ internal class TestSpec11DuckDbBackends {
         }
 
         @Test
+        fun nativeStructCaseFoldingMatchesTextPagesAcrossOrdinaryAndCdcReads() {
+            Spec11DuckDbBackendFixture(route).use { f ->
+                f.native(
+                    "CREATE TABLE lake.t(s STRUCT(A INTEGER, B VARCHAR)); " +
+                        "INSERT INTO lake.t VALUES ({'A': 1, 'B': 'hi'}), ({'A': 2, 'B': NULL}), (NULL)"
+                )
+                val info = f.inlineInfo("t")
+                // Valid ASCII-folded metadata names while physical inline column retains uppercase field names.
+                f.metadata(
+                    "UPDATE ducklake_column SET column_name = lower(column_name) " +
+                        "WHERE table_id = ${info.tableId} AND parent_column IS NOT NULL"
+                )
+                val expected = listOf(
+                    listOf(linkedMapOf<String, Any?>("a" to 1, "b" to "hi")),
+                    listOf(linkedMapOf<String, Any?>("a" to 2, "b" to null)),
+                    listOf(null),
+                )
+                f.reader().use { c ->
+                    read(c) {
+                        val snapshot = c.currentSnapshotId
+                        val columns = c.getTableColumns(info.tableId, snapshot)
+                        val ids = columns.map { it.columnId }
+                        val ordinary = c.readInlinedDataDecoded(info.tableId, info.schemaVersion, snapshot, columns)
+                        val cdc = c.getInlinedChangesBetweenDecoded(info.tableId, info.schemaVersion, 0, snapshot, ids)
+                        val paged = c.readInlinedDataDecodedPage(info.tableId, info.schemaVersion, snapshot, ids, null, 10)
+                        val pagedCdc = c.getInlinedChangesBetweenDecodedPage(
+                            info.tableId, info.schemaVersion, 0, snapshot, ids, null, 10,
+                        )
+                        assertThat(ordinary).isEqualTo(expected)
+                        assertThat(cdc.map { it.values }).isEqualTo(expected)
+                        assertThat(paged.map { it.values }).isEqualTo(expected)
+                        assertThat(pagedCdc.map { it.values }).isEqualTo(expected)
+                        assertThat((ordinary[0][0] as Map<*, *>).keys.toList()).containsExactly("a", "b")
+                    }
+                }
+            }
+        }
+
+        @Test
         fun unknownAndDevFormatsRemainRejectedWithoutMigrationOrVersionGuessing() {
             Spec11DuckDbBackendFixture(route).use { f ->
                 f.native("CREATE TABLE lake.t(i INTEGER)")
