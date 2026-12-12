@@ -2,13 +2,13 @@
 
 ## Supported lane
 
-- Latest stable catalog release: **0.18.0** ([notes](releases/RELEASE-0.18.0.md)); development: **0.19.0-SNAPSHOT**.
+- Latest stable catalog release: **0.19.0** ([notes](releases/RELEASE-0.19.0.md)).
 - Catalog format: **DuckLake 1.0**; a [limited final-1.1 reader](READING-1.1.md) is
   explicit opt-in. DuckLake 1.1 writes remain disabled.
-- Development upgrade candidate: **DuckDB 2.0.1 / JDBC 2.0.1.0**. This is
-  [preparation, not full promotion](../dev-docs/UPGRADE-DUCKDB-2.0.1.md). Published
+- Maintained engine: **DuckDB 2.0.1 / JDBC 2.0.1.0**. See the
+  [upgrade record](../dev-docs/UPGRADE-DUCKDB-2.0.1.md). Published
   0.18.0 and earlier artifacts retain their original dependencies/qualification.
-- Optional direct Java Quack JDBC candidate: **0.14.0**; see the [current adoption record](../dev-docs/UPGRADE-DUCKDB-2.0.1.md).
+- Optional direct Java Quack JDBC: **0.14.0**; see the [current adoption record](../dev-docs/UPGRADE-DUCKDB-2.0.1.md).
   It fixes read transactions aborting after a result is closed early ([diagnosis](../dev-docs/archive/QUACK-TRANSACTION-DIAGNOSIS-2026-11-03.md)). Do not use 0.12.0 or older for direct read sessions.
 - Published libraries target **Java 17**. Building the repository requires JDK 25.
 - Applications supply their JDBC drivers and access to the data-file location.
@@ -35,11 +35,11 @@ Use Java Quack or another qualified reader instead. The native legacy 0.4/1.0
 read/write route with the flag off remains available and tested.
 
 This is an intentional narrowing of the previously declared optional native reader
-in the unreleased 0.19 candidate, approved by the owner. Its former positive 1.1
+in 0.19.0. Its former positive 1.1
 axis is no longer part of the supported matrix; explicit rejection tests replace
 that route contract, not skipped tests or a READ_WRITE fallback. The shared positive
 query/value assertions remain on supported routes, including Java Quack. Both owned
-connectors must review their chosen URL/flag before adopting the new candidate.
+connectors must review their chosen URL/flag before adopting 0.19.0.
 See the [upgrade record](../dev-docs/UPGRADE-DUCKDB-2.0.1.md).
 
 Catalog-owned logs and diagnostic exceptions redact URLs containing user-info or
@@ -150,7 +150,7 @@ size the client side; set the proxy's `max_client_conn` and `default_pool_size` 
 
 ## Statistics and pruning
 
-In `0.19.0-SNAPSHOT`, `getLiveRowCount(tableId, snapshotId)` counts active inline-delete
+In `0.19.0`, `getLiveRowCount(tableId, snapshotId)` counts active inline-delete
 positions in SQL (distinct file/position pairs, excluding retired and foreign files),
 without fetching file descriptors or transferring positions just to count them. Inline
 registrations are read in bounded pages and live rows are counted without preliminary

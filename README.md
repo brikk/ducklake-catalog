@@ -21,10 +21,10 @@ Published to **Maven Central** under the `dev.brikk.ducklake` group.
 
 ## Using it as a dependency
 
-Latest release: **0.18.0** (`main` is `0.19.0-SNAPSHOT`)
+Latest release: **0.19.0**
 
 See [user documentation](docs/README.md) for compatibility, producer contracts and
-[release notes](docs/releases/RELEASE-0.18.0.md); 0.18.0 adds timestamp-alias pruning and precise replay format-scope halts, alongside internal code cleanup. 0.17.0 adds O(columns) planning bounds, 0.16.0 supports PgBouncer transaction pooling, and 0.15.x makes snapshot expiry bounded and resumable.
+[release notes](docs/releases/RELEASE-0.19.0.md). This version adds materialization guards, bounded metadata APIs and DuckDB 2.0.1 support.
 Since 0.14.0 the default reader refuses final 1.1 catalogs.
 Upgrading from 0.12.x? Read the [0.13.0 upgrade guidance](docs/SNAPSHOT-UPGRADE.md) first. Consumers upgrading from before
 0.10.0 must adopt its [nullable row-ID contract](docs/releases/RELEASE-0.10.0.md).
@@ -37,16 +37,16 @@ repositories {
 }
 
 dependencies {
-    implementation("dev.brikk.ducklake:ducklake-catalog:0.18.0")
+    implementation("dev.brikk.ducklake:ducklake-catalog:0.19.0")
 
     // Optional: shared Testcontainers-based catalog fixtures for your tests
-    testImplementation(testFixtures("dev.brikk.ducklake:ducklake-catalog:0.18.0"))
+    testImplementation(testFixtures("dev.brikk.ducklake:ducklake-catalog:0.19.0"))
 
     // Optional: the DuckLake corpus replay harness (test-only)
-    testImplementation("dev.brikk.ducklake:ducklake-test-corpus-replay:0.18.0")
+    testImplementation("dev.brikk.ducklake:ducklake-test-corpus-replay:0.19.0")
 
     // Optional: the standalone SLT (.test) format parser/model/expander (dependency-free)
-    implementation("dev.brikk.ducklake:slt-format:0.18.0")
+    implementation("dev.brikk.ducklake:slt-format:0.19.0")
 }
 ```
 
@@ -57,10 +57,10 @@ dependencies {
 
 ```groovy
 dependencies {
-    implementation 'dev.brikk.ducklake:ducklake-catalog:0.18.0'
-    testImplementation testFixtures('dev.brikk.ducklake:ducklake-catalog:0.18.0')
-    testImplementation 'dev.brikk.ducklake:ducklake-test-corpus-replay:0.18.0'
-    implementation 'dev.brikk.ducklake:slt-format:0.18.0'
+    implementation 'dev.brikk.ducklake:ducklake-catalog:0.19.0'
+    testImplementation testFixtures('dev.brikk.ducklake:ducklake-catalog:0.19.0')
+    testImplementation 'dev.brikk.ducklake:ducklake-test-corpus-replay:0.19.0'
+    implementation 'dev.brikk.ducklake:slt-format:0.19.0'
 }
 ```
 
@@ -70,14 +70,14 @@ dependencies {
 <dependency>
   <groupId>dev.brikk.ducklake</groupId>
   <artifactId>ducklake-catalog</artifactId>
-  <version>0.18.0</version>
+  <version>0.19.0</version>
 </dependency>
 
 <!-- Test fixtures (classifier) -->
 <dependency>
   <groupId>dev.brikk.ducklake</groupId>
   <artifactId>ducklake-catalog</artifactId>
-  <version>0.18.0</version>
+  <version>0.19.0</version>
   <classifier>test-fixtures</classifier>
   <scope>test</scope>
 </dependency>
@@ -86,7 +86,7 @@ dependencies {
 <dependency>
   <groupId>dev.brikk.ducklake</groupId>
   <artifactId>slt-format</artifactId>
-  <version>0.18.0</version>
+  <version>0.19.0</version>
 </dependency>
 ```
 
@@ -103,7 +103,7 @@ repositories {
         content { includeGroup("dev.brikk.ducklake") }
     }
 }
-// then depend on e.g. dev.brikk.ducklake:ducklake-catalog:0.19.0-SNAPSHOT
+// then depend on e.g. dev.brikk.ducklake:ducklake-catalog:0.20.0-SNAPSHOT
 ```
 
 ## Bounded Cleanup API
@@ -135,9 +135,9 @@ Update consumers to matching published artifacts before deployment.
 - `dropTable` deletes the table's `ducklake_table_stats` / `ducklake_table_column_stats`
   rows in the drop transaction, so create/drop-heavy workloads do not accumulate dead
   stats rows between expiry passes.
-- The next `0.19.0-SNAPSHOT` counts live rows with SQL aggregates and read-session-local
+- `0.19.0` counts live rows with SQL aggregates and read-session-local
   memoization, and opens [bounded history pages](docs/HISTORY-PAGES.md) to the legacy 1.0 lane.
-  See [consumer notes](dev-docs/CONSUMER-NOTES-0.19.md); publication/CI verification is separate.
+  See [consumer notes](dev-docs/CONSUMER-NOTES-0.19.md).
 - `DucklakeCatalogConfig` exposes the metadata pool's `minIdleCatalogConnections`,
   `catalogConnectionIdleTimeout`, `catalogConnectionMaxLifetime` and
   `catalogConnectionTimeout` next to `maxCatalogConnections`, for shared database servers
@@ -145,9 +145,8 @@ Update consumers to matching published artifacts before deployment.
 
 ## DuckDB catalog transports
 
-Development is preparing DuckDB JDBC **2.0.1.0** and a matching DuckDB **2.0.1**
-Quack server, with Java Quack JDBC **0.14.0**. This is not a completed promotion:
-the owner-approved 0.19 reader contract uses Java Quack by default and rejects the
+0.19.0 uses DuckDB JDBC **2.0.1.0** and a matching DuckDB **2.0.1**
+Quack server, with Java Quack JDBC **0.14.0**. The 0.19 reader contract uses Java Quack by default and rejects the
 unsupported native metadata-only `READ_ONLY` route early. An explicit native URL
 still selects the legacy 1.0 read/write path with the read opt-in flag off.
 See [candidate status and verification](dev-docs/UPGRADE-DUCKDB-2.0.1.md).
@@ -156,13 +155,13 @@ For an initialized DuckLake 1.0 metadata catalog:
 
 | Route | `DucklakeCatalogConfig.catalogDatabaseUrl` | Required runtime driver |
 |---|---|---|
-| Local DuckDB file | `jdbc:duckdb:/path/catalog.db` | Candidate `org.duckdb:duckdb_jdbc:2.0.1.0` |
+| Local DuckDB file | `jdbc:duckdb:/path/catalog.db` | `org.duckdb:duckdb_jdbc:2.0.1.0` |
 | Native Quack client (explicit opt-in) | `jdbc:duckdb:quack://host:9494?metadata_catalog=lake_meta` | JDBC 2.0.1.0; legacy 1.0 read/write only, opt-in metadata reader rejected before connecting |
 | Direct Java Quack client | `jdbc:quack://host:9494` (optionally `/existing-server-catalog`) | `dev.brikk.duckdb:quack-jdbc:0.14.0` |
 
 For both remote routes, pass the token in `catalogDatabasePassword`, not in shared
 URLs. The direct Java route uses ordinary remote JDBC transactions and does not
-need embedded DuckDB in the client process. Candidate native clients/servers are
+need embedded DuckDB in the client process. Native clients/servers are
 matched to 2.0.1; the owner verified the existing Java driver 0.14.0 without a new
 driver implementation or release.
 Applications supply their JDBC drivers. Local/direct JDBC routes expect initialized
@@ -179,9 +178,9 @@ earlier full engine/corpus qualification.
 
 ## Compatibility status
 
-- **Development preparation (0.19.0-SNAPSHOT):** DuckLake **1.0** writes,
+- **0.19.0:** DuckLake **1.0** writes,
   DuckDB/JDBC **2.0.1 / 2.0.1.0**, with Java Quack JDBC **0.14.0**.
-  Qualification is incomplete; the unsupported native READ_ONLY path is now an
+  The unsupported native READ_ONLY path is now an
   explicit early-rejection contract rather than a supported reader. The catalog library targets Java 17;
   building it requires JDK 25.
 - **DuckLake 1.1 / DuckDB 2.0:** a [limited opt-in read tier](docs/READING-1.1.md)

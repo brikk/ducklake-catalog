@@ -8,6 +8,6 @@
   "postgres_extension": "8b9d0bbe8d",
   "mysql_extension": "e04d8eef94",
   "corpus_sha": "1f386d5185002281360be5b51771da273a72f1d5",
-  "corpus_duckdb_sha": "804b3f2070e3e604f1bcc7a1fbbf9f9ebc2fafbd",
+  "corpus_duckdb_sha": "8d78114e90a53823803660bf821f6073ac87da8c",
   "catalog_versions": ["1.0", "1.1"]
 }

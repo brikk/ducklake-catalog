@@ -1,14 +1,15 @@
-# Consumer notes for 0.19.0-SNAPSHOT
+# Consumer notes for 0.19.0
 
-Next snapshot candidate; not a published coordinate or consumer-rollout certification.
-Catalog/test fixtures, replay and SLT retain the aligned `0.19.0-SNAPSHOT` version.
-The original count/history increment changed only catalog implementation/tests/docs.
-The subsequent [2.0.1 preparation](UPGRADE-DUCKDB-2.0.1.md) updates DuckDB/JDBC,
-server/CI fixtures and runtime provenance; the corpus source remains unchanged.
+Use `0.19.0` together for catalog/test fixtures, replay and SLT. The maintained
+corpus is DuckLake `1f386d51`. See the [release notes](../docs/releases/RELEASE-0.19.0.md)
+for write validation, the Quack reader boundary, and the TIME24 release exception.
+Trino 483/484 and Doris qualified the local snapshot. Verify the Central artifacts
+separately before changing consumer pins. This is an adoption milestone, not a
+connector release.
 
-## Engine upgrade is not ready for publication
+## Engine upgrade and verification
 
-DuckDB/JDBC are staged at `2.0.1 / 2.0.1.0`. The owner confirmed that the existing
+DuckDB/JDBC are at `2.0.1 / 2.0.1.0`. The owner confirmed that the existing
 Java Quack JDBC `0.14.0` is verified without a driver change and approved adopting
 that pin/provenance in this catalog. Native Quack's opt-in final-1.1
 metadata-only `READ_ONLY` attachment is rejected by the shipped extension. The owner
@@ -16,8 +17,7 @@ approved excluding that optional reader from 0.19: native opt-in with the flag t
 now fails with an actionable domain error before pool/network initialization. Java
 Quack is preferred; explicit native legacy 1.0 read/write remains available. Former
 native 1.1 positive axes are replaced by an explicit unsupported-route contract, not
-assumption skips; shared assertions remain on supported routes. Finish qualification before
-publishing or promoting this snapshot. No 1.1 writes/migration or connector rollout.
+assumption skips; shared assertions remain on supported routes. No 1.1 writes or migration.
 The initial preparation passed 67 catalog and 28 getter/replay cases; the
 unchanged R02/R04 native tasks pass (3/3 and 1/1). The later independent Java Quack
 suite passes **95/95 on both Java 17 and 25**, without native DuckDB JDBC in its
@@ -25,13 +25,12 @@ reading JVM. Driver provenance is pinned by SHA-256; no driver implementation
 change was needed. Native upgrade fixtures retain explicitly authored old-metadata
 safety regressions and all pristine upstream goldens remain unchanged.
 
-Publication now requires exact-revision verification and full-corpus success,
-evaluated root/module/Maven version agreement and a matching release tag. Local
-guard/graph tests pass (14), but no remote workflow or publication was attempted.
-Known failures still block upload: the exact six native JDBC TIME24 records
-remain, and three pristine reader fixtures encounter the same thread-sensitive
-native row-group golden (51/54 tests pass). Interval persistence and deferred native
-MySQL gates also remain open; Java getter smoke controls never qualified TIME24.
+Publication requires exact-revision verification, evaluated root/module/Maven
+version agreement and a matching release tag. The full local corpus ran 947
+files: 19,881 record passes, 12 record skips and the six known native JDBC
+TIME24 conversion failures. Only this release permits this exact failure set.
+The upstream row-group test now checks the actual Parquet footer. Interval
+persistence and deferred native MySQL gates remain outside the supported scope.
 The [candidate report](UPGRADE-DUCKDB-2.0.1.md) records the exact evidence.
 Neither connector's rollout is certified. Both must review explicit native URL/
 read-opt-in combinations before adopting the intentional 0.19 support narrowing.
@@ -66,9 +65,9 @@ No all-green full-project or full-corpus run is claimed.
   behavior and explicit CHECKPOINT/legacy ANALYZE boundaries now pass 11 focused
   cases. This never enables 1.1 ANALYZE or automatic statistics repair.
 
-No record/interface/constructor/JSON changes, no 1.1 writes/migration, no snapshot tags
-and no new physical cleanup permission. Neither Trino nor Doris is changed here; both
-should exercise their own count/planning/history adoption against the exact candidate.
+The count/history increment itself did not change record shapes. The subsequent
+CDC additions expose the backing data-file ID. Verify connector planning and
+history behavior against the exact published artifacts.
 
 ## Count/history increment verification (before the 2.0.1 preparation)
 

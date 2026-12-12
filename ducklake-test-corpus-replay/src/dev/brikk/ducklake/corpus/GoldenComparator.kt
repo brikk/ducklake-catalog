@@ -78,8 +78,11 @@ object GoldenComparator {
                         else renderCell(rs.getObject(i), zone)
                     }.getOrElse { failure ->
                         // A failed getter/renderer is never data that regexes or labels may accept.
+                        val detail = if (failure is java.time.DateTimeException &&
+                            failure.message == "Invalid value for NanoOfDay (valid values 0 - 86399999999999): 86400000000000"
+                        ) ": NanoOfDay=86400000000000" else ""
                         throw SQLException(
-                            "JDBC cell conversion failed at row ${rows.size + 1}, column $i (${types[i - 1]})",
+                            "JDBC cell conversion failed at row ${rows.size + 1}, column $i (${types[i - 1]})$detail",
                             (failure as? SQLException)?.sqlState ?: "22000",
                             failure,
                         )
