@@ -147,12 +147,42 @@ internal class TestFlushInlinedHistoryAndPaths {
                         // Fresh filename succeeds and preserves real-file current and historical scans.
                         c.flushInlinedDataWithSnapshots(dataFile.tableId, emptyList(), listOf(del3Frag), del3)
                     }
+                    // 3. Relative '..' traversal and non-canonical queued alias (sub/../del4.parquet) both reject.
+                    f.native("DELETE FROM lake.t_reuse WHERE id = 4")
+                    val del4 = snap(f)
+                    val del4Size = writeTaggedDelete(
+                        f, dir.resolve("del4.parquet"), fullDataPath,
+                        mapOf(0L to del1, 1L to del2, 2L to del3, 3L to del4),
+                    )
+                    val del4Frag = DucklakeDeleteFragment(
+                        dataFile.dataFileId, "del4.parquet", 4L, del4Size, 0L, 1L, "parquet", del1, del4,
+                    )
+                    val nonCanonicalQueued = dir.resolve("sub/../del4.parquet").toString()
+                    f.metadata(
+                        "INSERT INTO ducklake_files_scheduled_for_deletion " +
+                            "(data_file_id, path, path_is_relative, schedule_start) " +
+                            "VALUES (999999, '${nonCanonicalQueued.replace("'", "''")}', false, CURRENT_TIMESTAMP)",
+                    )
+                    f.reader().use { c ->
+                        assertThatThrownBy {
+                            c.flushInlinedDataWithSnapshots(
+                                dataFile.tableId, emptyList(), listOf(del4Frag.copy(path = "../t_role/x.parquet")), del4,
+                            )
+                        }.isInstanceOf(IllegalArgumentException::class.java)
+                            .hasMessageContaining("'..'")
+                        assertThatThrownBy {
+                            c.flushInlinedDataWithSnapshots(dataFile.tableId, emptyList(), listOf(del4Frag), del4)
+                        }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            .hasMessageContaining("scheduled for deletion (aliased)")
+                        assertThat(c.currentSnapshotId).isEqualTo(del4)
+                    }
                     assertThat(f.native("SELECT id FROM lake.t_reuse AT (VERSION => $del1) ORDER BY id"))
                         .containsExactly(listOf("2"), listOf("3"), listOf("4"))
                     assertThat(f.native("SELECT id FROM lake.t_reuse AT (VERSION => $del2) ORDER BY id"))
                         .containsExactly(listOf("3"), listOf("4"))
-                    assertThat(f.native("SELECT id FROM lake.t_reuse ORDER BY id"))
+                    assertThat(f.native("SELECT id FROM lake.t_reuse AT (VERSION => $del3) ORDER BY id"))
                         .containsExactly(listOf("4"))
+                    assertThat(f.native("SELECT id FROM lake.t_reuse ORDER BY id")).isEmpty()
                 }
             }
 
@@ -287,7 +317,7 @@ internal class TestFlushInlinedHistoryAndPaths {
             }
 
         @Test
-        fun backdatingAcrossEndedDeleteHistoryRejectsOnActiveFileAndAllowsNonOverlappingMerge() =
+        fun endedDeleteHistoryRejectsBackdatingAndCumulativePredecessorPromotionPreservingHistory() =
             withDir("flush-ended-del-") { _ ->
                 fixture().use { f ->
                     // 1. Unsafe backdating: plain [s2, s4), inlined at s3, plain [s4, NULL) -> replacement [s3, s4]
@@ -352,63 +382,161 @@ internal class TestFlushInlinedHistoryAndPaths {
                     assertThat(f.native("SELECT id FROM lake.t_ended AT (VERSION => $s4) ORDER BY id"))
                         .containsExactly(listOf("4"))
 
-                    // 2. Safe non-overlapping ended history: plain [a2, a3), plain [a3, NULL), inlined at a4 ->
-                    // replacement [a3, a4] begins where [a2, a3) ended, keeping <=1 descriptor at every snapshot.
+                    // 2. Cumulative predecessor CDC hazard: plain [a2, a3), plain [a3, NULL), inlined at a4.
+                    // Promoting cumulative plain [a3, NULL) to tagged [a3, a4] would re-tag position 0 (deleted
+                    // at a2) with a3; CDC planners trust embedded tags and skip predecessor subtraction, shifting
+                    // and double-emitting the a2 deletion at a3. Must fail closed preserving history and CDC.
                     f.native(
-                        "CREATE TABLE lake.t_ended_ok(id INTEGER);" +
-                            "INSERT INTO lake.t_ended_ok VALUES (1), (2), (3), (4);" +
-                            "CALL ducklake_flush_inlined_data('lake', table_name => 't_ended_ok')",
+                        "CREATE TABLE lake.t_ended_cdc(id INTEGER);" +
+                            "INSERT INTO lake.t_ended_cdc VALUES (1), (2), (3), (4);" +
+                            "CALL ducklake_flush_inlined_data('lake', table_name => 't_ended_cdc')",
                     )
                     val a1 = snap(f)
-                    val (dfOk, dirOk) = f.reader().use { c ->
-                        val table = c.getTable("main", "t_ended_ok", a1)!!
+                    val (dfCdc, dirCdc) = f.reader().use { c ->
+                        val table = c.getTable("main", "t_ended_cdc", a1)!!
                         c.getDataFiles(table.tableId, a1).single() to tableDir(c, table, a1)
                     }
-                    val okDataPath = dirOk.resolve(dfOk.path).toString()
-                    val okP1Size = writePlainDelete(f, dirOk.resolve("ok-p1.parquet"), okDataPath, listOf(0L))
+                    val cdcDataPath = dirCdc.resolve(dfCdc.path).toString()
+                    val cdcP1Size = writePlainDelete(f, dirCdc.resolve("cdc-p1.parquet"), cdcDataPath, listOf(0L))
                     f.reader().use { c ->
                         c.commitDelete(
-                            dfOk.tableId,
-                            listOf(DucklakeDeleteFragment(dfOk.dataFileId, "ok-p1.parquet", 1L, okP1Size, 0L, 1L)),
+                            dfCdc.tableId,
+                            listOf(DucklakeDeleteFragment(dfCdc.dataFileId, "cdc-p1.parquet", 1L, cdcP1Size, 0L, 1L)),
                             a1,
                         )
                     }
                     val a2 = snap(f)
-                    val okP2Size = writePlainDelete(f, dirOk.resolve("ok-p2.parquet"), okDataPath, listOf(0L, 1L))
+                    val cdcP2Size = writePlainDelete(f, dirCdc.resolve("cdc-p2.parquet"), cdcDataPath, listOf(0L, 1L))
                     f.reader().use { c ->
                         c.commitDelete(
-                            dfOk.tableId,
-                            listOf(DucklakeDeleteFragment(dfOk.dataFileId, "ok-p2.parquet", 2L, okP2Size, 0L, 1L)),
+                            dfCdc.tableId,
+                            listOf(DucklakeDeleteFragment(dfCdc.dataFileId, "cdc-p2.parquet", 2L, cdcP2Size, 0L, 1L)),
                             a2,
                         )
                     }
                     val a3 = snap(f)
-                    f.native("DELETE FROM lake.t_ended_ok WHERE id = 3")
+                    f.native("DELETE FROM lake.t_ended_cdc WHERE id = 3")
                     val a4 = snap(f)
-                    val okRepSize = writeTaggedDelete(
-                        f, dirOk.resolve("ok-rep.parquet"), okDataPath,
+                    val promoRepSize = writeTaggedDelete(
+                        f, dirCdc.resolve("cdc-promo.parquet"), cdcDataPath,
                         mapOf(0L to a3, 1L to a3, 2L to a4),
                     )
-                    val okRep = DucklakeDeleteFragment(
-                        dfOk.dataFileId, "ok-rep.parquet", 3L, okRepSize, 0L, 1L, "parquet", a3, a4,
+                    val promoRep = DucklakeDeleteFragment(
+                        dfCdc.dataFileId, "cdc-promo.parquet", 3L, promoRepSize, 0L, 1L, "parquet", a3, a4,
                     )
                     f.reader().use { c ->
-                        c.flushInlinedDataWithSnapshots(dfOk.tableId, emptyList(), listOf(okRep), a4)
-                        assertThat(c.getInlinedDeletes(dfOk.tableId, c.currentSnapshotId)).isEmpty()
-                        for (snapId in listOf(a1, a2, a3, a4, c.currentSnapshotId)) {
-                            assertThat(c.getDataFiles(dfOk.tableId, snapId)).hasSize(1)
-                        }
+                        val queuedBefore = scheduledPaths(c)
+                        assertThatThrownBy {
+                            c.flushInlinedDataWithSnapshots(dfCdc.tableId, emptyList(), listOf(promoRep), a4)
+                        }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            .hasMessageContaining("CDC")
+                        assertThat(c.currentSnapshotId).isEqualTo(a4)
+                        assertThat(c.getInlinedDeletes(dfCdc.tableId, a4)[dfCdc.dataFileId]).containsExactly(2L)
+                        assertThat(c.getDataFiles(dfCdc.tableId, a4).single().deleteFilePath)
+                            .isEqualTo("cdc-p2.parquet")
+                        assertThat(scheduledPaths(c)).isEqualTo(queuedBefore)
+                        // CDC predecessor chain stays intact: a3 still references cdc-p1.parquet as previous.
+                        val cdcAtA3 = c.getDeletionsBetween(dfCdc.tableId, a3, a3).single { !it.fullFileDelete }
+                        assertThat(cdcAtA3.currentDeletePath).isEqualTo("cdc-p2.parquet")
+                        assertThat(cdcAtA3.previousDeletePath).isEqualTo("cdc-p1.parquet")
                     }
-                    assertThat(f.native("SELECT id FROM lake.t_ended_ok AT (VERSION => $a1) ORDER BY id"))
+                    assertThat(f.native("SELECT id FROM lake.t_ended_cdc AT (VERSION => $a1) ORDER BY id"))
                         .containsExactly(listOf("1"), listOf("2"), listOf("3"), listOf("4"))
-                    assertThat(f.native("SELECT id FROM lake.t_ended_ok AT (VERSION => $a2) ORDER BY id"))
+                    assertThat(f.native("SELECT id FROM lake.t_ended_cdc AT (VERSION => $a2) ORDER BY id"))
                         .containsExactly(listOf("2"), listOf("3"), listOf("4"))
-                    assertThat(f.native("SELECT id FROM lake.t_ended_ok AT (VERSION => $a3) ORDER BY id"))
+                    assertThat(f.native("SELECT id FROM lake.t_ended_cdc AT (VERSION => $a3) ORDER BY id"))
                         .containsExactly(listOf("3"), listOf("4"))
-                    assertThat(f.native("SELECT id FROM lake.t_ended_ok AT (VERSION => $a4) ORDER BY id"))
+                    assertThat(f.native("SELECT id FROM lake.t_ended_cdc AT (VERSION => $a4) ORDER BY id"))
                         .containsExactly(listOf("4"))
-                    assertThat(f.native("SELECT id FROM lake.t_ended_ok ORDER BY id"))
-                        .containsExactly(listOf("4"))
+
+                    // 3. Valid control: single active plain delete [c2, NULL) with NO ended predecessor + inline at c3.
+                    f.native(
+                        "CREATE TABLE lake.t_single_plain(id INTEGER);" +
+                            "INSERT INTO lake.t_single_plain VALUES (1), (2), (3), (4);" +
+                            "CALL ducklake_flush_inlined_data('lake', table_name => 't_single_plain')",
+                    )
+                    val c1 = snap(f)
+                    val (dfSingle, dirSingle) = f.reader().use { c ->
+                        val table = c.getTable("main", "t_single_plain", c1)!!
+                        c.getDataFiles(table.tableId, c1).single() to tableDir(c, table, c1)
+                    }
+                    val singleDataPath = dirSingle.resolve(dfSingle.path).toString()
+                    val spSize = writePlainDelete(f, dirSingle.resolve("sp1.parquet"), singleDataPath, listOf(0L))
+                    f.reader().use { c ->
+                        c.commitDelete(
+                            dfSingle.tableId,
+                            listOf(DucklakeDeleteFragment(dfSingle.dataFileId, "sp1.parquet", 1L, spSize, 0L, 1L)),
+                            c1,
+                        )
+                    }
+                    val c2 = snap(f)
+                    f.native("DELETE FROM lake.t_single_plain WHERE id = 2")
+                    val c3 = snap(f)
+                    val spRepSize = writeTaggedDelete(
+                        f, dirSingle.resolve("sp-rep.parquet"), singleDataPath, mapOf(0L to c2, 1L to c3),
+                    )
+                    val spRep = DucklakeDeleteFragment(
+                        dfSingle.dataFileId, "sp-rep.parquet", 2L, spRepSize, 0L, 1L, "parquet", c2, c3,
+                    )
+                    f.reader().use { c ->
+                        c.flushInlinedDataWithSnapshots(dfSingle.tableId, emptyList(), listOf(spRep), c3)
+                        assertThat(c.getInlinedDeletes(dfSingle.tableId, c.currentSnapshotId)).isEmpty()
+                    }
+                    assertThat(f.native("SELECT id FROM lake.t_single_plain AT (VERSION => $c1) ORDER BY id"))
+                        .containsExactly(listOf("1"), listOf("2"), listOf("3"), listOf("4"))
+                    assertThat(f.native("SELECT id FROM lake.t_single_plain AT (VERSION => $c2) ORDER BY id"))
+                        .containsExactly(listOf("2"), listOf("3"), listOf("4"))
+                    assertThat(f.native("SELECT id FROM lake.t_single_plain ORDER BY id"))
+                        .containsExactly(listOf("3"), listOf("4"))
+                }
+            }
+
+        @Test
+        fun duplicateLedgerPositionsCoalesceToPerPositionEarliestSnapshotEndToEnd() =
+            withDir("flush-dup-ledger-") { _ ->
+                fixture().use { f ->
+                    f.native(
+                        "CREATE TABLE lake.t_dup(id INTEGER);" +
+                            "INSERT INTO lake.t_dup VALUES (1), (2), (3), (4);" +
+                            "CALL ducklake_flush_inlined_data('lake', table_name => 't_dup')",
+                    )
+                    val base = snap(f)
+                    f.native("DELETE FROM lake.t_dup WHERE id = 1")
+                    val d1 = snap(f)
+                    f.native("DELETE FROM lake.t_dup WHERE id = 2")
+                    val d2 = snap(f)
+                    f.native("CREATE TABLE lake.t_bump(x INTEGER)")
+                    val d3 = snap(f)
+                    val (df, dir) = f.reader().use { c ->
+                        val table = c.getTable("main", "t_dup", d3)!!
+                        c.getDataFiles(table.tableId, d3).single() to tableDir(c, table, d3)
+                    }
+                    // Duplicate position 0 at later snapshot d3: earliest snapshot for pos 0 remains d1,
+                    // so Trino-coalesced extrema are [d1, d2], not [d1, d3].
+                    f.metadata("INSERT INTO ducklake_inlined_delete_${df.tableId} VALUES (${df.dataFileId}, 0, $d3)")
+                    val fullDataPath = dir.resolve(df.path).toString()
+                    val repSize = writeTaggedDelete(
+                        f, dir.resolve("dup-coalesced.parquet"), fullDataPath, mapOf(0L to d1, 1L to d2),
+                    )
+                    val coalesced = DucklakeDeleteFragment(
+                        df.dataFileId, "dup-coalesced.parquet", 2L, repSize, 0L, 2L, "parquet", d1, d2,
+                    )
+                    f.reader().use { c ->
+                        assertThatThrownBy {
+                            c.flushInlinedDataWithSnapshots(
+                                df.tableId, emptyList(), listOf(coalesced.copy(embeddedSnapshotMax = d3)), d3,
+                            )
+                        }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            .hasMessageContaining("embeddedSnapshotMax")
+                        c.flushInlinedDataWithSnapshots(df.tableId, emptyList(), listOf(coalesced), d3)
+                        assertThat(c.getInlinedDeletes(df.tableId, c.currentSnapshotId)).isEmpty()
+                    }
+                    assertThat(f.native("SELECT id FROM lake.t_dup AT (VERSION => $base) ORDER BY id"))
+                        .containsExactly(listOf("1"), listOf("2"), listOf("3"), listOf("4"))
+                    assertThat(f.native("SELECT id FROM lake.t_dup AT (VERSION => $d1) ORDER BY id"))
+                        .containsExactly(listOf("2"), listOf("3"), listOf("4"))
+                    assertThat(f.native("SELECT id FROM lake.t_dup ORDER BY id"))
+                        .containsExactly(listOf("3"), listOf("4"))
                 }
             }
 

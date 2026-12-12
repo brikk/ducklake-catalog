@@ -131,18 +131,31 @@ internal object FlushInlinedDeleteValidator {
         while (hasMore) {
             val remainingBudget = suppliedFileIds.size - expected.size + 1
             val pageLimit = minOf(PAGE_SIZE, maxOf(1, remainingBudget))
-            val query = ctx.select(
+            // Coalesce duplicate (file_id, row_id) entries to each position's earliest deletion
+            // snapshot before taking file-level min/max, matching Trino's minOf coalescing.
+            val dedup = ctx.select(
                 fileId.`as`("fid"),
-                DSL.countDistinct(rowId).cast(Long::class.javaObjectType).`as`("pos_count"),
-                DSL.min(begin).`as`("min_snap"),
-                DSL.max(begin).`as`("max_snap"),
-                DSL.max(rowId).`as`("max_pos"),
+                rowId.`as`("rid"),
+                DSL.min(begin).`as`("earliest_snap"),
             )
                 .from(table)
                 .where(begin.le(readSnapshotId))
                 .and(after?.let { fileId.gt(it) } ?: DSL.noCondition())
-                .groupBy(fileId)
-                .orderBy(fileId)
+                .groupBy(fileId, rowId)
+                .asTable("dedup")
+            val dedupFid = DSL.field(DSL.name("dedup", "fid"), Long::class.javaObjectType)
+            val dedupRid = DSL.field(DSL.name("dedup", "rid"), Long::class.javaObjectType)
+            val dedupSnap = DSL.field(DSL.name("dedup", "earliest_snap"), Long::class.javaObjectType)
+            val query = ctx.select(
+                dedupFid.`as`("fid"),
+                DSL.count().cast(Long::class.javaObjectType).`as`("pos_count"),
+                DSL.min(dedupSnap).`as`("min_snap"),
+                DSL.max(dedupSnap).`as`("max_snap"),
+                DSL.max(dedupRid).`as`("max_pos"),
+            )
+                .from(dedup)
+                .groupBy(dedupFid)
+                .orderBy(dedupFid)
                 .limit(pageLimit)
             val page = reads.metadata.fetch(ctx, query) { r ->
                 val fid = r.get(0, Long::class.javaObjectType) ?: corrupt("NULL file_id in $tableName")
@@ -273,7 +286,7 @@ internal object FlushInlinedDeleteValidator {
                 }
                 retiredEndSnapshots[id] = df.endSnapshot
             }
-            validateNoOverlappingEndedDeleteHistory(
+            validateNoEndedDeleteHistory(
                 ctx, metadata, id, rep.path, repMin, endedDeletesByFileId[id], readSnapshotId, currentSnapshotId,
             )
             validateReplacementAgainstPrior(
@@ -421,7 +434,7 @@ internal object FlushInlinedDeleteValidator {
         return begin to recordCount
     }
 
-    private fun validateNoOverlappingEndedDeleteHistory(
+    private fun validateNoEndedDeleteHistory(
         ctx: DSLContext,
         metadata: MetadataQuery,
         dataFileId: Long,
@@ -459,6 +472,16 @@ internal object FlushInlinedDeleteValidator {
                     "snapshot $maxEnded",
             )
         }
+        // Even when maxEnded <= replacementMinSnapshot, promoting a cumulative plain delete file into
+        // a snapshot-tagged replacement while an ended predecessor remains would re-tag positions
+        // inherited from the predecessor at replacementMinSnapshot; CDC planners trust embedded tags
+        // and skip predecessor subtraction, double-emitting and shifting those earlier deletions.
+        invalid(
+            "flushInlinedDataWithSnapshots: cannot promote existing-file delete $replacementPath for " +
+                "data_file_id $dataFileId to a snapshot-tagged replacement while ended delete-file history exists " +
+                "(ended at snapshot $maxEnded): cumulative positions inherited from ended predecessors would be " +
+                "re-tagged at $replacementMinSnapshot and corrupt CDC change-feed attribution",
+        )
     }
 
     private fun validateReplacementAgainstPrior(

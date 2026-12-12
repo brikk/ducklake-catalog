@@ -752,14 +752,27 @@ interface DucklakeCatalog : AutoCloseable {
      *
      * **Validation boundary:** the catalog verifies completeness, row/delete counts, row-id origins,
      * snapshot bounds, path freshness/uniqueness (across data files, delete files, and deletion-queue
-     * entries), and non-overlapping delete-file history using bounded metadata queries only. It does
-     * not inspect physical Parquet files, so it cannot verify embedded row payloads, per-row IDs/tags,
-     * or physical delete-position sets. Because metadata summaries alone cannot distinguish true
+     * entries), and safe delete-file history using bounded metadata queries only. It does not inspect
+     * physical Parquet files, so it cannot verify embedded row payloads, per-row IDs/tags, or
+     * physical delete-position sets. Because metadata summaries alone cannot distinguish true
      * position overlap between an active delete file and `ducklake_inlined_delete_<tableId>` (which
      * can arise under concurrent writers) from an omitted deletion, replacements whose `deleteCount`
      * is not equal to `prior.delete_count + inlinedDistinctPositions` (or whose active prior has a
      * `NULL` `delete_count`) fail closed with [DucklakeInvalidOperationException], leaving the
-     * catalog and inline sources unchanged.
+     * catalog and inline sources unchanged. Duplicate `(file_id, row_id)` entries in
+     * `ducklake_inlined_delete_<tableId>` are coalesced to each position's earliest `begin_snapshot`
+     * before validating extrema. Replacements targeting a data file that already has ended
+     * (`end_snapshot IS NOT NULL`) delete-file history also fail closed: backdating across an ended
+     * interval duplicates historical descriptors, and even adjacent promotion of a cumulative plain
+     * successor into a snapshot-tagged file would re-tag positions inherited from ended predecessors
+     * and break CDC (`table_deletions`) attribution. Relative output paths must stay within the
+     * table's own data directory (no `..` traversal, leading `/`, or URI scheme). Bounded path
+     * probes also reject common sibling-table relative collisions for absolute outputs under
+     * `data_path` and non-canonical deletion-queue aliases (such as `sub/../file.parquet`, failing
+     * closed if the queue holds more than 64 non-canonical paths); callers supplying custom external
+     * locations or non-standard multi-segment directories, or catalogs containing pre-existing
+     * non-canonical rows in `ducklake_data_file` / `ducklake_delete_file`, remain outside bounded
+     * path equivalence and are the caller's responsibility.
      */
     fun flushInlinedDataWithSnapshots(
         tableId: Long,
