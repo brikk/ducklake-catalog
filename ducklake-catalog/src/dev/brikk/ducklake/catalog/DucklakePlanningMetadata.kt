@@ -51,6 +51,20 @@ interface DucklakePlanningMetadata {
         afterSchemaVersion: Long?,
         limit: Int,
     ): List<DucklakeInlinedDataInfo>
+
+    /**
+     * Metadata-only registrations from `ducklake_inlined_data_tables` for [tableId] with
+     * `schema_version <=` the schema version of [snapshotId], ordered ascending by `schema_version`
+     * strictly after [afterSchemaVersion], without probing physical inline tables or row liveness.
+     * Includes registrations across table renames and expired snapshots; resolve column-tree
+     * snapshots separately via [DucklakeCatalog.resolveSchemaVersionSnapshot].
+     */
+    fun listInlinedDataTableRegistrationsPage(
+        tableId: Long,
+        snapshotId: Long,
+        afterSchemaVersion: Long?,
+        limit: Int,
+    ): List<DucklakeInlinedDataTableRegistration>
 }
 
 @JvmRecord

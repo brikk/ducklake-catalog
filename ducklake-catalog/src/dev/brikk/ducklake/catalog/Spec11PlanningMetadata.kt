@@ -183,6 +183,43 @@ internal class Spec11PlanningMetadata(
         }
     }
 
+    override fun listInlinedDataTableRegistrationsPage(
+        tableId: Long,
+        snapshotId: Long,
+        afterSchemaVersion: Long?,
+        limit: Int,
+    ): List<DucklakeInlinedDataTableRegistration> {
+        require(snapshotId >= 0) { "Invalid metadata page snapshot" }
+        val ctx = context(null, tableId, afterSchemaVersion, limit)
+        val visibleVersion = visibleSchemaVersion(ctx, snapshotId)
+        if (!inlineRegistryExists()) return emptyList()
+        validateInlineRegistry(ctx)
+        val i = DUCKLAKE_INLINED_DATA_TABLES.`as`("i")
+        val rows = ctx.select(fields(i, limit)).from(i).where(i.TABLE_ID.eq(tableId))
+            .and(i.SCHEMA_VERSION.le(visibleVersion))
+            .and(after(i.SCHEMA_VERSION, afterSchemaVersion))
+            .orderBy(i.SCHEMA_VERSION).limit(limit + 1).fetch()
+        return page(rows, limit, textLimit(i, limit)) { id(it, i.SCHEMA_VERSION) }.map { r ->
+            val rowTableId = id(r, i.TABLE_ID)
+            val version = id(r, i.SCHEMA_VERSION)
+            val name = required(r, i.TABLE_NAME)
+            if (rowTableId != tableId || name != InlinedDataTables.tableName(tableId, version)) {
+                corrupt("Inline registry name disagrees with stable identity")
+            }
+            DucklakeInlinedDataTableRegistration(rowTableId, name, version)
+        }
+    }
+
+    private fun visibleSchemaVersion(ctx: DSLContext, snapshotId: Long): Long {
+        val s = DUCKLAKE_SNAPSHOT.`as`("s")
+        val rows = ctx.select(s.SCHEMA_VERSION).from(s).where(s.SNAPSHOT_ID.eq(snapshotId)).limit(2).fetch()
+        if (rows.isEmpty()) {
+            throw DucklakeInvalidOperationException("Metadata page snapshot is not visible in this owned view")
+        }
+        if (rows.size > 1) corrupt("Duplicate metadata snapshot row")
+        return id(rows.single(), s.SCHEMA_VERSION)
+    }
+
     private fun context(snapshot: Long?, scopeId: Long, after: Long?, limit: Int): DSLContext {
         require(limit in 1..MAX_PAGE_SIZE && scopeId >= 0 && (after == null || after >= 0)) {
             "Invalid metadata page scope/cursor/limit"

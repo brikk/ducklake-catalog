@@ -145,7 +145,7 @@ internal class JdbcDucklakeReadContext(
         if (dialect == SQLDialect.POSTGRES) {
             // Resolve exactly as the subsequent unqualified query does, across the search_path.
             val visible = DSL.condition("to_regclass({0}) IS NOT NULL", DSL.`val`(tableName))
-            return ctx.fetchExists(ctx.selectOne().where(visible))
+            return ctx.selectOne().where(visible).limit(1).fetchOne() != null
         }
         // Raw qualified names: this catalog's jOOQ settings strip generated schema qualifiers,
         // which must not turn `information_schema.tables` into plain `tables` here.
