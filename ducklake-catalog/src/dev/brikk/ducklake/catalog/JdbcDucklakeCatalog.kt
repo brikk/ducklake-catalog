@@ -1596,6 +1596,38 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         }
     }
 
+    override fun replaceViewMetadata(
+        schemaName: String,
+        viewName: String,
+        sql: String,
+        dialect: String,
+        columnAliases: List<String>,
+        tags: Map<String, String?>,
+        precondition: ViewMetadataPrecondition,
+    ) {
+        val definition = ViewDefinition(sql, dialect, columnAliases)
+        executeWriteTransaction("alter view $schemaName.$viewName") { tx ->
+            JdbcDucklakeViewChanges(tx, metadata) { changes, fromExclusive, toInclusive ->
+                runConflictMatrix(tx.dsl(), changes, fromExclusive, toInclusive)
+            }.replaceViewMetadata(schemaName, viewName, definition, tags, precondition)
+        }
+    }
+
+    override fun setViewTag(
+        schemaName: String,
+        viewName: String,
+        tagKey: String,
+        tagValue: String?,
+        precondition: ViewMetadataPrecondition,
+    ) {
+        require(tagKey.isNotEmpty()) { "View tag key must not be empty" }
+        executeWriteTransaction("alter view $schemaName.$viewName") { tx ->
+            JdbcDucklakeViewChanges(tx, metadata) { changes, fromExclusive, toInclusive ->
+                runConflictMatrix(tx.dsl(), changes, fromExclusive, toInclusive)
+            }.setViewTag(schemaName, viewName, tagKey, tagValue, precondition)
+        }
+    }
+
     override fun createSchema(schemaName: String) {
         executeWriteTransaction("create schema $schemaName") { tx ->
             JdbcDucklakeSchemaDdl(tx, metadata).createSchema(schemaName)

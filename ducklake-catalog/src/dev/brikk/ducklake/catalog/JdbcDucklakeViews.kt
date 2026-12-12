@@ -131,7 +131,11 @@ internal class JdbcDucklakeViewReads(private val ctx: DSLContext, private val me
 }
 
 /** View DDL inside one write transaction. */
-internal class JdbcDucklakeViewChanges(private val tx: DucklakeWriteTransaction, private val metadata: MetadataQuery) {
+internal class JdbcDucklakeViewChanges(
+    private val tx: DucklakeWriteTransaction,
+    private val metadata: MetadataQuery,
+    private val checkConflictMatrix: (List<WriteChange>, Long, Long) -> Unit = { _, _, _ -> },
+) {
 
     fun createView(schemaName: String, viewName: String, definition: ViewDefinition, tags: Map<String, String?>) {
         val schemaId = tx.resolveSchemaId(schemaName)
@@ -182,11 +186,21 @@ internal class JdbcDucklakeViewChanges(private val tx: DucklakeWriteTransaction,
         viewName: String,
         definition: ViewDefinition,
         tags: Map<String, String?>,
+        precondition: ViewMetadataPrecondition? = null,
     ) {
+        if (precondition != null) {
+            requireReadSnapshotNotAhead(schemaName, viewName, precondition.readSnapshotId)
+        }
         val schemaId = tx.resolveSchemaId(schemaName)
         val view = resolveActiveViewRow(schemaId, viewName)
+        if (precondition != null) {
+            verifyPrecondition(schemaName, viewName, view, precondition)
+        }
 
-        endSnapshotActiveView(view.viewId)
+        endSnapshotActiveView(
+            view.viewId,
+            expectedBeginSnapshot = if (precondition != null) view.beginSnapshot else null,
+        )
         insertViewRow(view.viewId, view.viewUuid, schemaId, viewName, definition)
         // Wholesale replace: every tag then begins with the view row, which upstream's per-snapshot
         // view load expects.
@@ -196,9 +210,90 @@ internal class JdbcDucklakeViewChanges(private val tx: DucklakeWriteTransaction,
         tx.incrementSchemaVersion()
     }
 
+    fun setViewTag(
+        schemaName: String,
+        viewName: String,
+        tagKey: String,
+        tagValue: String?,
+        precondition: ViewMetadataPrecondition,
+    ) {
+        require(tagKey.isNotEmpty()) { "View tag key must not be empty" }
+        requireReadSnapshotNotAhead(schemaName, viewName, precondition.readSnapshotId)
+        val schemaId = tx.resolveSchemaId(schemaName)
+        val view = resolveActiveViewRow(schemaId, viewName)
+        verifyPrecondition(schemaName, viewName, view, precondition)
+
+        endSnapshotActiveViewTag(view.viewId, tagKey)
+        if (tagValue != null) {
+            insertViewTags(view.viewId, mapOf(tagKey to tagValue))
+        }
+        tx.recordChange(WriteChange.AlteredView(view.viewId))
+        tx.incrementSchemaVersion()
+    }
+
+    private fun requireReadSnapshotNotAhead(schemaName: String, viewName: String, readSnapshotId: Long) {
+        val currentSnapshotId = tx.getCurrentSnapshotId()
+        if (readSnapshotId > currentSnapshotId) {
+            throw DucklakeInvalidOperationException(
+                "alter view $schemaName.$viewName: read snapshot $readSnapshotId is newer than " +
+                    "current snapshot $currentSnapshotId",
+            )
+        }
+    }
+
+    private fun verifyPrecondition(
+        schemaName: String,
+        viewName: String,
+        view: ActiveViewRow,
+        precondition: ViewMetadataPrecondition,
+    ) {
+        val expectedBegin = precondition.expectedBeginSnapshot
+        val mismatch = when {
+            view.viewId != precondition.expectedViewId ->
+                "expected view_id=${precondition.expectedViewId} (read snapshot ${precondition.readSnapshotId}), " +
+                    "but the active view now has view_id=${view.viewId}"
+            expectedBegin != null && view.beginSnapshot != expectedBegin ->
+                "view_id=${view.viewId} expected begin_snapshot=$expectedBegin, " +
+                    "but the active view row has begin_snapshot=${view.beginSnapshot}"
+            view.beginSnapshot > precondition.readSnapshotId ->
+                "view_id=${view.viewId} read snapshot ${precondition.readSnapshotId}, " +
+                    "but the active view row changed at snapshot ${view.beginSnapshot}"
+            hasTagChangeAfterReadSnapshot(view.viewId, precondition.readSnapshotId) ->
+                "view_id=${view.viewId} read snapshot ${precondition.readSnapshotId}, " +
+                    "but a view tag changed after read snapshot ${precondition.readSnapshotId}"
+            else -> null
+        }
+        if (mismatch != null) {
+            throw LogicalConflictException(
+                "Transaction conflict - attempting to alter view $schemaName.$viewName ($mismatch). " +
+                    "This conflict is not retried.",
+            )
+        }
+        if (tx.getCurrentSnapshotId() > precondition.readSnapshotId) {
+            checkConflictMatrix(
+                listOf(WriteChange.AlteredView(view.viewId)),
+                precondition.readSnapshotId,
+                tx.getCurrentSnapshotId(),
+            )
+        }
+    }
+
+    private fun hasTagChangeAfterReadSnapshot(viewId: Long, readSnapshotId: Long): Boolean {
+        val tag = DUCKLAKE_TAG.`as`("tag")
+        return tx.dsl().fetchExists(
+            tx.dsl().selectOne()
+                .from(tag)
+                .where(tag.OBJECT_ID.eq(viewId))
+                .and(
+                    tag.BEGIN_SNAPSHOT.gt(readSnapshotId)
+                        .or(tag.END_SNAPSHOT.gt(readSnapshotId)),
+                ),
+        )
+    }
+
     private fun resolveActiveViewRow(schemaId: Long, viewName: String): ActiveViewRow {
         val view = DUCKLAKE_VIEW.`as`("view")
-        val row: Record? = tx.dsl().select(
+        val rows = tx.dsl().select(
             view.VIEW_ID,
             view.VIEW_UUID,
             view.SCHEMA_ID,
@@ -206,16 +301,24 @@ internal class JdbcDucklakeViewChanges(private val tx: DucklakeWriteTransaction,
             view.DIALECT,
             view.SQL,
             view.COLUMN_ALIASES,
+            view.BEGIN_SNAPSHOT,
         )
             .from(view)
             .where(view.SCHEMA_ID.eq(schemaId))
             .and(CatalogIdentifiers.matches(tx.dsl(), view.VIEW_NAME, viewName))
             .and(activeAt(view, tx.getCurrentSnapshotId()))
             .limit(2)
-            .fetchOne()
-        if (row == null) {
+            .fetch()
+        if (rows.isEmpty()) {
             throw DucklakeEntityNotFoundException("view", "schema_id=$schemaId, view_name=$viewName")
         }
+        if (rows.size > 1) {
+            throw DucklakeCatalogCorruptionException(
+                "Catalog corruption: ${rows.size} active ducklake_view rows for " +
+                    "schema_id=$schemaId, view_name=$viewName at snapshot ${tx.getCurrentSnapshotId()}",
+            )
+        }
+        val row = rows[0]
         val viewId = orZero(row.get(view.VIEW_ID))
         val rawAliases = row.get(view.COLUMN_ALIASES)
         return ActiveViewRow(
@@ -227,6 +330,7 @@ internal class JdbcDucklakeViewChanges(private val tx: DucklakeWriteTransaction,
             row.get(view.SQL),
             parseColumnAliases(rawAliases),
             rawAliases,
+            orZero(row.get(view.BEGIN_SNAPSHOT)),
         )
     }
 
@@ -279,16 +383,39 @@ internal class JdbcDucklakeViewChanges(private val tx: DucklakeWriteTransaction,
         )
     }
 
-    private fun endSnapshotActiveView(viewId: Long) {
+    private fun endSnapshotActiveViewTag(viewId: Long, tagKey: String) {
+        val tag = DUCKLAKE_TAG.`as`("tag")
+        val keyField = DSL.field(DSL.quotedName("tag", "key"), String::class.java)
+        metadata.execute(
+            tx.dsl(),
+            tx.dsl().update(tag)
+                .set(tag.END_SNAPSHOT, tx.getNewSnapshotId())
+                .where(tag.OBJECT_ID.eq(viewId))
+                .and(keyField.eq(tagKey))
+                .and(tag.END_SNAPSHOT.isNull),
+        )
+    }
+
+    private fun endSnapshotActiveView(viewId: Long, expectedBeginSnapshot: Long? = null) {
         val view = DUCKLAKE_VIEW.`as`("view")
+        var condition = view.VIEW_ID.eq(viewId).and(view.END_SNAPSHOT.isNull)
+        if (expectedBeginSnapshot != null) {
+            condition = condition.and(view.BEGIN_SNAPSHOT.eq(expectedBeginSnapshot))
+        }
         val updatedRows = metadata.execute(
             tx.dsl(),
             tx.dsl().update(view)
                 .set(view.END_SNAPSHOT, tx.getNewSnapshotId())
-                .where(view.VIEW_ID.eq(viewId))
-                .and(view.END_SNAPSHOT.isNull),
+                .where(condition),
         )
         if (updatedRows == 0) {
+            if (expectedBeginSnapshot != null) {
+                throw LogicalConflictException(
+                    "Transaction conflict - active view row for view_id=$viewId " +
+                        "(expected begin_snapshot=$expectedBeginSnapshot) changed before update. " +
+                        "This conflict is not retried.",
+                )
+            }
             throw DucklakeEntityNotFoundException("view", viewId.toString())
         }
     }
@@ -303,6 +430,7 @@ internal class JdbcDucklakeViewChanges(private val tx: DucklakeWriteTransaction,
         /** Null when [rawColumnAliases] is not a spec quoted list (non-conformant writer). */
         val columnAliases: List<String>?,
         val rawColumnAliases: String?,
+        val beginSnapshot: Long,
     ) {
         /** Aliases to carry into a re-inserted row; refuses to launder a malformed payload. */
         fun columnAliasesForReinsert(operation: String): List<String> =
