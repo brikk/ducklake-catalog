@@ -31,11 +31,11 @@ class TestShippingCorpusCapabilities {
         assertThat(result.fileSkipReason).isNull()
         assertThat(result.skipped).isEmpty()
         val failure = result.failed.single()
-        assertThat(failure.record.line).isEqualTo(16)
+        assertThat(failure.record.line).isEqualTo(25)
         assertThat(failure.reason).isEqualTo("row 1: expected [false], got [true]")
         assertThat(result.passed).isGreaterThanOrEqualTo(10)
         println(
-            "Explicit official-binary capability gap, unchanged golden: $path:16 ${failure.reason}; " +
+            "Explicit official-binary capability gap, unchanged golden: $path:25 ${failure.reason}; " +
                 "${result.passed} remaining checks passed"
         )
     }

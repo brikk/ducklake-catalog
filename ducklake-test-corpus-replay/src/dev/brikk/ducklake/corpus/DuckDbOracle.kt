@@ -171,6 +171,11 @@ class DuckDbOracle(
         // ducklake_add_data_files(..., 'data/...')): upstream's harness runs
         // from the repo root; we resolve against the pinned submodule.
         if (repoRoot != null) {
+            // DuckLake 2.0.1 probes both a DuckDB checkout and an extension build with
+            // a DuckDB submodule. Resolve the two build-relative fixture roots exactly
+            // like their repo-relative equivalents, without needing a native build tree.
+            s = textBudget.replace(s, "'{BUILD_DIR}/../../data/", "'data/")
+            s = textBudget.replace(s, "'{BUILD_DIR}/../../duckdb/data/", "'duckdb/data/")
             s = textBudget.replace(s, "'data/", "'${repoRoot.resolve("data")}/")
             val duckdbRoot = System.getProperty("ducklake.corpus.duckdb.root")?.let(Path::of)
                 ?: repoRoot.resolve("duckdb")

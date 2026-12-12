@@ -377,10 +377,10 @@ modified.
   on line 37 of `partitioning/epoch_version_gate.test` migrates the 1.0 catalog to 1.1
   even with `ducklake_default_version='1.0'`, so 1.0-scoped execution passes the line 25
   expected refusal and halts earlier at line 37 (`format-out-of-scope: stored DuckLake 1.1`).
-- **Remaining production follow-up:** `TestShippingCorpusCapabilities` fails on
-  `add_files/add_files_json_without_extension.test` because upstream commit `3d26649b`
+- **Fixture discovery:** upstream commit `3d26649b`
   switched three `add_files` tests (`add_files_json_without_extension.test`,
   `add_files_legacy_parquet_types.test`, `add_files_repeated_columns.test`) to resolve
-  `parquet-testing` via `{BUILD_DIR}/../../data/parquet-testing/fixed.parquet`, and
-  production `DuckDbOracle.substitute` does not substitute `{BUILD_DIR}` (the unloaded-JSON
-  query also moved from line 16 to line 25).
+  `parquet-testing` via two `{BUILD_DIR}/../../` probes. `DuckDbOracle.substitute`
+  resolves the `data/` and `duckdb/data/` forms using the existing fixture roots.
+  The unloaded-JSON precondition moved from line 16 to line 25 and remains
+  the only expected failure in the explicit shipping-binary capability test.

@@ -220,8 +220,9 @@ CDC tier retains its separate qualified initial-default behavior.
 
 ## Replay comparison and watchdog integrity
 
-The development replay lane requires the [qualified JDBC2.0.0.1 patch](../dev-docs/archive/UPGRADE-DUCKDB-JDBC-2.0.0.1-2026-11-02.md)
-for native TUPLE getters. Do not force its driver back to2.0.0.0: that version can
+The development replay lane uses [DuckDB 2.0.1 / JDBC 2.0.1.0](../dev-docs/UPGRADE-DUCKDB-2.0.1.md).
+Native TUPLE getters require the [fix shipped in JDBC 2.0.0.1](../dev-docs/archive/UPGRADE-DUCKDB-JDBC-2.0.0.1-2026-11-02.md)
+or later. Do not force the driver back to 2.0.0.0: that version can
 crash the JVM on `ResultSet.getString()` for tuple lists. TUPLEs remain positional
 `(…)` values, not named STRUCTs merely because the new driver exposes `DuckDBStruct`.
 Native tuple-containing cells preserve their typed text, including nested geometry
