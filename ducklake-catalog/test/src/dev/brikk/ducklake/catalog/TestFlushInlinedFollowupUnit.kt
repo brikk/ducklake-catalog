@@ -591,4 +591,58 @@ internal class TestFlushInlinedFollowupUnit {
                     .hasMessageContaining(expectedMsg)
             }
         }
+
+    @Test
+    fun twoMixedCaseAncestorSchemasPairRelativeVariantsPerSchemaBeforeCap() = database { ctx, reads, recording ->
+        ctx.execute("UPDATE ducklake_metadata SET value = '/lake' WHERE key = 'data_path'")
+        ctx.execute("INSERT INTO ducklake_inlined_data_tables VALUES (1, 'ducklake_inlined_data_1_0', 0)")
+        ctx.execute("CREATE TABLE ducklake_inlined_data_1_0 (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT)")
+        ctx.execute("INSERT INTO ducklake_inlined_data_1_0 VALUES (0, 1, 2)")
+
+        // Two mixed-case ancestor schemas: /lake/main (expects relative 't/') and /lake (expects 'main/t/' or 'main/').
+        ctx.execute("INSERT INTO ducklake_schema VALUES (5, 0, 'file://LOCALHOST/lake/main', false)")
+        ctx.execute("INSERT INTO ducklake_schema VALUES (6, 0, 'FILE://LOCALHOST/lake', false)")
+        // 65 unrelated tables under /lake with relative 't/' resolve to /lake/t (NOT /lake/main/t).
+        ctx.execute("INSERT INTO ducklake_table SELECT 200 + i, 6, 0, 't/', true FROM range(65) t(i)")
+        ctx.execute("INSERT INTO ducklake_data_file VALUES (200, 200, 1, NULL, 1, 'UnrelatedLakeT.parquet', true)")
+
+        // Actual colliding tables under both schemas.
+        ctx.execute("INSERT INTO ducklake_table VALUES (400, 5, 0, 't/', true)")
+        ctx.execute("INSERT INTO ducklake_data_file VALUES (400, 400, 1, NULL, 1, 'Sch5Coll.parquet', true)")
+        ctx.execute("INSERT INTO ducklake_delete_file VALUES (401, 400, 1, NULL, 400, 1, 1, 'Sch5Del.parquet', true)")
+        ctx.execute("INSERT INTO ducklake_table VALUES (401, 6, 0, 'main/t/', true)")
+        ctx.execute("INSERT INTO ducklake_data_file VALUES (402, 401, 1, NULL, 1, 'Sch6Coll.parquet', true)")
+        ctx.execute("INSERT INTO ducklake_table VALUES (402, 6, 0, 'main/', true)")
+        ctx.execute("INSERT INTO ducklake_data_file VALUES (403, 402, 1, NULL, 1, 't/Sch6AncColl.parquet', true)")
+
+        val freshDel = DucklakeDeleteFragment(0L, "fresh-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)
+        val freshData = DucklakeWriteFragment("fresh.parquet", 100L, 0L, 1L, emptyList())
+
+        for (validName in listOf("fresh.parquet", "UnrelatedLakeT.parquet")) {
+            recording.reset()
+            assertThat(
+                FlushInlinedDataValidator.validateInTransaction(
+                    ctx, reads, tableId = 1L,
+                    files = listOf(FlushedInlinedFile(DucklakeWriteFragment(validName, 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel)),
+                    existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                ).inlineTablesToDrain,
+            ).hasSize(1)
+            assertThat(recording.maxRowsReturned).isLessThanOrEqualTo(65)
+        }
+
+        for ((badFile, expectedMsg) in listOf(
+            FlushedInlinedFile(DucklakeWriteFragment("Sch5Coll.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+            FlushedInlinedFile(freshData, 1L, 1L, 0L, DucklakeDeleteFragment(0L, "Sch5Del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "ducklake_delete_file",
+            FlushedInlinedFile(DucklakeWriteFragment("Sch6Coll.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+            FlushedInlinedFile(DucklakeWriteFragment("Sch6AncColl.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+        )) {
+            assertThatThrownBy {
+                FlushInlinedDataValidator.validateInTransaction(
+                    ctx, reads, tableId = 1L, files = listOf(badFile),
+                    existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                )
+            }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining(expectedMsg)
+        }
+    }
 }

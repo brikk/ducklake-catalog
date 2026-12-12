@@ -212,25 +212,28 @@ internal object FlushInlinedSiblingPathResolver {
         sch: DucklakeSchemaTable,
         tableId: Long,
         rawDataRoot: String?,
-        schemaDirs: Map<Long, String>,
+        schemaIdsByDir: Map<String, Set<Long>>,
         allAbsDirs: Map<String, Set<String>>,
         matchedByDir: MutableMap<String, MutableSet<Long>>,
         budget: FlushPathWorkBudget,
     ) {
-        if (schemaDirs.isEmpty()) return
-        val relTabVariants = LinkedHashSet<String>()
-        for (schDir in schemaDirs.values) {
+        if (schemaIdsByDir.isEmpty()) return
+        for ((schDir, schemaIds) in schemaIdsByDir) {
+            val relTabVariants = LinkedHashSet<String>()
             for (targetDir in allAbsDirs.keys) {
                 budget.consumeWork(1)
                 stripDirectoryPrefix(targetDir, schDir)?.let { relTabVariants.addAll(dirVariants(it)) }
             }
-        }
-        for (chunk in relTabVariants.chunked(PAGE_SIZE)) {
-            val cond = tab.SCHEMA_ID.`in`(schemaDirs.keys)
-                .and(tab.PATH_IS_RELATIVE.eq(true))
-                .and(tab.PATH.`in`(chunk))
-            val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, cond, "external schema sibling tables", budget)
-            collectResolvedDirMatches(rows, rawDataRoot, allAbsDirs.keys, matchedByDir)
+            if (relTabVariants.isEmpty()) continue
+            for (idChunk in schemaIds.chunked(PAGE_SIZE)) {
+                for (pathChunk in relTabVariants.chunked(PAGE_SIZE)) {
+                    val cond = tab.SCHEMA_ID.`in`(idChunk)
+                        .and(tab.PATH_IS_RELATIVE.eq(true))
+                        .and(tab.PATH.`in`(pathChunk))
+                    val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, cond, "external schema sibling tables", budget)
+                    collectResolvedDirMatches(rows, rawDataRoot, allAbsDirs.keys, matchedByDir)
+                }
+            }
         }
     }
 
@@ -241,8 +244,8 @@ internal object FlushInlinedSiblingPathResolver {
         absSch: Condition,
         conditions: List<Condition>,
         budget: FlushPathWorkBudget,
-    ): Map<Long, String> {
-        val result = LinkedHashMap<Long, String>()
+    ): Map<String, Set<Long>> {
+        val result = LinkedHashMap<String, MutableSet<Long>>()
         for (cond in conditions) {
             budget.consumeQuery()
             val schRows = reads.metadata.fetch(
@@ -264,7 +267,8 @@ internal object FlushInlinedSiblingPathResolver {
                 if (sp.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {
                     invalid("flushInlinedDataWithSnapshots: oversized path in ducklake_schema; cannot safely verify path freshness")
                 }
-                result[sid] = localComparisonIdentity(canonicalDir(sp))
+                val schDir = localComparisonIdentity(canonicalDir(sp))
+                result.getOrPut(schDir) { LinkedHashSet() }.add(sid)
             }
         }
         return result
