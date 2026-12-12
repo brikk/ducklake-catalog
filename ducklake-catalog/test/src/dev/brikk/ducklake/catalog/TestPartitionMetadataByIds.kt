@@ -316,6 +316,27 @@ internal class TestPartitionMetadataByIds {
             }
         }
     }
+
+    @Test
+    fun singleIdExcessRowsDuplicatesAndCumulativeTextBudgetRefuseExplicitlyLegacyLocal() {
+        LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB).use { f ->
+            verifySingleIdRowDuplicateAndTextBudgets(f::native, f::metadata, f::reader, spec11 = false)
+        }
+    }
+
+    @Test
+    fun singleIdExcessRowsDuplicatesAndCumulativeTextBudgetRefuseExplicitlySpec11Local() {
+        ReadAcceptanceFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB).use { f ->
+            verifySingleIdRowDuplicateAndTextBudgets(f::native, f::metadata, f::reader, spec11 = true)
+        }
+    }
+
+    @Test
+    fun singleIdExcessRowsDuplicatesAndCumulativeTextBudgetRefuseExplicitlySpec11Postgres() {
+        ReadAcceptanceFixture.Postgres().use { f ->
+            verifySingleIdRowDuplicateAndTextBudgets(f::native, f::metadata, f::reader, spec11 = true)
+        }
+    }
 }
 
 private data class AuthoredTableSetup(
@@ -980,7 +1001,7 @@ private fun verifyCommonGuardsAndCorruption(
         }
     }
 
-    // 4. Per-cell text budget (16385 chars rejected even at limit=1, never truncated)
+    // 4. Per-cell text budget (16385 chars rejected even at limit=1 and on non-paged, never truncated)
     metadata(
         "UPDATE ducklake_file_partition_value SET partition_value = '${"x".repeat(16385)}' " +
             "WHERE data_file_id = $fileId AND table_id = $tableId",
@@ -990,11 +1011,9 @@ private fun verifyCommonGuardsAndCorruption(
             assertThatThrownBy { catalog.getFilePartitionValuesByFileIdsPage(tableId, listOf(fileId), null, 1) }
                 .isInstanceOf(DucklakeInvalidOperationException::class.java)
                 .hasMessageContaining("text")
-            if (spec11) {
-                assertThatThrownBy { catalog.getFilePartitionValuesByFileIds(tableId, listOf(fileId)) }
-                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
-                    .hasMessageContaining("text")
-            }
+            assertThatThrownBy { catalog.getFilePartitionValuesByFileIds(tableId, listOf(fileId)) }
+                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("text")
         }
     }
     metadata(
@@ -1002,7 +1021,7 @@ private fun verifyCommonGuardsAndCorruption(
             "WHERE data_file_id = $fileId AND table_id = $tableId",
     )
 
-    // 5. Oversized partition transform rejected without truncation
+    // 5. Oversized partition transform rejected without truncation on both paged and non-paged
     metadata(
         "UPDATE ducklake_partition_column SET transform = '${"t".repeat(16385)}' " +
             "WHERE partition_id = $specId AND table_id = $tableId",
@@ -1012,11 +1031,9 @@ private fun verifyCommonGuardsAndCorruption(
             assertThatThrownBy { catalog.getPartitionFieldsByIdsPage(tableId, listOf(specId), null, 1) }
                 .isInstanceOf(DucklakeInvalidOperationException::class.java)
                 .hasMessageContaining("text")
-            if (spec11) {
-                assertThatThrownBy { catalog.getPartitionSpecsByIds(tableId, listOf(specId)) }
-                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
-                    .hasMessageContaining("text")
-            }
+            assertThatThrownBy { catalog.getPartitionSpecsByIds(tableId, listOf(specId)) }
+                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("text")
         }
     }
     metadata(
@@ -1030,15 +1047,13 @@ private fun verifyCommonGuardsAndCorruption(
         runInView(catalog, spec11) {
             assertThatThrownBy { catalog.getFilePartitionValuesByFileIdsPage(tableId, listOf(fileId), null, 1) }
                 .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
-            if (spec11) {
-                assertThatThrownBy { catalog.getFilePartitionValuesByFileIds(tableId, listOf(fileId)) }
-                    .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
-            }
+            assertThatThrownBy { catalog.getFilePartitionValuesByFileIds(tableId, listOf(fileId)) }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
         }
     }
     metadata("UPDATE ducklake_data_file SET partition_id = $specId WHERE data_file_id = $fileId")
 
-    // 7. Duplicate file partition key at SQL lookahead boundary fails closed
+    // 7. Duplicate file partition key at SQL lookahead boundary fails closed on both paged and non-paged
     metadata(
         "INSERT INTO ducklake_file_partition_value(data_file_id,table_id,partition_key_index,partition_value) " +
             "VALUES ($fileId, $tableId, 0, 'dup')",
@@ -1048,11 +1063,14 @@ private fun verifyCommonGuardsAndCorruption(
             assertThatThrownBy { catalog.getFilePartitionValuesByFileIdsPage(tableId, listOf(fileId), null, 1) }
                 .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
                 .hasMessageContaining("Duplicate")
+            assertThatThrownBy { catalog.getFilePartitionValuesByFileIds(tableId, listOf(fileId)) }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                .hasMessageContaining("Duplicate")
         }
     }
     metadata("DELETE FROM ducklake_file_partition_value WHERE data_file_id = $fileId AND partition_value = 'dup'")
 
-    // 8. Duplicate partition field key at SQL lookahead boundary fails closed
+    // 8. Duplicate partition field key at SQL lookahead boundary fails closed on both paged and non-paged
     metadata(
         "INSERT INTO ducklake_partition_column(partition_id,table_id,partition_key_index,column_id,transform) " +
             "SELECT $specId, $tableId, 0, column_id, 'identity' FROM ducklake_partition_column " +
@@ -1061,6 +1079,9 @@ private fun verifyCommonGuardsAndCorruption(
     reader().use { catalog ->
         runInView(catalog, spec11) {
             assertThatThrownBy { catalog.getPartitionFieldsByIdsPage(tableId, listOf(specId), null, 1) }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                .hasMessageContaining("Duplicate")
+            assertThatThrownBy { catalog.getPartitionSpecsByIds(tableId, listOf(specId)) }
                 .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
                 .hasMessageContaining("Duplicate")
         }
@@ -1167,6 +1188,165 @@ private fun assertByIdStatementsWithoutActiveSnapshotScan(statements: List<Strin
                 "data_file_id` in",
                 "partition_id` in",
             )
+        assertThat(BOUNDED_SQL_LIMIT.containsMatchIn(sql))
+            .`as`("by-ID partition queries must enforce an explicit SQL row limit: %s", sql)
+            .isTrue()
+    }
+}
+
+private val BOUNDED_SQL_LIMIT = Regex("""\b(limit|fetch next)\b""", RegexOption.IGNORE_CASE)
+
+private fun verifySingleIdRowDuplicateAndTextBudgets(
+    native: (String) -> List<List<String?>>,
+    metadata: (String) -> Unit,
+    reader: () -> JdbcDucklakeCatalog,
+    spec11: Boolean,
+) {
+    native("CREATE TABLE lake.t(id INTEGER, region VARCHAR)")
+    val (snap, tableId, regionColId) = reader().use { c ->
+        runInView(c, spec11) {
+            val s = c.currentSnapshotId
+            val t = c.getTable("main", "t", s)!!
+            val col = c.getTableColumns(t.tableId, s).single { it.columnName == "region" }
+            Triple(s, t.tableId, col.columnId)
+        }
+    }
+    val retireSnap = snap + 1
+    metadata(
+        "INSERT INTO ducklake_snapshot(snapshot_id,snapshot_time,schema_version,next_catalog_id,next_file_id) " +
+            "SELECT $retireSnap, snapshot_time, schema_version, next_catalog_id + 100, next_file_id + 100 " +
+            "FROM ducklake_snapshot WHERE snapshot_id = $snap",
+    )
+
+    val rowLimit = JdbcDucklakePartitionByIdQueries.MAX_NONPAGED_ROWS
+    val manyRowsSpecId = 40_001L
+    val manyRowsFileId = 50_001L
+    val dupSpecId = 40_002L
+    val dupFileId = 50_002L
+    val wideTextSpecId = 40_003L
+    val wideTextFileId = 50_003L
+    val exactTextFileId = 50_004L
+
+    metadata(
+        "INSERT INTO ducklake_partition_info(partition_id,table_id,begin_snapshot,end_snapshot) VALUES " +
+            "($manyRowsSpecId, $tableId, $snap, $retireSnap), " +
+            "($dupSpecId, $tableId, $snap, $retireSnap), " +
+            "($wideTextSpecId, $tableId, $snap, $retireSnap)",
+    )
+    metadata(
+        "INSERT INTO ducklake_data_file(data_file_id,table_id,begin_snapshot,end_snapshot,file_order," +
+            "path,path_is_relative,file_format,record_count,file_size_bytes,footer_size,row_id_start," +
+            "partition_id,encryption_key,mapping_id,partial_max) VALUES " +
+            "($manyRowsFileId, $tableId, $snap, $retireSnap, 1, 'many.parquet', true, 'parquet', 1, 100, 10, 0, $manyRowsSpecId, NULL, NULL, NULL), " +
+            "($dupFileId, $tableId, $snap, $retireSnap, 2, 'dup.parquet', true, 'parquet', 1, 100, 10, 1, $dupSpecId, NULL, NULL, NULL), " +
+            "($wideTextFileId, $tableId, $snap, $retireSnap, 3, 'wide.parquet', true, 'parquet', 1, 100, 10, 2, $wideTextSpecId, NULL, NULL, NULL), " +
+            "($exactTextFileId, $tableId, $snap, $retireSnap, 4, 'exact.parquet', true, 'parquet', 1, 100, 10, 3, $wideTextSpecId, NULL, NULL, NULL)",
+    )
+
+    // 1. One partition_id and one data_file_id with MAX_NONPAGED_ROWS + 1 distinct keys
+    val excessRows = rowLimit + 1
+    metadata(
+        "INSERT INTO ducklake_partition_column(partition_id,table_id,partition_key_index,column_id,transform) " +
+            "SELECT $manyRowsSpecId, $tableId, i - 1, $regionColId, 'identity' " +
+            "FROM generate_series(1, $excessRows) AS gs(i)",
+    )
+    metadata(
+        "INSERT INTO ducklake_file_partition_value(data_file_id,table_id,partition_key_index,partition_value) " +
+            "SELECT $manyRowsFileId, $tableId, i - 1, 'v' " +
+            "FROM generate_series(1, $excessRows) AS gs(i)",
+    )
+
+    // 2. One partition_id and one data_file_id with 2,000 duplicate rows on key 0
+    metadata(
+        "INSERT INTO ducklake_partition_column(partition_id,table_id,partition_key_index,column_id,transform) " +
+            "SELECT $dupSpecId, $tableId, 0, $regionColId, 'identity' " +
+            "FROM generate_series(1, 2000) AS gs(i)",
+    )
+    metadata(
+        "INSERT INTO ducklake_file_partition_value(data_file_id,table_id,partition_key_index,partition_value) " +
+            "SELECT $dupFileId, $tableId, 0, 'dup' " +
+            "FROM generate_series(1, 2000) AS gs(i)",
+    )
+
+    // 3. Cumulative text budget exceeded with valid per-cell lengths (<= 16384 chars each, 1025 rows <= 16384)
+    val maxCellValue = "a".repeat(Spec11ReadMetadataQueries.MAX_TEXT)
+    val validPaddedBucketTransform = " ".repeat(Spec11ReadMetadataQueries.MAX_TEXT - 14) + "bucket(8)"
+    metadata(
+        "INSERT INTO ducklake_partition_column(partition_id,table_id,partition_key_index,column_id,transform) " +
+            "SELECT $wideTextSpecId, $tableId, i - 1, $regionColId, '$validPaddedBucketTransform' " +
+            "FROM generate_series(1, 1025) AS gs(i)",
+    )
+    metadata(
+        "INSERT INTO ducklake_file_partition_value(data_file_id,table_id,partition_key_index,partition_value) " +
+            "SELECT $wideTextFileId, $tableId, i - 1, '$maxCellValue' " +
+            "FROM generate_series(1, 1025) AS gs(i)",
+    )
+    // Exact 16 MiB cumulative text boundary (1024 * 16384 == 16_777_216) plus a NULL row succeeds.
+    metadata(
+        "INSERT INTO ducklake_file_partition_value(data_file_id,table_id,partition_key_index,partition_value) " +
+            "SELECT $exactTextFileId, $tableId, i - 1, '$maxCellValue' " +
+            "FROM generate_series(1, 1024) AS gs(i)",
+    )
+    metadata(
+        "INSERT INTO ducklake_file_partition_value(data_file_id,table_id,partition_key_index,partition_value) " +
+            "VALUES ($exactTextFileId, $tableId, 1024, NULL)",
+    )
+
+    reader().use { c ->
+        val trace = PartitionSqlTrace.attach(c)
+        runInView(c, spec11) {
+            // Single ID with MAX_NONPAGED_ROWS + 1 rows refuses explicitly with bounded SQL pages.
+            trace.clear()
+            assertThatThrownBy { c.getPartitionSpecsByIds(tableId, listOf(manyRowsSpecId)) }
+                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("row budget")
+            assertByIdStatementsWithoutActiveSnapshotScan(trace.snapshot())
+            assertThat(c.getPartitionFieldsByIdsPage(tableId, listOf(manyRowsSpecId), null, 5)).hasSize(5)
+
+            trace.clear()
+            assertThatThrownBy { c.getFilePartitionValuesByFileIds(tableId, listOf(manyRowsFileId)) }
+                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("row budget")
+            assertByIdStatementsWithoutActiveSnapshotScan(trace.snapshot())
+            assertThat(c.getFilePartitionValuesByFileIdsPage(tableId, listOf(manyRowsFileId), null, 5)).hasSize(5)
+
+            // Single ID with 2,000 duplicate rows fails on the very first SQL slice.
+            trace.clear()
+            assertThatThrownBy { c.getPartitionSpecsByIds(tableId, listOf(dupSpecId)) }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                .hasMessageContaining("Duplicate")
+            val dupSpecQueries = trace.snapshot().filter { it.lowercase(Locale.ENGLISH).contains("ducklake_partition_info") && !it.lowercase(Locale.ENGLISH).contains("information_schema") }
+            assertThat(dupSpecQueries).hasSize(1)
+            assertByIdStatementsWithoutActiveSnapshotScan(trace.snapshot())
+
+            trace.clear()
+            assertThatThrownBy { c.getFilePartitionValuesByFileIds(tableId, listOf(dupFileId)) }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                .hasMessageContaining("Duplicate")
+            val dupFileQueries = trace.snapshot().filter { it.lowercase(Locale.ENGLISH).contains("ducklake_file_partition_value") && !it.lowercase(Locale.ENGLISH).contains("information_schema") }
+            assertThat(dupFileQueries).hasSize(1)
+            assertByIdStatementsWithoutActiveSnapshotScan(trace.snapshot())
+
+            // Single ID exceeding 16 MiB cumulative text budget with valid per-cell lengths refuses explicitly.
+            trace.clear()
+            assertThatThrownBy { c.getPartitionSpecsByIds(tableId, listOf(wideTextSpecId)) }
+                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("cumulative text budget")
+            assertByIdStatementsWithoutActiveSnapshotScan(trace.snapshot())
+
+            trace.clear()
+            assertThatThrownBy { c.getFilePartitionValuesByFileIds(tableId, listOf(wideTextFileId)) }
+                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("cumulative text budget")
+            assertByIdStatementsWithoutActiveSnapshotScan(trace.snapshot())
+
+            // Exact 16 MiB cumulative text boundary + NULL succeeds cleanly.
+            val exactValues = c.getFilePartitionValuesByFileIds(tableId, listOf(exactTextFileId))
+                .getValue(exactTextFileId)
+            assertThat(exactValues).hasSize(1025)
+            assertThat(exactValues.first().partitionValue).hasSize(Spec11ReadMetadataQueries.MAX_TEXT)
+            assertThat(exactValues.last().partitionValue).isNull()
+        }
     }
 }
 

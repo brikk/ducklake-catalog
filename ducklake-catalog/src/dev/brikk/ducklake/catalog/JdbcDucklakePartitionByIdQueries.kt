@@ -23,7 +23,7 @@ import org.jooq.Record
 import org.jooq.impl.DSL
 
 /**
- * SQL-bounded keyset pages for partition specs (by `partition_id`) and file partition values (by
+ * SQL-bounded keyset queries for partition specs (by `partition_id`) and file partition values (by
  * `data_file_id`) without an active-at snapshot filter so retired specs and retired/deleted data
  * files remain resolvable for CDC. Shared by legacy 1.0/0.4 [JdbcDucklakeCatalog] reads and
  * final-1.1 [Spec11PlanningMetadata] reads; callers validate format admission, session ownership
@@ -33,6 +33,47 @@ internal class JdbcDucklakePartitionByIdQueries(
     private val ctx: DSLContext,
     private val metadata: MetadataQuery,
 ) {
+    private data class RawPartitionFieldRow(
+        val cursor: DucklakePartitionFieldCursor,
+        val tableId: Long,
+        val columnId: Long,
+        val rawTransform: String,
+    )
+
+    fun partitionSpecsByIds(
+        tableId: Long,
+        partitionIds: Collection<Long>,
+        maxRows: Int = MAX_NONPAGED_ROWS,
+        maxTextChars: Int = MAX_NONPAGED_TEXT,
+    ): List<DucklakePartitionSpec> {
+        val fieldsByPartition: MutableMap<Long, MutableList<DucklakePartitionField>> = linkedMapOf()
+        val tableIdByPartition: MutableMap<Long, Long> = mutableMapOf()
+        drainBoundedBatches<RawPartitionFieldRow, DucklakePartitionFieldCursor>(
+            ids = partitionIds,
+            maxRows = maxRows,
+            maxTextChars = maxTextChars,
+            rowBudgetMessage = "Partition-spec lookup exceeds the $maxRows row budget; use getPartitionFieldsByIdsPage",
+            fetchSlice = { batch, after, limit, sqlCellCap ->
+                fetchPartitionFieldSlice(tableId, batch, after, limit, sqlCellCap)
+            },
+            cursorOf = { it.cursor },
+            textOf = { it.rawTransform },
+            consume = { row ->
+                val parsed = DucklakePartitionTransform.parseCatalogTransform(row.rawTransform)
+                val arity = if (parsed.arity.isPresent) parsed.arity.asInt else null
+                val partitionId = row.cursor.partitionId
+                tableIdByPartition[partitionId] = row.tableId
+                fieldsByPartition.getOrPut(partitionId) { mutableListOf() }
+                    .add(DucklakePartitionField(row.cursor.partitionKeyIndex, row.columnId, parsed.transform, arity))
+            },
+        )
+        val specs: MutableList<DucklakePartitionSpec> = mutableListOf()
+        for ((partitionId, fields) in fieldsByPartition) {
+            specs.add(DucklakePartitionSpec(partitionId, tableIdByPartition.getValue(partitionId), fields))
+        }
+        return specs
+    }
+
     fun partitionFieldsByIdsPage(
         tableId: Long,
         partitionIds: Collection<Long>,
@@ -42,9 +83,114 @@ internal class JdbcDucklakePartitionByIdQueries(
         val ids = partitionIds.distinct().sorted()
         if (ids.isEmpty()) return emptyList()
         val textMaximum = textLimit(limit)
+        val fetched = fetchPartitionFieldSlice(tableId, ids, after, limit, textMaximum)
+        if (fetched.any { it.rawTransform.length > textMaximum }) {
+            throw DucklakeInvalidOperationException("Metadata page text exceeds the per-cell text budget")
+        }
+        return fetched.take(limit).map { row ->
+            val parsed = DucklakePartitionTransform.parseCatalogTransform(row.rawTransform)
+            val arity = if (parsed.arity.isPresent) parsed.arity.asInt else null
+            DucklakePartitionFieldPageEntry(
+                row.cursor,
+                row.tableId,
+                DucklakePartitionField(row.cursor.partitionKeyIndex, row.columnId, parsed.transform, arity),
+            )
+        }
+    }
+
+    fun filePartitionValuesByFileIds(
+        tableId: Long,
+        dataFileIds: Collection<Long>,
+        maxRows: Int = MAX_NONPAGED_ROWS,
+        maxTextChars: Int = MAX_NONPAGED_TEXT,
+    ): Map<Long, List<DucklakeFilePartitionValue>> {
+        val result: MutableMap<Long, MutableList<DucklakeFilePartitionValue>> = linkedMapOf()
+        drainBoundedBatches<DucklakeFilePartitionValue, DucklakeFilePartitionCursor>(
+            ids = dataFileIds,
+            maxRows = maxRows,
+            maxTextChars = maxTextChars,
+            rowBudgetMessage = "File-partition-value lookup exceeds the $maxRows row budget; " +
+                "use getFilePartitionValuesByFileIdsPage",
+            fetchSlice = { batch, after, limit, sqlCellCap ->
+                fetchFilePartitionValueSlice(tableId, batch, after, limit, sqlCellCap)
+            },
+            cursorOf = { DucklakeFilePartitionCursor(it.dataFileId, it.partitionKeyIndex) },
+            textOf = { it.partitionValue },
+            consume = { entry ->
+                result.getOrPut(entry.dataFileId) { mutableListOf() }.add(entry)
+            },
+        )
+        return result
+    }
+
+    private fun <T, C> drainBoundedBatches(
+        ids: Collection<Long>,
+        maxRows: Int,
+        maxTextChars: Int,
+        rowBudgetMessage: String,
+        fetchSlice: (batch: List<Long>, after: C?, limit: Int, sqlCellCap: Int) -> List<T>,
+        cursorOf: (T) -> C,
+        textOf: (T) -> String?,
+        consume: (T) -> Unit,
+    ) {
+        val sortedIds = ids.distinct().sorted()
+        if (sortedIds.isEmpty()) return
+        var totalRows = 0
+        var totalTextChars = 0L
+        for (batch in sortedIds.chunked(ID_LOOKUP_BATCH_SIZE)) {
+            var after: C? = null
+            var hasMore = true
+            while (hasMore) {
+                val remainingRows = maxRows - totalRows
+                val pageLimit = minOf(NONPAGED_SQL_PAGE_SIZE, remainingRows)
+                val remainingText = (maxTextChars.toLong() - totalTextChars).coerceAtLeast(0L)
+                val sqlCellCap = minOf(Spec11ReadMetadataQueries.MAX_TEXT.toLong(), remainingText).toInt()
+                val fetched = fetchSlice(batch, after, pageLimit, sqlCellCap)
+                if (fetched.isEmpty()) {
+                    hasMore = false
+                } else {
+                    if (remainingRows == 0 || fetched.size > remainingRows) {
+                        throw DucklakeInvalidOperationException(rowBudgetMessage)
+                    }
+                    hasMore = fetched.size > pageLimit
+                    val page = if (hasMore) fetched.subList(0, pageLimit) else fetched
+                    page.forEach { item ->
+                        totalTextChars = chargeTextBudget(textOf(item), totalTextChars, maxTextChars)
+                        consume(item)
+                    }
+                    totalRows += page.size
+                    if (hasMore) after = cursorOf(page.last())
+                }
+            }
+        }
+    }
+
+    fun filePartitionValuesByFileIdsPage(
+        tableId: Long,
+        dataFileIds: Collection<Long>,
+        after: DucklakeFilePartitionCursor?,
+        limit: Int,
+    ): List<DucklakeFilePartitionValue> {
+        val ids = dataFileIds.distinct().sorted()
+        if (ids.isEmpty()) return emptyList()
+        val textMaximum = textLimit(limit)
+        val fetched = fetchFilePartitionValueSlice(tableId, ids, after, limit, textMaximum)
+        if (fetched.any { (it.partitionValue?.length ?: 0) > textMaximum }) {
+            throw DucklakeInvalidOperationException("Metadata page text exceeds the per-cell text budget")
+        }
+        return fetched.take(limit)
+    }
+
+    private fun fetchPartitionFieldSlice(
+        tableId: Long,
+        ids: List<Long>,
+        after: DucklakePartitionFieldCursor?,
+        limit: Int,
+        sqlCellCap: Int,
+    ): List<RawPartitionFieldRow> {
         val p = DUCKLAKE_PARTITION_INFO.`as`("p")
         val f = DUCKLAKE_PARTITION_COLUMN.`as`("f")
-        val transform = DSL.substring(f.TRANSFORM, 1, textMaximum + 1).`as`("partition_transform")
+        val transform = DSL.substring(f.TRANSFORM, 1, sqlCellCap + 1).`as`("partition_transform")
         val seek = after?.let {
             p.PARTITION_ID.gt(it.partitionId)
                 .or(p.PARTITION_ID.eq(it.partitionId).and(f.PARTITION_KEY_INDEX.gt(it.partitionKeyIndex.toLong())))
@@ -61,42 +207,31 @@ internal class JdbcDucklakePartitionByIdQueries(
             .and(seek)
             .orderBy(p.PARTITION_ID, f.PARTITION_KEY_INDEX)
             .limit(limit + 1)
-        val entries = metadata.fetch(ctx, query) { r ->
-            val rawTransform = r.get(transform)
-            if (rawTransform != null && rawTransform.length > textMaximum) {
-                throw DucklakeInvalidOperationException("Metadata page text exceeds the per-cell text budget")
-            }
+        val rows = metadata.fetch(ctx, query) { r ->
             val partitionId = id(r, p.PARTITION_ID)
             val rowTableId = id(r, p.TABLE_ID)
             if (rowTableId != tableId) corrupt("Partition field table_id disagrees with requested scope")
             val keyIndex = index(id(r, f.PARTITION_KEY_INDEX))
             val columnId = id(r, f.COLUMN_ID)
-            val parsed = DucklakePartitionTransform.parseCatalogTransform(rawTransform ?: corrupt("NULL required transform"))
-            val arity = if (parsed.arity.isPresent) parsed.arity.asInt else null
-            DucklakePartitionFieldPageEntry(
-                DucklakePartitionFieldCursor(partitionId, keyIndex),
-                rowTableId,
-                DucklakePartitionField(keyIndex, columnId, parsed.transform, arity),
-            )
+            val rawTransform = r.get(transform) ?: corrupt("NULL required transform")
+            RawPartitionFieldRow(DucklakePartitionFieldCursor(partitionId, keyIndex), rowTableId, columnId, rawTransform)
         }
-        if (entries.zipWithNext().any { (left, right) -> left.cursor == right.cursor }) {
+        if (rows.zipWithNext().any { (left, right) -> left.cursor == right.cursor }) {
             corrupt("Duplicate partition-field page cursor")
         }
-        return entries.take(limit)
+        return rows
     }
 
-    fun filePartitionValuesByFileIdsPage(
+    private fun fetchFilePartitionValueSlice(
         tableId: Long,
-        dataFileIds: Collection<Long>,
+        ids: List<Long>,
         after: DucklakeFilePartitionCursor?,
         limit: Int,
+        sqlCellCap: Int,
     ): List<DucklakeFilePartitionValue> {
-        val ids = dataFileIds.distinct().sorted()
-        if (ids.isEmpty()) return emptyList()
-        val textMaximum = textLimit(limit)
         val p = DUCKLAKE_FILE_PARTITION_VALUE.`as`("p")
         val f = DUCKLAKE_DATA_FILE.`as`("f")
-        val value = DSL.substring(p.PARTITION_VALUE, 1, textMaximum + 1).`as`("partition_value")
+        val value = DSL.substring(p.PARTITION_VALUE, 1, sqlCellCap + 1).`as`("partition_value")
         val seek = after?.let {
             p.DATA_FILE_ID.gt(it.dataFileId)
                 .or(p.DATA_FILE_ID.eq(it.dataFileId).and(p.PARTITION_KEY_INDEX.gt(it.partitionKeyIndex.toLong())))
@@ -114,14 +249,10 @@ internal class JdbcDucklakePartitionByIdQueries(
             .orderBy(p.DATA_FILE_ID, p.PARTITION_KEY_INDEX)
             .limit(limit + 1)
         val entries = metadata.fetch(ctx, query) { r ->
-            val rawValue = r.get(value)
-            if (rawValue != null && rawValue.length > textMaximum) {
-                throw DucklakeInvalidOperationException("Metadata page text exceeds the per-cell text budget")
-            }
             val dataFileId = id(r, p.DATA_FILE_ID)
             val partitionId = id(r, f.PARTITION_ID)
             val keyIndex = index(id(r, p.PARTITION_KEY_INDEX))
-            DucklakeFilePartitionValue(dataFileId, keyIndex, rawValue, partitionId)
+            DucklakeFilePartitionValue(dataFileId, keyIndex, r.get(value), partitionId)
         }
         if (entries.zipWithNext().any { (left, right) ->
                 left.dataFileId == right.dataFileId && left.partitionKeyIndex == right.partitionKeyIndex
@@ -129,7 +260,21 @@ internal class JdbcDucklakePartitionByIdQueries(
         ) {
             corrupt("Duplicate file-partition-value page cursor")
         }
-        return entries.take(limit)
+        return entries
+    }
+
+    private fun chargeTextBudget(value: String?, currentChars: Long, maxTextChars: Int): Long {
+        if (value == null) return currentChars
+        if (value.length > Spec11ReadMetadataQueries.MAX_TEXT) {
+            throw DucklakeInvalidOperationException("Partition metadata text exceeds the per-cell text budget")
+        }
+        val updated = currentChars + value.length
+        if (updated > maxTextChars) {
+            throw DucklakeInvalidOperationException(
+                "Partition metadata text exceeds the $maxTextChars character cumulative text budget",
+            )
+        }
+        return updated
     }
 
     private fun textLimit(limit: Int): Int =
@@ -149,6 +294,10 @@ internal class JdbcDucklakePartitionByIdQueries(
     companion object {
         const val MAX_PAGE_SIZE = 1024
         const val MAX_ID_BATCH_SIZE = 1024
+        const val ID_LOOKUP_BATCH_SIZE = 512
+        const val NONPAGED_SQL_PAGE_SIZE = 512
+        const val MAX_NONPAGED_ROWS = 16_384
+        const val MAX_NONPAGED_TEXT = 16_777_216
         private const val MAX_PAGE_TEXT = 16_777_216
 
         fun requirePartitionFieldPageArgs(

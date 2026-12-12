@@ -1061,7 +1061,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         readSessionControl.get()?.checkActive()
         val ctx = guardInitialized { dsl }
         if (reads.readsSpec11Catalog(ctx)) reads.requirePlanningLayout(ctx)
-        return layout.getPartitionSpecsByIds(ctx, tableId, partitionIds)
+        return JdbcDucklakePartitionByIdQueries(ctx, metadata).partitionSpecsByIds(tableId, partitionIds)
     }
 
     /**
@@ -1102,7 +1102,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         readSessionControl.get()?.checkActive()
         val ctx = guardInitialized { dsl }
         if (reads.readsSpec11Catalog(ctx)) reads.requirePlanningLayout(ctx)
-        return layout.getFilePartitionValuesByFileIds(ctx, tableId, dataFileIds)
+        return JdbcDucklakePartitionByIdQueries(ctx, metadata).filePartitionValuesByFileIds(tableId, dataFileIds)
     }
 
     /**

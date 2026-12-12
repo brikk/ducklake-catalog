@@ -425,7 +425,8 @@ interface DucklakeCatalog : AutoCloseable {
      * (active and retired specs are both returned; no `begin_snapshot`/`end_snapshot` active-at
      * filter). Missing IDs and IDs belonging to other tables are omitted. Returned specs are
      * ordered ascending by `partitionId`, with each spec's fields ordered ascending by
-     * `partitionKeyIndex`.
+     * `partitionKeyIndex`. Bounded by SQL page limits plus cumulative row and text budgets; refuses
+     * explicitly with [DucklakeInvalidOperationException] if exceeded.
      */
     fun getPartitionSpecsByIds(tableId: Long, partitionIds: Collection<Long>): List<DucklakePartitionSpec> =
         throw UnsupportedOperationException("getPartitionSpecsByIds is not implemented")
@@ -478,7 +479,9 @@ interface DucklakeCatalog : AutoCloseable {
      * active-at filter). Each returned [DucklakeFilePartitionValue] carries its backing file's
      * [DucklakeFilePartitionValue.partitionId] (spec identity) so callers can resolve
      * `partitionKeyIndex` against the exact spec under which the file was written. Missing IDs,
-     * unpartitioned files, and IDs belonging to other tables are omitted.
+     * unpartitioned files, and IDs belonging to other tables are omitted. Bounded by SQL page
+     * limits plus cumulative row and text budgets; refuses explicitly with
+     * [DucklakeInvalidOperationException] if exceeded.
      */
     fun getFilePartitionValuesByFileIds(
         tableId: Long,
