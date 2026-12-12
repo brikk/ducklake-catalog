@@ -17,9 +17,11 @@ import dev.brikk.ducklake.catalog.SnapshotRange.overlapping
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_COLUMN
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SCHEMA
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_TABLE
+import org.jooq.Condition
 import org.jooq.DSLContext
 import org.jooq.Field
 import org.jooq.Record
+import org.jooq.SQLDialect
 import org.jooq.impl.DSL
 import java.util.UUID
 
@@ -95,7 +97,7 @@ internal class JdbcDucklakeVersionHistoryQueries(private val ctx: DSLContext) {
         val seek = afterBeginSnapshot?.let { s.BEGIN_SNAPSHOT.gt(it) } ?: DSL.trueCondition()
         val rows = ctx.select(boundedFields(selected, textMaximum))
             .from(s)
-            .where(s.SCHEMA_UUID.eq(schemaUuid))
+            .where(schemaUuidEquals(s.SCHEMA_UUID, schemaUuid))
             .and(overlapping(s.BEGIN_SNAPSHOT, s.END_SNAPSHOT, fromSnapshot, toSnapshot))
             .and(seek)
             .orderBy(s.BEGIN_SNAPSHOT)
@@ -124,8 +126,21 @@ internal class JdbcDucklakeVersionHistoryQueries(private val ctx: DSLContext) {
             .fetch(s.SCHEMA_UUID)
         if (uuids.isEmpty()) return null
         if (uuids.any { it == null }) corrupt("NULL required schema_uuid")
-        if (uuids.size > 1) corrupt("Ambiguous schema_uuid for schema_id $schemaId")
-        return uuids.single()
+        val distinct = uuids.distinct()
+        if (distinct.size > 1) corrupt("Ambiguous schema_uuid for schema_id $schemaId")
+        return distinct.single()
+    }
+
+    private fun schemaUuidEquals(field: Field<UUID>, schemaUuid: UUID): Condition {
+        if (ctx.dialect().family() != SQLDialect.MYSQL) return field.eq(schemaUuid)
+        // MySQL stores schema_uuid as TEXT, which may use a case-sensitive collation (e.g. utf8mb4_bin)
+        // with uppercase or mixed-case hex; fold ASCII hex A-F only and compare exact canonical bytes.
+        var folded: Field<String> = field.coerce(String::class.java)
+        for (hex in 'A'..'F') {
+            folded = DSL.replace(folded, DSL.`val`(hex.toString()), DSL.`val`(hex.lowercaseChar().toString()))
+        }
+        return Spec11SqlBackend.bytes(ctx, folded)
+            .eq(Spec11SqlBackend.bytes(ctx, DSL.`val`(schemaUuid.toString())))
     }
 
     fun columnVersionsPage(

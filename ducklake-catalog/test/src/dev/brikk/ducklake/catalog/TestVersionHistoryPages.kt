@@ -17,6 +17,7 @@ import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
+import java.util.Locale
 import java.util.function.Supplier
 
 internal class TestVersionHistoryPages {
@@ -416,6 +417,56 @@ internal class TestVersionHistoryPages {
                         .isInstanceOf(DucklakeInvalidOperationException::class.java)
                         .hasMessageContaining("text")
                 }
+            }
+        }
+    }
+
+    @Test
+    fun mysqlMixedCaseSchemaUuidUnderBinaryCollationDrainsRenameChainWithLimitOne() {
+        LegacyWriteFixture.MySql().use { f ->
+            f.seed()
+            f.metadata("ALTER TABLE ducklake_schema MODIFY COLUMN schema_uuid TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+            f.reader().use { c ->
+                c.createSchema("s1")
+                val s1Create = c.currentSnapshotId
+                val schema1 = c.getSchema("s1", s1Create)!!
+                c.renameSchema("s1", "s2")
+                val s2Rename = c.currentSnapshotId
+                val schemaId2 = c.getSchema("s2", s2Rename)!!.schemaId
+                c.renameSchema("s2", "s3")
+                val s3Rename = c.currentSnapshotId
+                val schemaId3 = c.getSchema("s3", s3Rename)!!.schemaId
+                c.createSchema("other")
+                val head = c.currentSnapshotId
+
+                val canonical = schema1.schemaUuid.toString().lowercase(Locale.ROOT)
+                val upper = canonical.uppercase(Locale.ROOT)
+                val mixed = canonical.mapIndexed { idx, ch ->
+                    if (idx % 2 == 0) ch.uppercaseChar() else ch
+                }.joinToString("")
+                f.metadata("UPDATE ducklake_schema SET schema_uuid='$upper' WHERE schema_id=${schema1.schemaId}")
+                f.metadata("UPDATE ducklake_schema SET schema_uuid='$mixed' WHERE schema_id=$schemaId2")
+                f.metadata("UPDATE ducklake_schema SET schema_uuid='$canonical' WHERE schema_id=$schemaId3")
+
+                val expected = listOf(
+                    listOf(schema1.schemaId, "s1", s1Create, s2Rename),
+                    listOf(schemaId2, "s2", s2Rename, s3Rename),
+                    listOf(schemaId3, "s3", s3Rename, null),
+                )
+                c.readSession(
+                    Supplier {
+                        for (queryId in listOf(schema1.schemaId, schemaId2, schemaId3)) {
+                            val versions = drain<Long, DucklakeSchema>(
+                                { c.listSchemaVersionsPage(queryId, 0, head, it, 1) },
+                                { it.beginSnapshot },
+                            )
+                            assertThat(
+                                versions.map { listOf(it.schemaId, it.schemaName, it.beginSnapshot, it.endSnapshot) },
+                            ).containsExactlyElementsOf(expected)
+                            assertThat(versions.map { it.schemaUuid }).containsOnly(schema1.schemaUuid)
+                        }
+                    },
+                )
             }
         }
     }

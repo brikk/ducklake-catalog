@@ -17,6 +17,7 @@ import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
+import java.util.Locale
 import java.util.function.Supplier
 
 internal class TestSpec11VersionHistoryPages {
@@ -643,6 +644,79 @@ internal class TestSpec11VersionHistoryPages {
                     },
                 )
                 assertThat(afterSession.map { it.tableName }).containsExactly("a", "b", "c")
+            }
+        }
+    }
+
+    @Test
+    fun mysqlMixedCaseSchemaUuidUnderBinaryCollationDrainsRenameChainWithLimitOne() {
+        ReadAcceptanceFixture.MySql().use { f ->
+            f.native("CREATE SCHEMA lake.s1")
+            val s1Create = f.reader().use { c -> c.readSession(Supplier { c.currentSnapshotId }) }
+            val s1 = f.reader().use { c -> c.readSession(Supplier { c.getSchema("s1", s1Create)!! }) }
+            f.native("CREATE SCHEMA lake.other")
+            val otherSnap = f.reader().use { c -> c.readSession(Supplier { c.currentSnapshotId }) }
+
+            f.metadata("ALTER TABLE ducklake_schema MODIFY COLUMN schema_uuid TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+            val s2Rename = otherSnap + 1
+            val s3Rename = otherSnap + 2
+            val s2Id = s1.schemaId + 200
+            val s3Id = s1.schemaId + 201
+            for ((snap, nextCat) in listOf(s2Rename to s2Id + 1, s3Rename to s3Id + 1)) {
+                f.metadata(
+                    "INSERT INTO ducklake_snapshot(snapshot_id,snapshot_time,schema_version,next_catalog_id,next_file_id) " +
+                        "SELECT $snap,snapshot_time,schema_version+${snap - otherSnap},$nextCat,next_file_id " +
+                        "FROM ducklake_snapshot WHERE snapshot_id=$otherSnap",
+                )
+            }
+            val canonical = s1.schemaUuid.toString().lowercase(Locale.ROOT)
+            val upper = canonical.uppercase(Locale.ROOT)
+            val mixed = canonical.mapIndexed { idx, ch ->
+                if (idx % 2 == 0) ch.uppercaseChar() else ch
+            }.joinToString("")
+            f.metadata("UPDATE ducklake_schema SET schema_uuid='$upper',end_snapshot=$s2Rename WHERE schema_id=${s1.schemaId}")
+            f.metadata(
+                "INSERT INTO ducklake_schema(schema_id,schema_uuid,begin_snapshot,end_snapshot,schema_name,path,path_is_relative,parent_schema_id) " +
+                    "SELECT $s2Id,'$mixed',$s2Rename,$s3Rename,'s2',path,path_is_relative,parent_schema_id " +
+                    "FROM ducklake_schema WHERE schema_id=${s1.schemaId}",
+            )
+            f.metadata(
+                "INSERT INTO ducklake_schema(schema_id,schema_uuid,begin_snapshot,end_snapshot,schema_name,path,path_is_relative,parent_schema_id) " +
+                    "SELECT $s3Id,'$canonical',$s3Rename,NULL,'s3',path,path_is_relative,parent_schema_id " +
+                    "FROM ducklake_schema WHERE schema_id=${s1.schemaId}",
+            )
+
+            // Confirm binary collation is actually active on schema_uuid (plain lowercase match sees only 1 of 3 rows).
+            assertThat(f.metadataRows("SELECT schema_id FROM ducklake_schema WHERE schema_uuid='$canonical'"))
+                .containsExactly(listOf(s3Id.toString()))
+
+            val expected = listOf(
+                listOf(s1.schemaId, "s1", s1Create, s2Rename),
+                listOf(s2Id, "s2", s2Rename, s3Rename),
+                listOf(s3Id, "s3", s3Rename, null),
+            )
+            f.reader().use { c ->
+                c.readSession(
+                    Supplier {
+                        val head = c.currentSnapshotId
+                        val planning = c.readPlanningMetadata()
+                        for (queryId in listOf(s1.schemaId, s2Id, s3Id)) {
+                            val viaPlanning = drain<Long, DucklakeSchema>(
+                                { planning.listSchemaVersionsPage(queryId, 0, head, it, 1) },
+                                { it.beginSnapshot },
+                            )
+                            val viaCatalog = drain<Long, DucklakeSchema>(
+                                { c.listSchemaVersionsPage(queryId, 0, head, it, 1) },
+                                { it.beginSnapshot },
+                            )
+                            assertThat(viaCatalog).containsExactlyElementsOf(viaPlanning)
+                            assertThat(
+                                viaPlanning.map { listOf(it.schemaId, it.schemaName, it.beginSnapshot, it.endSnapshot) },
+                            ).containsExactlyElementsOf(expected)
+                            assertThat(viaPlanning.map { it.schemaUuid }).containsOnly(s1.schemaUuid)
+                        }
+                    },
+                )
             }
         }
     }
