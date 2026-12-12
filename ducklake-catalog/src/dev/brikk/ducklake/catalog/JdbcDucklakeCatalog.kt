@@ -1556,6 +1556,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         columnAliases: List<String>,
         tags: Map<String, String?>,
     ) {
+        JdbcDucklakeViewChanges.validateViewTags(tags)
         val definition = ViewDefinition(sql, dialect, columnAliases)
         executeWriteTransaction("create view $schemaName.$viewName") { tx ->
             JdbcDucklakeViewChanges(tx, metadata).createView(schemaName, viewName, definition, tags)
@@ -1590,9 +1591,45 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         columnAliases: List<String>,
         tags: Map<String, String?>,
     ) {
+        JdbcDucklakeViewChanges.validateViewTags(tags)
         val definition = ViewDefinition(sql, dialect, columnAliases)
         executeWriteTransaction("alter view $schemaName.$viewName") { tx ->
             JdbcDucklakeViewChanges(tx, metadata).replaceViewMetadata(schemaName, viewName, definition, tags)
+        }
+    }
+
+    override fun replaceViewMetadata(
+        schemaName: String,
+        viewName: String,
+        sql: String,
+        dialect: String,
+        columnAliases: List<String>,
+        tags: Map<String, String?>,
+        precondition: ViewMetadataPrecondition,
+    ) {
+        JdbcDucklakeViewChanges.validateViewTags(tags)
+        val definition = ViewDefinition(sql, dialect, columnAliases)
+        executeWriteTransaction("alter view $schemaName.$viewName") { tx ->
+            JdbcDucklakeViewChanges(tx, metadata)
+                .replaceViewMetadata(schemaName, viewName, definition, tags, precondition)
+        }
+    }
+
+    override fun setViewTag(
+        schemaName: String,
+        viewName: String,
+        tagKey: String,
+        tagValue: String?,
+        precondition: ViewMetadataPrecondition,
+    ) {
+        require(tagKey.isNotEmpty()) { "View tag key must not be empty" }
+        JdbcDucklakeViewChanges.encodeStrictUtf8("key", tagKey)
+        if (tagValue != null) {
+            JdbcDucklakeViewChanges.encodeStrictUtf8("value", tagValue)
+        }
+        executeWriteTransaction("alter view $schemaName.$viewName") { tx ->
+            JdbcDucklakeViewChanges(tx, metadata)
+                .setViewTag(schemaName, viewName, tagKey, tagValue, precondition)
         }
     }
 
@@ -2766,6 +2803,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     companion object {
         private val log: System.Logger = System.getLogger(JdbcDucklakeCatalog::class.java.name)
         private const val CONFLICT_CHANGE_SUMMARY_LIMIT = 10
+        internal const val CONFLICT_CHANGE_PAGE_SIZE = 64
         private const val LEAK_DETECTION_THRESHOLD_MS: Long = 120_000
 
         /** First statement of a PostgreSQL read session's transaction (pgjdbc opens it implicitly). */
@@ -2795,21 +2833,69 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         private fun referencedDataFileIds(fragments: List<DucklakeDeleteFragment>): Set<Long> =
             fragments.mapTo(HashSet()) { it.dataFileId }
 
-        private fun runConflictMatrix(
+        /**
+         * Reads `ducklake_snapshot_changes` in `(fromSnapshotExclusive, toSnapshotInclusive]` in
+         * SQL-bounded keyset pages (`ORDER BY snapshot_id LIMIT pageSize`). Stops early when
+         * [onPage] returns `false`. Avoids unbounded coordinator memory and avoids collation-
+         * sensitive SQL string prefilters on `changes_made`.
+         */
+        internal fun forEachSnapshotChangePage(
+            ctx: DSLContext,
+            fromSnapshotExclusive: Long,
+            toSnapshotInclusive: Long,
+            pageSize: Int = CONFLICT_CHANGE_PAGE_SIZE,
+            onPage: (List<String>) -> Boolean,
+        ) {
+            require(pageSize > 0) { "pageSize must be positive: $pageSize" }
+            val snapchg = DUCKLAKE_SNAPSHOT_CHANGES.`as`("snapchg")
+            var afterSnapshotId = fromSnapshotExclusive
+            while (afterSnapshotId < toSnapshotInclusive) {
+                val page = ctx.select(snapchg.SNAPSHOT_ID, snapchg.CHANGES_MADE)
+                    .from(snapchg)
+                    .where(snapchg.SNAPSHOT_ID.gt(afterSnapshotId))
+                    .and(snapchg.SNAPSHOT_ID.le(toSnapshotInclusive))
+                    .orderBy(snapchg.SNAPSHOT_ID)
+                    .limit(pageSize)
+                    .fetch()
+                if (page.isEmpty()) {
+                    return
+                }
+                val keepGoing = onPage(page.mapNotNull { it.get(snapchg.CHANGES_MADE) })
+                if (!keepGoing || page.size < pageSize) {
+                    return
+                }
+                afterSnapshotId = nextSnapshotChangeCursor(afterSnapshotId, page.last().get(snapchg.SNAPSHOT_ID))
+            }
+        }
+
+        private fun nextSnapshotChangeCursor(afterSnapshotId: Long, lastSnapshotId: Long?): Long {
+            if (lastSnapshotId == null || lastSnapshotId <= afterSnapshotId) {
+                throw DucklakeCatalogCorruptionException(
+                    "Invalid snapshot_id cursor in ducklake_snapshot_changes: $lastSnapshotId",
+                )
+            }
+            return lastSnapshotId
+        }
+
+        internal fun runConflictMatrix(
             ctx: DSLContext,
             myChanges: List<WriteChange>,
             fromSnapshotExclusive: Long,
             toSnapshotInclusive: Long,
+            pageSize: Int = CONFLICT_CHANGE_PAGE_SIZE,
         ) {
-            val snapchg = DUCKLAKE_SNAPSHOT_CHANGES.`as`("snapchg")
-            val rows: List<String> = ctx.select(snapchg.CHANGES_MADE)
-                .from(snapchg)
-                .where(snapchg.SNAPSHOT_ID.gt(fromSnapshotExclusive))
-                .and(snapchg.SNAPSHOT_ID.le(toSnapshotInclusive))
-                .orderBy(snapchg.SNAPSHOT_ID)
-                .fetch(snapchg.CHANGES_MADE)
-            val other = InterveningChanges.parseAll(rows)
-            ConflictMatrix.check(myChanges, other)
+            val myDeletedTableIds = myChanges
+                .filterIsInstance<WriteChange.DeletedFromTable>()
+                .mapTo(HashSet()) { it.tableId }
+            val contendedDeleteTables = HashSet<Long>()
+            forEachSnapshotChangePage(ctx, fromSnapshotExclusive, toSnapshotInclusive, pageSize) { pageRows ->
+                val pageOther = InterveningChanges.parseAll(pageRows)
+                ConflictMatrix.check(myChanges, pageOther)
+                if (myDeletedTableIds.isNotEmpty()) {
+                    contendedDeleteTables.addAll(myDeletedTableIds.filter { it in pageOther.tablesDeletedFrom })
+                }
+                true
+            }
 
             // Finer-grained delete-vs-delete file-overlap check. Two transactions
             // that each write a delete file for the SAME data_file_id silently lose
@@ -2818,13 +2904,17 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             // at ducklake_transaction.cpp:1259-1283 by intersecting MY new
             // delete-file data_file_ids with the set returned by
             // GetFilesDeletedOrDroppedAfterSnapshot.
-            checkDeleteFileOverlap(ctx, myChanges, other, fromSnapshotExclusive, toSnapshotInclusive)
+            if (contendedDeleteTables.isNotEmpty()) {
+                checkDeleteFileOverlap(
+                    ctx, myChanges, contendedDeleteTables, fromSnapshotExclusive, toSnapshotInclusive,
+                )
+            }
         }
 
         private fun checkDeleteFileOverlap(
             ctx: DSLContext,
             myChanges: List<WriteChange>,
-            other: InterveningChanges,
+            contendedDeleteTables: Set<Long>,
             fromSnapshotExclusive: Long,
             toSnapshotInclusive: Long,
         ) {
@@ -2832,7 +2922,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             // Outside that overlap, no contention is possible.
             val myFileIds: MutableSet<Long> = mutableSetOf()
             for (c in myChanges) {
-                if (c is WriteChange.DeletedFromTable && other.tablesDeletedFrom.contains(c.tableId)) {
+                if (c is WriteChange.DeletedFromTable && c.tableId in contendedDeleteTables) {
                     myFileIds.addAll(c.referencedDataFileIds)
                 }
             }
