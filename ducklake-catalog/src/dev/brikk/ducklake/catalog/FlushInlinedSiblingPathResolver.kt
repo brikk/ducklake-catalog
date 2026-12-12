@@ -23,6 +23,7 @@ import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.TablePathContext
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.canonicalDir
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.computeRelativeToRoot
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.escapeLike
+import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.hasLeadingParentTraversal
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.hasRowMatching
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.joinNormalized
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.nonCanonicalPathCondition
@@ -197,9 +198,24 @@ internal object FlushInlinedSiblingPathResolver {
                         "${rawPath.take(PREVIEW_LENGTH)} in $tableLabel for unknown table_id $ownerId",
                 )
                 val collides = when {
-                    resolvedOwner.normAbsDir != null -> joinNormalized(resolvedOwner.normAbsDir, rawPath) in normAbsCandidates
+                    resolvedOwner.normAbsDir != null -> {
+                        val resolved = joinNormalized(resolvedOwner.normAbsDir, rawPath)
+                        if (hasLeadingParentTraversal(resolved)) {
+                            invalid(
+                                "flushInlinedDataWithSnapshots: relative parent-traversal path " +
+                                    "${rawPath.take(PREVIEW_LENGTH)} in $tableLabel escapes non-absolute table directory",
+                            )
+                        }
+                        resolved in normAbsCandidates
+                    }
                     resolvedOwner.normRelDir != null -> {
                         val rel = if (resolvedOwner.normRelDir.isEmpty()) normalizePath(rawPath) else joinNormalized(resolvedOwner.normRelDir, rawPath)
+                        if (hasLeadingParentTraversal(rel)) {
+                            invalid(
+                                "flushInlinedDataWithSnapshots: relative parent-traversal path " +
+                                    "${rawPath.take(PREVIEW_LENGTH)} in $tableLabel cannot be resolved without catalog data_path",
+                            )
+                        }
                         rel in normRootRelCandidates
                     }
                     else -> invalid(

@@ -501,10 +501,17 @@ internal object FlushInlinedPathValidator {
             val normalizedQueued = normalizePath(queuedPath)
             val collides = if (isRel == true) {
                 if (normDataRoot != null) {
-                    joinNormalized(normDataRoot, queuedPath) in normAbsCandidates ||
-                        normalizedQueued in normRelCandidates
+                    val resolvedAbs = joinNormalized(normDataRoot, queuedPath)
+                    if (hasLeadingParentTraversal(resolvedAbs)) {
+                        invalid(
+                            "flushInlinedDataWithSnapshots: relative parent-traversal path " +
+                                "${queuedPath.take(PREVIEW_LENGTH)} in ducklake_files_scheduled_for_deletion " +
+                                "escapes non-absolute catalog data_path",
+                        )
+                    }
+                    resolvedAbs in normAbsCandidates || normalizedQueued in normRelCandidates
                 } else {
-                    if (normalizedQueued == ".." || normalizedQueued.startsWith("../")) {
+                    if (hasLeadingParentTraversal(normalizedQueued)) {
                         invalid(
                             "flushInlinedDataWithSnapshots: relative parent-traversal path " +
                                 "${queuedPath.take(PREVIEW_LENGTH)} in ducklake_files_scheduled_for_deletion " +
@@ -514,6 +521,13 @@ internal object FlushInlinedPathValidator {
                     normalizedQueued in normRelCandidates
                 }
             } else {
+                if (hasLeadingParentTraversal(normalizedQueued)) {
+                    invalid(
+                        "flushInlinedDataWithSnapshots: non-absolute parent-traversal path " +
+                            "${queuedPath.take(PREVIEW_LENGTH)} in ducklake_files_scheduled_for_deletion " +
+                            "cannot be resolved safely",
+                    )
+                }
                 normalizedQueued in normAbsCandidates
             }
             if (collides) {
@@ -625,16 +639,20 @@ internal object FlushInlinedPathValidator {
     internal fun joinNormalized(parent: String, child: String): String =
         normalizePath(joinPaths(parent, child))
 
+    internal fun hasLeadingParentTraversal(normalizedPath: String): Boolean =
+        normalizedPath == ".." || normalizedPath.startsWith("../")
+
     internal fun normalizePath(raw: String): String {
         val schemeIdx = raw.indexOf("://")
-        val (prefix, body) = if (schemeIdx > 0) {
-            val slashAfterAuthority = raw.indexOf('/', schemeIdx + 3)
-            if (slashAfterAuthority < 0) return raw.trimEnd('/')
-            raw.substring(0, slashAfterAuthority + 1) to raw.substring(slashAfterAuthority + 1)
-        } else if (raw.startsWith("/")) {
-            "/" to raw.substring(1)
-        } else {
-            "" to raw
+        val (prefix, body) = when {
+            schemeIdx > 0 -> {
+                val slashAfterAuthority = raw.indexOf('/', schemeIdx + 3)
+                if (slashAfterAuthority < 0) return raw.trimEnd('/')
+                raw.substring(0, slashAfterAuthority + 1) to raw.substring(slashAfterAuthority + 1)
+            }
+            raw.startsWith("file:/") -> "file:/" to raw.substring(6)
+            raw.startsWith("/") -> "/" to raw.substring(1)
+            else -> "" to raw
         }
         val segments = ArrayDeque<String>()
         val isAbsolute = prefix.isNotEmpty()
