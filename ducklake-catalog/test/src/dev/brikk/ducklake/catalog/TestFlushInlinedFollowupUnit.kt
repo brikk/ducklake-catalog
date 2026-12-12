@@ -637,4 +637,59 @@ internal class TestFlushInlinedFollowupUnit {
         }.isInstanceOf(DucklakeInvalidOperationException::class.java)
             .hasMessageContaining("recordCount")
     }
+
+    @Test
+    fun relativeScheduledQueueEscapeReenterResolvesAgainstCatalogRootAndAllowsUnrelatedPaths() =
+        database { ctx, reads, _ ->
+            ctx.execute("INSERT INTO ducklake_inlined_data_tables VALUES (1, 'ducklake_inlined_data_1_0', 0)")
+            ctx.execute("CREATE TABLE ducklake_inlined_data_1_0 (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT)")
+            ctx.execute("INSERT INTO ducklake_inlined_data_1_0 VALUES (0, 1, 2)")
+            // Relative queue entries escaping /data/lake and re-entering /data/lake/main/t or /data/external,
+            // plus an unrelated escape to /data/other/main/t/unrelated.parquet.
+            ctx.execute(
+                "INSERT INTO ducklake_files_scheduled_for_deletion VALUES " +
+                    "(500, '../lake/main/t/out.parquet', true), " +
+                    "(501, '../lake/main/t/del.parquet', true), " +
+                    "(502, '../external/ext.parquet', true), " +
+                    "(503, '../other/main/t/unrelated.parquet', true)",
+            )
+            val freshDel = DucklakeDeleteFragment(0L, "fresh-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)
+            fun absFrag(path: String) = DucklakeWriteFragment(
+                path = path, pathIsRelative = false, fileFormat = "parquet", fileSizeBytes = 100L,
+                footerSize = 0L, recordCount = 1L, columnStats = emptyList(), partitionValues = emptyMap(),
+                partitionId = null, nameMap = null,
+            )
+
+            // Escaped-and-reentered relative queue entries collide with both relative and absolute outputs.
+            for (badFile in listOf(
+                FlushedInlinedFile(DucklakeWriteFragment("out.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel),
+                FlushedInlinedFile(absFrag("/data/lake/main/t/out.parquet"), 1L, 1L, 0L, freshDel),
+                FlushedInlinedFile(absFrag("/data/external/ext.parquet"), 1L, 1L, 0L, freshDel),
+                FlushedInlinedFile(
+                    DucklakeWriteFragment("fresh.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L,
+                    DucklakeDeleteFragment(0L, "del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L),
+                ),
+            )) {
+                assertThatThrownBy {
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L, files = listOf(badFile),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    )
+                }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("scheduled for deletion (aliased)")
+            }
+
+            // Valid unrelated path: ../other/main/t/unrelated.parquet resolves to /data/other/..., not /data/lake/...
+            for (validFrag in listOf(
+                DucklakeWriteFragment("unrelated.parquet", 100L, 0L, 1L, emptyList()),
+                absFrag("/data/lake/main/t/unrelated.parquet"),
+            )) {
+                assertThat(
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L, files = listOf(FlushedInlinedFile(validFrag, 1L, 1L, 0L, freshDel)),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    ).inlineTablesToDrain,
+                ).hasSize(1)
+            }
+        }
 }

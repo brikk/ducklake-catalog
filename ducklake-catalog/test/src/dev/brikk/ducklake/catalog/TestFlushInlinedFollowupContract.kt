@@ -509,5 +509,53 @@ internal class TestFlushInlinedFollowupContract {
                     assertThat(f.native("SELECT id FROM lake.t_under_root ORDER BY id")).containsExactly(listOf("20"))
                 }
             }
+
+        @Test
+        fun relativeQueuedEscapeReenterRejectsAtomicallyBeforeMutationAndAllowsUnrelatedPath() =
+            withDir("flush-queue-esc-") { root ->
+                fixture().use { f ->
+                    f.native("CREATE TABLE lake.t_q_esc(id INTEGER); INSERT INTO lake.t_q_esc VALUES (10), (20)")
+                    f.native("DELETE FROM lake.t_q_esc WHERE id = 10")
+                    val snapId = snap(f)
+                    val plan = capture(f, "t_q_esc")
+                    val dataRootName = f.reader().use {
+                        java.nio.file.Path.of(requireNotNull(it.getDataPath())).normalize().fileName.toString()
+                            .replace("'", "''")
+                    }
+                    f.metadata(
+                        "INSERT INTO ducklake_files_scheduled_for_deletion " +
+                            "(data_file_id, path, path_is_relative, schedule_start) VALUES " +
+                            "(910001, '../$dataRootName/main/t_q_esc/out.parquet', true, CURRENT_TIMESTAMP), " +
+                            "(910002, '../$dataRootName/main/t_q_esc/del.parquet', true, CURRENT_TIMESTAMP), " +
+                            "(910003, '../unrelated_lake/main/t_q_esc/unrelated.parquet', true, CURRENT_TIMESTAMP)",
+                    )
+                    val validOut = materialize(f, root, "unrelated", plan)
+                    val validDel = requireNotNull(validOut.deleteFragment)
+                    val absOutPath = plan.tableDir.resolve("out.parquet").toAbsolutePath().toString()
+
+                    f.reader().use { c ->
+                        val queuedBefore = scheduledPaths(c)
+                        for (bad in listOf(
+                            validOut.copy(fragment = validOut.fragment.copy(path = "out.parquet", pathIsRelative = true)),
+                            validOut.copy(fragment = validOut.fragment.copy(path = absOutPath, pathIsRelative = false)),
+                            validOut.copy(deleteFragment = validDel.copy(path = "del.parquet")),
+                        )) {
+                            assertThatThrownBy {
+                                c.flushInlinedDataWithSnapshots(plan.tableId, listOf(bad), emptyList(), snapId)
+                            }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                                .hasMessageContaining("scheduled for deletion (aliased)")
+                        }
+                        assertThat(c.currentSnapshotId).isEqualTo(snapId)
+                        assertThat(c.getDataFiles(plan.tableId, snapId)).isEmpty()
+                        assertThat(c.countInlinedRows(plan.tableId, plan.schemaVersion, snapId)).isEqualTo(1L)
+                        assertThat(scheduledPaths(c)).isEqualTo(queuedBefore)
+
+                        // Valid control: unrelated.parquet does NOT collide with ../unrelated_lake/...
+                        c.flushInlinedDataWithSnapshots(plan.tableId, listOf(validOut), emptyList(), snapId)
+                        assertThat(c.getDataFiles(plan.tableId, c.currentSnapshotId)).hasSize(1)
+                    }
+                    assertThat(f.native("SELECT id FROM lake.t_q_esc ORDER BY id")).containsExactly(listOf("20"))
+                }
+            }
     }
 }

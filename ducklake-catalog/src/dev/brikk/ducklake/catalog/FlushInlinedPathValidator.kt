@@ -169,7 +169,7 @@ internal object FlushInlinedPathValidator {
         FlushInlinedSiblingPathResolver.rejectParentTraversalRelativeCollisions(
             ctx, reads, tableId, pathCtx, outputs, candidateAbsPaths, candidateRootRelPaths, budget,
         )
-        rejectScheduledDeletionPaths(ctx, reads, candidateAbsPaths, candidateRootRelPaths, budget)
+        rejectScheduledDeletionPaths(ctx, reads, candidateAbsPaths, candidateRootRelPaths, pathCtx.normDataRoot, budget)
     }
 
     private fun collectOutputs(
@@ -306,7 +306,7 @@ internal object FlushInlinedPathValidator {
     /** Rewrites and deletes supply both raw and table-resolved paths. Queue paths are relative to the lake root. */
     fun rejectQueuedOutputs(ctx: DSLContext, reads: JdbcDucklakeReadContext, candidates: Set<String>) {
         if (candidates.isEmpty()) return
-        val root = reads.globalMetadataValue("data_path", ctx)?.let(::normalizePath)
+        val root = reads.globalMetadataValue("data_path", ctx)?.let(::canonicalDir)
         val absolute = candidates.toMutableSet()
         val relative = linkedSetOf<String>()
         for (path in candidates) {
@@ -315,7 +315,7 @@ internal object FlushInlinedPathValidator {
             stripDirectoryPrefix(normalized, root)?.let(relative::add)
             if (root == null) relative.add(normalized)
         }
-        rejectScheduledDeletionPaths(ctx, reads, absolute, relative, FlushPathWorkBudget())
+        rejectScheduledDeletionPaths(ctx, reads, absolute, relative, root, FlushPathWorkBudget())
     }
 
     private fun rejectScheduledDeletionPaths(
@@ -323,6 +323,7 @@ internal object FlushInlinedPathValidator {
         reads: JdbcDucklakeReadContext,
         candidateAbsPaths: Set<String>,
         candidateRootRelPaths: Set<String>,
+        normDataRoot: String?,
         budget: FlushPathWorkBudget,
     ) {
         val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION.`as`("sched")
@@ -344,7 +345,7 @@ internal object FlushInlinedPathValidator {
             "Output path $found is already scheduled for deletion " +
                 "in ducklake_files_scheduled_for_deletion"
         }
-        rejectNonCanonicalScheduledAliases(ctx, reads, candidateAbsPaths, candidateRootRelPaths, budget)
+        rejectNonCanonicalScheduledAliases(ctx, reads, candidateAbsPaths, candidateRootRelPaths, normDataRoot, budget)
     }
 
     internal fun rejectFirstChunkMatch(
@@ -467,6 +468,7 @@ internal object FlushInlinedPathValidator {
         reads: JdbcDucklakeReadContext,
         candidateAbsPaths: Set<String>,
         candidateRootRelPaths: Set<String>,
+        normDataRoot: String?,
         budget: FlushPathWorkBudget,
     ) {
         val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION.`as`("sched")
@@ -497,7 +499,23 @@ internal object FlushInlinedPathValidator {
                 )
             }
             val normalizedQueued = normalizePath(queuedPath)
-            val collides = if (isRel == true) normalizedQueued in normRelCandidates else normalizedQueued in normAbsCandidates
+            val collides = if (isRel == true) {
+                if (normDataRoot != null) {
+                    joinNormalized(normDataRoot, queuedPath) in normAbsCandidates ||
+                        normalizedQueued in normRelCandidates
+                } else {
+                    if (normalizedQueued == ".." || normalizedQueued.startsWith("../")) {
+                        invalid(
+                            "flushInlinedDataWithSnapshots: relative parent-traversal path " +
+                                "${queuedPath.take(PREVIEW_LENGTH)} in ducklake_files_scheduled_for_deletion " +
+                                "cannot be resolved without catalog data_path",
+                        )
+                    }
+                    normalizedQueued in normRelCandidates
+                }
+            } else {
+                normalizedQueued in normAbsCandidates
+            }
             if (collides) {
                 invalid(
                     "flushInlinedDataWithSnapshots: output path ${queuedPath.take(PREVIEW_LENGTH)} is already " +
