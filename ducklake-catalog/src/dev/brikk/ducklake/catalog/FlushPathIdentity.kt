@@ -15,6 +15,7 @@ package dev.brikk.ducklake.catalog
 
 import org.jooq.Condition
 import org.jooq.Field
+import org.jooq.SQLDialect
 import org.jooq.impl.DSL
 
 /**
@@ -22,6 +23,8 @@ import org.jooq.impl.DSL
  * predicates shared by [FlushInlinedPathValidator] and [FlushInlinedSiblingPathResolver].
  */
 internal object FlushPathIdentity {
+    private const val LEADING_SCHEME_REGEX = "^[A-Za-z][A-Za-z0-9+.-]*://"
+
     fun canonicalDir(path: String): String {
         val norm = normalizePath(path)
         val (prefix, body) = splitAbsolutePrefix(norm)
@@ -200,11 +203,14 @@ internal object FlushPathIdentity {
         }
         for (dir in absDirChunk) {
             val (prefix, body) = splitAbsolutePrefix(dir)
+            val unprefixed = prefix.isEmpty()
             val segs = body.split('/').filter { it.isNotEmpty() }
             if (segs.isEmpty()) {
                 budget.consumeWork(1)
                 val lower = prefix.lowercase()
                 when {
+                    unprefixed ->
+                        addOr(stripped.eq(".").or(stripped.eq("..")).or(trailingDotOrParent))
                     lower == "/" || lower == "file:/" || lower == "file:///" ||
                         lower == "file://localhost" || lower == "file://localhost/" ->
                         addOr(
@@ -215,16 +221,31 @@ internal object FlushPathIdentity {
                         )
                     lower.startsWith("file://") ->
                         addOr(DSL.lower(stripped).eq(lower.trimEnd('/')).or(trailingDotOrParent))
-                    prefix.isNotEmpty() ->
+                    else ->
                         addOr(stripped.eq(prefix.trimEnd('/')).or(trailingDotOrParent))
                 }
             } else {
                 budget.consumeWork(segs.size)
                 val last = escapeLike(segs.last(), '!')
-                var dirCond: Condition = stripped.like("%/$last", '!')
-                    .or(pathField.like("%/$last/%", '!').and(trailingDotOrParent))
+                val lastExact = if (unprefixed && segs.size == 1) {
+                    stripped.eq(segs.last()).or(stripped.like("%/$last", '!'))
+                } else {
+                    stripped.like("%/$last", '!')
+                }
+                val lastPrefix = if (unprefixed && segs.size == 1) {
+                    pathField.like("$last/%", '!').or(pathField.like("%/$last/%", '!'))
+                } else {
+                    pathField.like("%/$last/%", '!')
+                }
+                var dirCond: Condition = lastExact.or(lastPrefix.and(trailingDotOrParent))
                 for (i in 0 until segs.size - 1) {
-                    dirCond = dirCond.and(pathField.like("%/${escapeLike(segs[i], '!')}/%", '!'))
+                    val seg = escapeLike(segs[i], '!')
+                    val segCond = if (unprefixed && i == 0) {
+                        pathField.like("$seg/%", '!').or(pathField.like("%/$seg/%", '!'))
+                    } else {
+                        pathField.like("%/$seg/%", '!')
+                    }
+                    dirCond = dirCond.and(segCond)
                 }
                 addOr(dirCond)
             }
@@ -286,17 +307,17 @@ internal object FlushPathIdentity {
         return cond
     }
 
-    fun nonCanonicalPathCondition(pathField: Field<String?>): Condition {
+    private fun leadingSchemeCondition(dialect: SQLDialect, pathField: Field<String?>): Condition =
+        when (dialect.family()) {
+            SQLDialect.POSTGRES -> DSL.condition("{0} ~ {1}", pathField, DSL.inline(LEADING_SCHEME_REGEX))
+            SQLDialect.DUCKDB -> DSL.condition("regexp_matches({0}, {1})", pathField, DSL.inline(LEADING_SCHEME_REGEX))
+            SQLDialect.MYSQL -> DSL.condition("regexp_like({0}, {1}, 'c')", pathField, DSL.inline(LEADING_SCHEME_REGEX))
+            else -> pathField.likeRegex(LEADING_SCHEME_REGEX)
+        }
+
+    fun nonCanonicalPathCondition(dialect: SQLDialect, pathField: Field<String?>): Condition {
         val schemePos = DSL.position(pathField, DSL.inline("://"))
-        val colonPos = DSL.position(pathField, DSL.inline(":"))
-        val slashPos = DSL.position(pathField, DSL.inline("/"))
-        val spacePos = DSL.position(pathField, DSL.inline(" "))
-        val firstChar = DSL.lower(DSL.substring(pathField, 1, 1))
-        val hasLeadingScheme = schemePos.gt(1)
-            .and(colonPos.eq(schemePos))
-            .and(slashPos.eq(schemePos.plus(1)))
-            .and(spacePos.eq(0).or(spacePos.gt(schemePos)))
-            .and(firstChar.between(DSL.inline("a"), DSL.inline("z")))
+        val hasLeadingScheme = leadingSchemeCondition(dialect, pathField)
         val afterScheme = DSL.substring(pathField, schemePos.plus(3), DucklakeCleanupLimits.MAX_PATH_LENGTH + 1)
         val repeatedSlash = hasLeadingScheme.and(afterScheme.like("%//%"))
             .or(hasLeadingScheme.not().and(pathField.like("%//%")))

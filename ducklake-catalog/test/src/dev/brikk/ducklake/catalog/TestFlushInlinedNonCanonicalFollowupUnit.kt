@@ -265,4 +265,106 @@ internal class TestFlushInlinedNonCanonicalFollowupUnit {
             // Budget must be charged BEFORE loading table context or expanding/probing candidates.
             assertThat(recording.sql).isEmpty()
         }
+
+    @Test
+    fun invalidSchemeCharactersMatchBetweenSqlAndKotlinWhileValidRfc3986SchemesStayCanonical() =
+        database { ctx, reads, _ ->
+            ctx.execute("UPDATE ducklake_metadata SET value = '/lake' WHERE key = 'data_path'")
+            ctx.execute("INSERT INTO ducklake_inlined_data_tables VALUES (1, 'ducklake_inlined_data_1_0', 0)")
+            ctx.execute("CREATE TABLE ducklake_inlined_data_1_0 (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT)")
+            ctx.execute("INSERT INTO ducklake_inlined_data_1_0 VALUES (0, 1, 2)")
+
+            // Underscore is NOT a valid RFC 3986 scheme char: 'a_b://nest/...' normalizes to 'a_b:/nest/...'.
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (10, 1, 1, NULL, 1, 'a_b://nest/rel-data.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_delete_file VALUES (11, 1, 1, NULL, 10, 1, 1, 'a_b://nest/rel-del.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (12, 1, 1, NULL, 1, 'a_b://nest/abs-data.parquet', false)")
+            ctx.execute("INSERT INTO ducklake_files_scheduled_for_deletion VALUES (20, 'a_b://nest/queued.parquet', false)")
+            // 65 valid RFC 3986 custom-scheme queued entries must NOT be treated as non-canonical (would trip 64 cap).
+            ctx.execute(
+                "INSERT INTO ducklake_files_scheduled_for_deletion " +
+                    "SELECT 100 + i, 'custom+v2-a.1://bucket/other_' || i || '.parquet', false FROM range(65) t(i)",
+            )
+
+            fun absFrag(path: String) = DucklakeWriteFragment(
+                path = path, pathIsRelative = false, fileFormat = "parquet", fileSizeBytes = 100L,
+                footerSize = 0L, recordCount = 1L, columnStats = emptyList(), partitionValues = emptyMap(),
+                partitionId = null, nameMap = null,
+            )
+            val freshDel = DucklakeDeleteFragment(0L, "fresh-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)
+            val freshData = DucklakeWriteFragment("fresh.parquet", 100L, 0L, 1L, emptyList())
+
+            // Fresh flush succeeds despite 65 valid RFC 3986 custom-scheme rows in the deletion queue.
+            assertThat(
+                FlushInlinedDataValidator.validateInTransaction(
+                    ctx, reads, tableId = 1L,
+                    files = listOf(FlushedInlinedFile(freshData, 1L, 1L, 0L, freshDel)),
+                    existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                ).inlineTablesToDrain,
+            ).hasSize(1)
+
+            // Normalized 'a_b:/nest/...' outputs must collide with registered/queued 'a_b://nest/...' in DuckDB.
+            for ((badFile, expectedMsg) in listOf(
+                FlushedInlinedFile(DucklakeWriteFragment("a_b:/nest/rel-data.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(freshData, 1L, 1L, 0L, DucklakeDeleteFragment(0L, "a_b:/nest/rel-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "ducklake_delete_file",
+                FlushedInlinedFile(absFrag("a_b:/nest/abs-data.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(absFrag("a_b:/nest/queued.parquet"), 1L, 1L, 0L, freshDel) to "ducklake_files_scheduled_for_deletion",
+            )) {
+                assertThatThrownBy {
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L, files = listOf(badFile),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    )
+                }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining(expectedMsg)
+            }
+        }
+
+    @Test
+    fun unprefixedDataPathMatchesNonCanonicalSiblingStartingWithFirstSegmentInDuckDb() =
+        database { ctx, reads, recording ->
+            ctx.execute("UPDATE ducklake_metadata SET value = 'tmp' WHERE key = 'data_path'")
+            ctx.execute("INSERT INTO ducklake_inlined_data_tables VALUES (1, 'ducklake_inlined_data_1_0', 0)")
+            ctx.execute("CREATE TABLE ducklake_inlined_data_1_0 (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT)")
+            ctx.execute("INSERT INTO ducklake_inlined_data_1_0 VALUES (0, 1, 2)")
+
+            // Unrelated unprefixed siblings must not block a fresh flush.
+            ctx.execute("INSERT INTO ducklake_table SELECT 100 + i, 1, 0, 'other-' || i || '//main/t', false FROM range(65) t(i)")
+
+            // Real colliding unprefixed non-canonical siblings starting with 'tmp' (no leading '/').
+            ctx.execute("INSERT INTO ducklake_table VALUES (500, 1, 0, 'tmp//main/t', false)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (500, 500, 1, NULL, 1, 'sib-data.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_delete_file VALUES (501, 500, 1, NULL, 500, 1, 1, 'sib-del.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_table VALUES (501, 1, 0, 'tmp//', false)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (502, 501, 1, NULL, 1, 'main/t/root-data.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_table VALUES (502, 1, 0, 'sub/..', false)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (503, 502, 1, NULL, 1, 'tmp/main/t/empty-root.parquet', true)")
+
+            val freshDel = DucklakeDeleteFragment(0L, "fresh-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)
+            val freshData = DucklakeWriteFragment("fresh.parquet", 100L, 0L, 1L, emptyList())
+
+            recording.reset()
+            assertThat(
+                FlushInlinedDataValidator.validateInTransaction(
+                    ctx, reads, tableId = 1L,
+                    files = listOf(FlushedInlinedFile(freshData, 1L, 1L, 0L, freshDel)),
+                    existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                ).inlineTablesToDrain,
+            ).hasSize(1)
+            assertThat(recording.maxRowsReturned).isLessThanOrEqualTo(65)
+
+            for ((badFile, expectedMsg) in listOf(
+                FlushedInlinedFile(DucklakeWriteFragment("sib-data.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(freshData, 1L, 1L, 0L, DucklakeDeleteFragment(0L, "sib-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "ducklake_delete_file",
+                FlushedInlinedFile(DucklakeWriteFragment("root-data.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(DucklakeWriteFragment("empty-root.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+            )) {
+                assertThatThrownBy {
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L, files = listOf(badFile),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    )
+                }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining(expectedMsg)
+            }
+        }
 }

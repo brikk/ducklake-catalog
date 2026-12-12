@@ -436,7 +436,7 @@ internal object FlushInlinedPathValidator {
         budget: FlushPathWorkBudget,
         message: (String) -> String,
     ) {
-        val nonCanonical = nonCanonicalPathCondition(pathField)
+        val nonCanonical = nonCanonicalPathCondition(reads.dialect, pathField)
         if (!hasRowMatching(ctx, reads, table, scopeCondition.and(nonCanonical), budget)) return
         val normCandidates = candidates.mapTo(HashSet(candidates.size)) {
             localComparisonIdentity(if (aliasBaseDir != null) joinNormalized(aliasBaseDir, it) else it)
@@ -497,7 +497,7 @@ internal object FlushInlinedPathValidator {
         budget: FlushPathWorkBudget,
     ) {
         val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION.`as`("sched")
-        val nonCanonical = nonCanonicalPathCondition(sched.PATH)
+        val nonCanonical = nonCanonicalPathCondition(reads.dialect, sched.PATH)
         val boundedPath = DSL.substring(sched.PATH, 1, DucklakeCleanupLimits.MAX_PATH_LENGTH + 1).`as`("p")
         budget.consumeQuery()
         val rows = reads.metadata.fetch(

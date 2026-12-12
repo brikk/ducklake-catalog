@@ -414,8 +414,8 @@ internal object FlushInlinedSiblingPathResolver {
         budget: FlushPathWorkBudget,
     ) {
         val targets = extractCandidateDirTargets(fileRelsByAbsDir.keys, fileRelsByRelDir.keys)
-        val nonCanonTab = nonCanonicalPathCondition(tab.PATH)
-        val nonCanonSch = nonCanonicalPathCondition(sch.PATH)
+        val nonCanonTab = nonCanonicalPathCondition(reads.dialect, tab.PATH)
+        val nonCanonSch = nonCanonicalPathCondition(reads.dialect, sch.PATH)
         val absChunks = fileRelsByAbsDir.keys.chunked(LEAF_ALIAS_CHUNK_SIZE)
         val leafChunks = targets.leaves.chunked(LEAF_ALIAS_CHUNK_SIZE).ifEmpty { listOf(emptyList()) }
         val multiChunk = absChunks.size > 1 || leafChunks.size > 1
