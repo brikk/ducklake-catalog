@@ -552,6 +552,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     /** Root-schema planning pages; validates the current owned view on every call, never caches a pooled context. */
     fun readPlanningMetadata(): DucklakePlanningMetadata = Spec11PlanningMetadata(
         {
+            readSessionControl.get()?.checkActive()
             val ctx = dsl
             if (!reads.readsSpec11Catalog(ctx)) {
                 invalidRichMetadata("Planning metadata pages require an owned opt-in final-1.1 session")
@@ -1056,6 +1057,39 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
 
     override fun getInlinedDataInfos(tableId: Long, snapshotId: Long): List<DucklakeInlinedDataInfo> =
         inlinedRows.getInlinedDataInfos(tableId, snapshotId)
+
+    /**
+     * Metadata-only keyset page of `ducklake_inlined_data_tables` registrations for [tableId] with
+     * `schema_version <=` the schema version of [snapshotId], ordered ascending by `schema_version`
+     * strictly after [afterSchemaVersion], with [limit] in `1..1024`.
+     *
+     * Never probes or reads physical inline tables (no `SELECT EXISTS` or payload read). Includes
+     * registrations across table renames and expired snapshots; resolve column-tree snapshots
+     * separately via [resolveSchemaVersionSnapshot]. Supports maintained legacy (0.4/1.0) catalogs
+     * and opt-in final-1.1 catalogs (which require an owned [readSession]).
+     */
+    fun listInlinedDataTableRegistrationsPage(
+        tableId: Long,
+        snapshotId: Long,
+        afterSchemaVersion: Long?,
+        limit: Int,
+    ): List<DucklakeInlinedDataTableRegistration> {
+        require(
+            limit in 1..JdbcDucklakeInlinedRows.MAX_REGISTRATION_PAGE_SIZE &&
+                tableId >= 0 &&
+                snapshotId >= 0 &&
+                (afterSchemaVersion == null || afterSchemaVersion >= 0),
+        ) {
+            "Invalid inline registration page scope/cursor/limit"
+        }
+        readSessionControl.get()?.checkActive()
+        val ctx = guardInitialized { dsl }
+        if (reads.readsSpec11Catalog(ctx)) {
+            return readPlanningMetadata()
+                .listInlinedDataTableRegistrationsPage(tableId, snapshotId, afterSchemaVersion, limit)
+        }
+        return inlinedRows.listInlinedDataTableRegistrationsPage(ctx, tableId, snapshotId, afterSchemaVersion, limit)
+    }
 
     override fun hasInlinedRows(tableId: Long, schemaVersion: Long, snapshotId: Long): Boolean =
         inlinedRows.hasInlinedRows(tableId, schemaVersion, snapshotId)

@@ -15,7 +15,9 @@ package dev.brikk.ducklake.catalog
 
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_INLINED_DATA_TABLES
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SNAPSHOT
+import org.jooq.DSLContext
 import org.jooq.Field
+import org.jooq.Record
 import org.jooq.exception.DataAccessException
 import org.jooq.impl.DSL
 
@@ -323,5 +325,86 @@ internal class JdbcDucklakeInlinedRows(
             )
         }
         return resolved
+    }
+
+    /**
+     * Metadata-only keyset page of `ducklake_inlined_data_tables` registrations for [tableId] with
+     * `schema_version <=` the schema version of [snapshotId], ascending by `schema_version`, without
+     * probing physical inline tables or row liveness.
+     */
+    fun listInlinedDataTableRegistrationsPage(
+        ctx: DSLContext,
+        tableId: Long,
+        snapshotId: Long,
+        afterSchemaVersion: Long?,
+        limit: Int,
+    ): List<DucklakeInlinedDataTableRegistration> {
+        require(
+            limit in 1..MAX_REGISTRATION_PAGE_SIZE &&
+                tableId >= 0 &&
+                snapshotId >= 0 &&
+                (afterSchemaVersion == null || afterSchemaVersion >= 0),
+        ) {
+            "Invalid inline registration page scope/cursor/limit"
+        }
+        val visibleVersion = visibleSchemaVersion(ctx, snapshotId)
+        if (!reads.dynamicTableExists(ctx, "ducklake_inlined_data_tables")) return emptyList()
+        val textMaximum = minOf(Spec11ReadMetadataQueries.MAX_TEXT, MAX_REGISTRATION_PAGE_TEXT / (limit + 1))
+        val inlined = DUCKLAKE_INLINED_DATA_TABLES.`as`("inlined")
+        val tableName = DSL.substring(inlined.TABLE_NAME, 1, textMaximum + 1).`as`("table_name")
+        val rows = try {
+            ctx.select(inlined.TABLE_ID, tableName, inlined.SCHEMA_VERSION)
+                .from(inlined)
+                .where(inlined.TABLE_ID.eq(tableId))
+                .and(inlined.SCHEMA_VERSION.le(visibleVersion))
+                .and(afterSchemaVersion?.let { inlined.SCHEMA_VERSION.gt(it) } ?: DSL.trueCondition())
+                .orderBy(inlined.SCHEMA_VERSION)
+                .limit(limit + 1)
+                .fetch()
+        }
+        catch (e: DataAccessException) {
+            // ducklake_inlined_data_tables may not exist in pre-0.3 catalogs that never used inlining.
+            reads.rethrowUnlessMissingTable(e, "ducklake_inlined_data_tables", "list inlined data table registrations")
+            return emptyList()
+        }
+        if (rows.any { r -> (r.get(tableName)?.length ?: 0) > textMaximum }) {
+            throw DucklakeInvalidOperationException("Metadata page text exceeds the per-cell text budget")
+        }
+        val keys = rows.map { r -> nonNegativeId(r, inlined.SCHEMA_VERSION) }
+        if (keys.zipWithNext().any { (left, right) -> left == right }) {
+            corrupt("Duplicate metadata page cursor")
+        }
+        return rows.take(limit).mapIndexed { index, r ->
+            val rowTableId = nonNegativeId(r, inlined.TABLE_ID)
+            val version = keys[index]
+            val name = requiredField(r, tableName)
+            if (rowTableId != tableId || name != InlinedDataTables.tableName(tableId, version)) {
+                corrupt("Inline registry name disagrees with stable identity")
+            }
+            DucklakeInlinedDataTableRegistration(rowTableId, name, version)
+        }
+    }
+
+    private fun visibleSchemaVersion(ctx: DSLContext, snapshotId: Long): Long {
+        val snap = DUCKLAKE_SNAPSHOT.`as`("snap")
+        val rows = ctx.select(snap.SCHEMA_VERSION).from(snap).where(snap.SNAPSHOT_ID.eq(snapshotId)).limit(2).fetch()
+        if (rows.isEmpty()) {
+            throw DucklakeInvalidOperationException("Metadata page snapshot is not visible in this owned view")
+        }
+        if (rows.size > 1) corrupt("Duplicate metadata snapshot row")
+        return nonNegativeId(rows.single(), snap.SCHEMA_VERSION)
+    }
+
+    private fun nonNegativeId(row: Record, field: Field<Long>): Long =
+        requiredField(row, field).also { if (it < 0) corrupt("Negative metadata page identity") }
+
+    private fun <T : Any> requiredField(row: Record, field: Field<T>): T =
+        row.get(field) ?: corrupt("NULL required ${field.name}")
+
+    private fun corrupt(detail: String): Nothing = throw DucklakeCatalogCorruptionException(detail)
+
+    companion object {
+        const val MAX_REGISTRATION_PAGE_SIZE = 1024
+        const val MAX_REGISTRATION_PAGE_TEXT = 16_777_216
     }
 }
