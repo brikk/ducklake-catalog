@@ -456,6 +456,36 @@ internal class TestFlushInlinedFollowupUnit {
                     ).inlineTablesToDrain,
                 ).hasSize(1)
             }
+
+            // 3. Sibling absolute schema ABOVE data_path (/warehouse) + relative table (lake/a) landing under
+            //    data_path (/warehouse/lake/a) must reject collisions and allow fresh outputs.
+            ctx.execute("UPDATE ducklake_metadata SET value = '/warehouse/lake' WHERE key = 'data_path'")
+            ctx.execute("UPDATE ducklake_schema SET path = '', path_is_relative = true WHERE schema_id = 1")
+            ctx.execute("UPDATE ducklake_table SET path = 'a/', path_is_relative = true WHERE table_id = 1")
+            ctx.execute("INSERT INTO ducklake_schema VALUES (4, 0, '/warehouse', false)")
+            ctx.execute("INSERT INTO ducklake_table VALUES (4, 4, 0, 'lake/a', true)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (40, 4, 1, NULL, 1, 'out.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_delete_file VALUES (41, 4, 1, NULL, 40, 1, 1, 'del.parquet', true)")
+            for (bad in listOf(
+                DucklakeWriteFragment("out.parquet", 100L, 0L, 1L, emptyList()) to "ducklake_data_file",
+                absFrag("/warehouse/lake/a/out.parquet") to "ducklake_data_file",
+                DucklakeWriteFragment("del.parquet", 100L, 0L, 1L, emptyList()) to "ducklake_delete_file",
+            )) {
+                assertThatThrownBy {
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L, files = listOf(FlushedInlinedFile(bad.first, 1L, 1L, 0L)),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    )
+                }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining(bad.second)
+            }
+            val freshUnderRoot = DucklakeWriteFragment("fresh.parquet", 100L, 0L, 1L, emptyList())
+            assertThat(
+                FlushInlinedDataValidator.validateInTransaction(
+                    ctx, reads, tableId = 1L, files = listOf(FlushedInlinedFile(freshUnderRoot, 1L, 1L, 0L)),
+                    existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                ).inlineTablesToDrain,
+            ).hasSize(1)
         }
 
     @Test

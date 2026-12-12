@@ -417,5 +417,97 @@ internal class TestFlushInlinedFollowupContract {
                     assertThat(f.native("SELECT id FROM lake.t_trav_b ORDER BY id")).containsExactly(listOf("20"))
                 }
             }
+
+        @Test
+        fun absoluteSchemaAboveDataPathLandingUnderRootRejectsBeforeMutationAndAllowsFreshOutput() =
+            withDir("flush-above-root-") { root ->
+                fixture().use { f ->
+                    // Create sibling table in its own schema, then point that schema to data_path's parent
+                    // (above data_path) and the sibling table to <data_path_name>/main/t_under_root/ so it lands
+                    // on the exact same directory under data_path as t_under_root.
+                    f.native("CREATE SCHEMA lake.above_sch")
+                    f.native("CREATE TABLE lake.above_sch.t_sib(id INTEGER); INSERT INTO lake.above_sch.t_sib VALUES (1), (2)")
+                    f.native("DELETE FROM lake.above_sch.t_sib WHERE id = 1")
+                    val sibSnap = snap(f)
+                    val (sibTableId, sibSchemaId, dataRoot) = f.reader().use { c ->
+                        val tab = c.getTable("above_sch", "t_sib", sibSnap)!!
+                        Triple(tab.tableId, tab.schemaId, java.nio.file.Path.of(requireNotNull(c.getDataPath())).normalize())
+                    }
+                    val sibDir = f.reader().use { c ->
+                        val tab = c.getTable("above_sch", "t_sib", sibSnap)!!
+                        tableDir(c, tab, sibSnap)
+                    }
+                    val sibSv = f.reader().use { it.getInlinedDataInfos(sibTableId, sibSnap).single().schemaVersion }
+                    val sibCols = f.reader().use { it.getTableColumns(sibTableId, sibSnap) }
+                    val sibRows = f.reader().use {
+                        it.getInlinedChangesBetweenDecoded(sibTableId, sibSv, 0L, sibSnap, sibCols.map { col -> col.columnId })
+                            .sortedWith(compareBy<DucklakeInlinedChangeRow> { r -> r.rowId }.thenBy { r -> r.beginSnapshot })
+                    }
+                    val sibPlan = TestFlushInlinedDataValidation.Companion.TablePlan(sibTableId, sibDir, sibCols, sibSnap, sibSv, sibRows)
+                    val sibOut = materialize(f, root, "above-sib", sibPlan)
+                    f.reader().use { c ->
+                        c.flushInlinedDataWithSnapshots(sibTableId, listOf(sibOut), emptyList(), sibSnap)
+                    }
+
+                    val parentAboveRoot = dataRoot.parent.toString().replace("'", "''")
+                    val rootDirName = dataRoot.fileName.toString().replace("'", "''")
+                    f.metadata(
+                        "UPDATE ducklake_schema SET path = '$parentAboveRoot', path_is_relative = false " +
+                            "WHERE schema_id = $sibSchemaId",
+                    )
+                    f.metadata(
+                        "UPDATE ducklake_table SET path = '$rootDirName/main/t_under_root/', path_is_relative = true " +
+                            "WHERE table_id = $sibTableId",
+                    )
+                    f.metadata(
+                        "UPDATE ducklake_data_file SET path = 'out.parquet', path_is_relative = true " +
+                            "WHERE table_id = $sibTableId",
+                    )
+                    f.metadata(
+                        "UPDATE ducklake_delete_file SET path = 'del.parquet', path_is_relative = true " +
+                            "WHERE table_id = $sibTableId",
+                    )
+
+                    f.native("CREATE TABLE lake.t_under_root(id INTEGER); INSERT INTO lake.t_under_root VALUES (10), (20)")
+                    f.native("DELETE FROM lake.t_under_root WHERE id = 10")
+                    val targetSnap = snap(f)
+                    val targetPlan = capture(f, "t_under_root")
+                    val targetOut = materialize(f, root, "fresh-under-root", targetPlan)
+                    val targetDel = requireNotNull(targetOut.deleteFragment)
+                    val absOutPath = targetPlan.tableDir.resolve("out.parquet").toAbsolutePath().toString()
+
+                    f.reader().use { c ->
+                        val queuedBefore = scheduledPaths(c)
+                        for (badData in listOf(
+                            targetOut.copy(fragment = targetOut.fragment.copy(path = "out.parquet", pathIsRelative = true)),
+                            targetOut.copy(fragment = targetOut.fragment.copy(path = absOutPath, pathIsRelative = false)),
+                        )) {
+                            assertThatThrownBy {
+                                c.flushInlinedDataWithSnapshots(targetPlan.tableId, listOf(badData), emptyList(), targetSnap)
+                            }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                                .hasMessageContaining("ducklake_data_file")
+                        }
+                        assertThatThrownBy {
+                            c.flushInlinedDataWithSnapshots(
+                                targetPlan.tableId,
+                                listOf(targetOut.copy(deleteFragment = targetDel.copy(path = "del.parquet"))),
+                                emptyList(),
+                                targetSnap,
+                            )
+                        }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            .hasMessageContaining("ducklake_delete_file")
+                        assertThat(c.currentSnapshotId).isEqualTo(targetSnap)
+                        assertThat(c.getDataFiles(targetPlan.tableId, targetSnap)).isEmpty()
+                        assertThat(c.countInlinedRows(targetPlan.tableId, targetPlan.schemaVersion, targetSnap))
+                            .isEqualTo(1L)
+                        assertThat(scheduledPaths(c)).isEqualTo(queuedBefore)
+
+                        // Valid fresh control succeeds.
+                        c.flushInlinedDataWithSnapshots(targetPlan.tableId, listOf(targetOut), emptyList(), targetSnap)
+                        assertThat(c.getDataFiles(targetPlan.tableId, c.currentSnapshotId)).hasSize(1)
+                    }
+                    assertThat(f.native("SELECT id FROM lake.t_under_root ORDER BY id")).containsExactly(listOf("20"))
+                }
+            }
     }
 }

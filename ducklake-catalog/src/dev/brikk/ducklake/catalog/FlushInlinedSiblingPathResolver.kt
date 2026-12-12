@@ -91,7 +91,10 @@ internal object FlushInlinedSiblingPathResolver {
                 rejectRegisteredPathsForTables(ctx, reads, siblingIds, fileRels, targetDir, budget)
             }
         }
-        rejectExternalDirSiblingCollisions(ctx, reads, tab, sch, tableId, pathCtx.rawDataRoot, externalDirs, budget)
+        val allAbsDirs = LinkedHashMap<String, Set<String>>(underRootDirs.size + externalDirs.size)
+        allAbsDirs.putAll(underRootDirs)
+        allAbsDirs.putAll(externalDirs)
+        rejectExternalDirSiblingCollisions(ctx, reads, tab, sch, tableId, pathCtx.rawDataRoot, externalDirs, allAbsDirs, budget)
         for ((targetRelDir, fileRels) in fileRelsByRelDir) {
             val dirCond = canonicalRelDirCondition(tab, sch, targetRelDir, budget)
             val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, dirCond, targetRelDir.ifEmpty { "<root>" }, budget)
@@ -100,9 +103,6 @@ internal object FlushInlinedSiblingPathResolver {
                 rejectRegisteredPathsForTables(ctx, reads, siblingIds, fileRels, null, budget)
             }
         }
-        val allAbsDirs = LinkedHashMap<String, Set<String>>(underRootDirs.size + externalDirs.size)
-        allAbsDirs.putAll(underRootDirs)
-        allAbsDirs.putAll(externalDirs)
         rejectNonCanonicalSiblingTableCollisions(ctx, reads, tab, sch, tableId, pathCtx, allAbsDirs, fileRelsByRelDir, budget)
     }
 
@@ -291,6 +291,7 @@ internal object FlushInlinedSiblingPathResolver {
         tableId: Long,
         rawDataRoot: String?,
         externalDirs: Map<String, Set<String>>,
+        allAbsDirs: Map<String, Set<String>>,
         budget: FlushPathWorkBudget,
     ) {
         if (externalDirs.isEmpty()) return
@@ -314,7 +315,7 @@ internal object FlushInlinedSiblingPathResolver {
         if (externalSchemaDirs.isNotEmpty()) {
             val relTabVariants = LinkedHashSet<String>()
             for (schDir in externalSchemaDirs.values) {
-                for (targetDir in externalDirs.keys) {
+                for (targetDir in allAbsDirs.keys) {
                     budget.consumeWork(1)
                     stripDirectoryPrefix(targetDir, schDir)?.let { relTabVariants.addAll(dirVariants(it)) }
                 }
@@ -324,11 +325,11 @@ internal object FlushInlinedSiblingPathResolver {
                     .and(tab.PATH_IS_RELATIVE.eq(true))
                     .and(tab.PATH.`in`(chunk))
                 val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, cond, "external schema sibling tables", budget)
-                collectResolvedDirMatches(rows, rawDataRoot, externalDirs.keys, matchedByDir)
+                collectResolvedDirMatches(rows, rawDataRoot, allAbsDirs.keys, matchedByDir)
             }
         }
         for ((dir, siblingIds) in matchedByDir) {
-            rejectRegisteredPathsForTables(ctx, reads, siblingIds.toList(), externalDirs.getValue(dir), dir, budget)
+            rejectRegisteredPathsForTables(ctx, reads, siblingIds.toList(), allAbsDirs.getValue(dir), dir, budget)
         }
     }
 
