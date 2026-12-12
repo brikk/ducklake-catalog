@@ -83,4 +83,65 @@ internal class TestFlushInlinedNonCanonicalFollowupUnit {
                     .hasMessageContaining(expectedMsg)
             }
         }
+
+    @Test
+    fun deepDirectoryOutputPast32DirsMatchesRootSiblingInLaterChunk() = database { ctx, reads, recording ->
+        ctx.execute("UPDATE ducklake_metadata SET value = '/lake' WHERE key = 'data_path'")
+        ctx.execute("INSERT INTO ducklake_inlined_data_tables VALUES (1, 'ducklake_inlined_data_1_0', 0)")
+        ctx.execute("CREATE TABLE ducklake_inlined_data_1_0 (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT)")
+        ctx.execute("INSERT INTO ducklake_inlined_data_1_0 VALUES (0, 1, 2)")
+
+        // 33 nested segments (/a01/../a33) push candidate root '/' into the 2nd chunk (> 32 dirs and > 32 leaves).
+        val deepPrefix = (1..33).joinToString("/") { "a%02d".format(it) }
+        val tailAfterA01 = (2..33).joinToString("/") { "a%02d".format(it) }
+
+        // Sibling table with non-canonical root path '/archive/..' (normalizes to '/').
+        ctx.execute("INSERT INTO ducklake_table VALUES (500, 1, 0, '/archive/..', false)")
+        ctx.execute("INSERT INTO ducklake_data_file VALUES (500, 500, 1, NULL, 1, '$deepPrefix/out.parquet', true)")
+        ctx.execute("INSERT INTO ducklake_delete_file VALUES (501, 500, 1, NULL, 500, 1, 1, '$deepPrefix/del.parquet', true)")
+        ctx.execute("INSERT INTO ducklake_data_file VALUES (504, 500, 1, NULL, 1, '$deepPrefix/sub/../alias-out.parquet', true)")
+
+        // Blank-table sibling inheriting non-canonical root schema '/archive/..', plus relative table under it.
+        ctx.execute("INSERT INTO ducklake_schema VALUES (8, 0, '/archive/..', false)")
+        ctx.execute("INSERT INTO ducklake_table VALUES (501, 8, 0, '', false)")
+        ctx.execute("INSERT INTO ducklake_data_file VALUES (502, 501, 1, NULL, 1, '$deepPrefix/sch-out.parquet', true)")
+        ctx.execute("INSERT INTO ducklake_table VALUES (502, 8, 0, 'a01/', true)")
+        ctx.execute("INSERT INTO ducklake_data_file VALUES (503, 502, 1, NULL, 1, '$tailAfterA01/rel-out.parquet', true)")
+
+        fun absFrag(path: String) = DucklakeWriteFragment(
+            path = path, pathIsRelative = false, fileFormat = "parquet", fileSizeBytes = 100L,
+            footerSize = 0L, recordCount = 1L, columnStats = emptyList(), partitionValues = emptyMap(),
+            partitionId = null, nameMap = null,
+        )
+        val freshDel = DucklakeDeleteFragment(0L, "fresh-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)
+
+        // Fresh deep output succeeds and remains bounded.
+        recording.reset()
+        assertThat(
+            FlushInlinedDataValidator.validateInTransaction(
+                ctx, reads, tableId = 1L,
+                files = listOf(FlushedInlinedFile(absFrag("/$deepPrefix/fresh.parquet"), 1L, 1L, 0L, freshDel)),
+                existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+            ).inlineTablesToDrain,
+        ).hasSize(1)
+        assertThat(recording.maxRowsReturned).isLessThanOrEqualTo(65)
+
+        // Colliding absolute deep outputs must match root sibling '/archive/..' in the 2nd chunk and reject.
+        for ((badPath, expectedMsg) in listOf(
+            "/$deepPrefix/out.parquet" to "ducklake_data_file",
+            "/$deepPrefix/del.parquet" to "ducklake_delete_file",
+            "/$deepPrefix/alias-out.parquet" to "ducklake_data_file",
+            "/$deepPrefix/sch-out.parquet" to "ducklake_data_file",
+            "/$deepPrefix/rel-out.parquet" to "ducklake_data_file",
+        )) {
+            assertThatThrownBy {
+                FlushInlinedDataValidator.validateInTransaction(
+                    ctx, reads, tableId = 1L,
+                    files = listOf(FlushedInlinedFile(absFrag(badPath), 1L, 1L, 0L, freshDel)),
+                    existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                )
+            }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining(expectedMsg)
+        }
+    }
 }

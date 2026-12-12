@@ -452,10 +452,10 @@ internal object FlushInlinedSiblingPathResolver {
         }
 
         // 1. Absolute non-canonical table paths or blank-table + absolute non-canonical schema paths,
-        // narrowed by full candidate directory segments.
-        for ((idx, absChunk) in absChunks.withIndex()) {
-            val tabAbs = absDirTargetCondition(tab.PATH, absChunk, idx == 0, budget)
-            val schAbs = absDirTargetCondition(sch.PATH, absChunk, idx == 0, budget)
+        // narrowed by full candidate directory segments (each candidate root matched in its chunk).
+        for (absChunk in absChunks) {
+            val tabAbs = absDirTargetCondition(tab.PATH, absChunk, budget)
+            val schAbs = absDirTargetCondition(sch.PATH, absChunk, budget)
             val cond = listOfNotNull(
                 tabAbs?.let { absTab.and(nonCanonTab).and(it) },
                 schAbs?.let { blankTab.and(absSch).and(nonCanonSch).and(it) },

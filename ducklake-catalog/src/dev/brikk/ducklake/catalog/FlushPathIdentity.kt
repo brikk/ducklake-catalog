@@ -185,12 +185,11 @@ internal object FlushPathIdentity {
     /**
      * Narrows an absolute directory path column to rows containing every segment of a candidate
      * directory in [absDirChunk] (with the final segment at the end ignoring trailing `/` or
-     * followed by trailing `.`/`..`), plus root directories when [includeRoots] is true.
+     * followed by trailing `.`/`..`), matching each candidate root in its containing chunk.
      */
     fun absDirTargetCondition(
         pathField: Field<String?>,
         absDirChunk: Collection<String>,
-        includeRoots: Boolean,
         budget: FlushPathWorkBudget,
     ): Condition? {
         val stripped = DSL.field("TRIM(TRAILING '/' FROM {0})", String::class.java, pathField)
@@ -203,23 +202,21 @@ internal object FlushPathIdentity {
             val (prefix, body) = splitAbsolutePrefix(dir)
             val segs = body.split('/').filter { it.isNotEmpty() }
             if (segs.isEmpty()) {
-                if (includeRoots) {
-                    budget.consumeWork(1)
-                    val lower = prefix.lowercase()
-                    when {
-                        lower == "/" || lower == "file:/" || lower == "file:///" ||
-                            lower == "file://localhost" || lower == "file://localhost/" ->
-                            addOr(
-                                pathField.like("/%").and(stripped.eq(""))
-                                    .or(DSL.lower(stripped).eq("file:"))
-                                    .or(DSL.lower(stripped).eq("file://localhost"))
-                                    .or(trailingDotOrParent),
-                            )
-                        lower.startsWith("file://") ->
-                            addOr(DSL.lower(stripped).eq(lower.trimEnd('/')).or(trailingDotOrParent))
-                        prefix.isNotEmpty() ->
-                            addOr(stripped.eq(prefix.trimEnd('/')).or(trailingDotOrParent))
-                    }
+                budget.consumeWork(1)
+                val lower = prefix.lowercase()
+                when {
+                    lower == "/" || lower == "file:/" || lower == "file:///" ||
+                        lower == "file://localhost" || lower == "file://localhost/" ->
+                        addOr(
+                            pathField.like("/%").and(stripped.eq(""))
+                                .or(DSL.lower(stripped).eq("file:"))
+                                .or(DSL.lower(stripped).eq("file://localhost"))
+                                .or(trailingDotOrParent),
+                        )
+                    lower.startsWith("file://") ->
+                        addOr(DSL.lower(stripped).eq(lower.trimEnd('/')).or(trailingDotOrParent))
+                    prefix.isNotEmpty() ->
+                        addOr(stripped.eq(prefix.trimEnd('/')).or(trailingDotOrParent))
                 }
             } else {
                 budget.consumeWork(segs.size)
