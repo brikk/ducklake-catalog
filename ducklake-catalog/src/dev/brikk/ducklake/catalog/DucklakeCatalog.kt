@@ -743,10 +743,23 @@ interface DucklakeCatalog : AutoCloseable {
      * [existingFileDeletes] contains one snapshot-tagged replacement per existing data file with
      * inlined deletions through [readSnapshotId]. Each replacement must merge those inlined
      * positions with the file's active delete file; the catalog supersedes/schedules that old file
-     * and drains matching `ducklake_inlined_delete_<tableId>` rows. Rows newer than the caller's
-     * snapshot are never drained. Any conflicting inlined insert/delete, table deletion (including
-     * TRUNCATE), alteration/flush, or newer active delete file committed after [readSnapshotId]
-     * aborts the operation so the caller can rematerialize from a fresh read.
+     * and drains matching `ducklake_inlined_delete_<tableId>` rows. Replacements for retired data
+     * files (e.g. post-TRUNCATE) with no overlapping ended delete history are registered
+     * end-snapshotted at the data file's `end_snapshot`. Rows newer than the caller's snapshot are
+     * never drained. Any conflicting inlined insert/delete, table deletion (including TRUNCATE),
+     * alteration/flush, or newer active delete file committed after [readSnapshotId] aborts the
+     * operation so the caller can rematerialize from a fresh read.
+     *
+     * **Validation boundary:** the catalog verifies completeness, row/delete counts, row-id origins,
+     * snapshot bounds, path freshness/uniqueness (across data files, delete files, and deletion-queue
+     * entries), and non-overlapping delete-file history using bounded metadata queries only. It does
+     * not inspect physical Parquet files, so it cannot verify embedded row payloads, per-row IDs/tags,
+     * or physical delete-position sets. Because metadata summaries alone cannot distinguish true
+     * position overlap between an active delete file and `ducklake_inlined_delete_<tableId>` (which
+     * can arise under concurrent writers) from an omitted deletion, replacements whose `deleteCount`
+     * is not equal to `prior.delete_count + inlinedDistinctPositions` (or whose active prior has a
+     * `NULL` `delete_count`) fail closed with [DucklakeInvalidOperationException], leaving the
+     * catalog and inline sources unchanged.
      */
     fun flushInlinedDataWithSnapshots(
         tableId: Long,

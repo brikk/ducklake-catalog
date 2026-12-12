@@ -19,9 +19,12 @@ import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Instant
 
 internal class TestFlushInlinedDataValidation {
     @Nested inner class Local : FullContract({ LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB) })
+    @Nested inner class NativeQuack : FullContract({ LegacyWriteFixture.Duck(Spec11ReadRoute.NATIVE_QUACK) })
+    @Nested inner class JavaQuack : FullContract({ LegacyWriteFixture.Duck(Spec11ReadRoute.JAVA_QUACK) })
     @Nested inner class Postgres : FullContract({ LegacyWriteFixture.Postgres() })
 
     @Nested
@@ -203,10 +206,16 @@ internal class TestFlushInlinedDataValidation {
                         assertRejected(valid.copy(deleteFragment = null), "missing deleteFragment")
                         // Wrong deleteCount / delete snapshot bounds
                         assertRejected(valid.copy(deleteFragment = validDel.copy(deleteCount = 2L)), "deleteCount")
-                        assertRejected(
-                            valid.copy(deleteFragment = validDel.copy(embeddedSnapshotMin = s2)),
-                            "embeddedSnapshotMin",
-                        )
+                        assertThatThrownBy {
+                            c.flushInlinedDataWithSnapshots(
+                                plan.tableId,
+                                listOf(valid.copy(deleteFragment = validDel.copy(embeddedSnapshotMin = s2))),
+                                emptyList(),
+                                s3,
+                            )
+                        }.isInstanceOf(IllegalArgumentException::class.java)
+                            .hasMessageContaining("single-position")
+                        assertThat(c.currentSnapshotId).isEqualTo(s3)
                         assertRejected(
                             valid.copy(
                                 deleteFragment = validDel.copy(embeddedSnapshotMin = s2, embeddedSnapshotMax = s2),
@@ -433,6 +442,7 @@ internal class TestFlushInlinedDataValidation {
                         .containsExactly(listOf("1", "0"), listOf("2", "1"), listOf("3", "2"), listOf("4", "3"))
                 }
             }
+
     }
 
     @Test
@@ -554,6 +564,7 @@ internal class TestFlushInlinedDataValidation {
             }
         }
 
+
     companion object {
         internal data class TablePlan(
             val tableId: Long,
@@ -664,6 +675,26 @@ internal class TestFlushInlinedDataValidation {
                 deleteFragment = deleteFragment,
             )
         }
+
+        internal fun writePlainDelete(
+            f: LegacyWriteFixture,
+            deletePath: Path,
+            dataFilePath: String,
+            positions: List<Long>,
+        ): Long {
+            val escaped = dataFilePath.replace("'", "''")
+            val values = positions.sorted().joinToString(" UNION ALL ") { pos ->
+                "SELECT '$escaped'::VARCHAR AS file_path, $pos::BIGINT AS pos"
+            }
+            f.native(
+                "COPY ($values ORDER BY pos) TO '$deletePath' (FORMAT PARQUET, " +
+                    "FIELD_IDS {file_path: 2147483546, pos: 2147483545})",
+            )
+            return Files.size(deletePath)
+        }
+
+        internal fun scheduledPaths(c: JdbcDucklakeCatalog): List<String> =
+            c.listScheduledFileBatch(Instant.now().plusSeconds(3600), 100).map { it.path }.sorted()
 
         internal fun writeTaggedDelete(
             f: LegacyWriteFixture,

@@ -35,6 +35,7 @@ internal object FlushInlinedDataValidator {
     internal data class ValidatedFlush(
         val inlineTablesToDrain: List<InlinedDataTable>,
         val hasInlinedFileDeletesToDrain: Boolean,
+        val retiredDeleteEndSnapshots: Map<Long, Long> = emptyMap(),
     )
 
     private data class ExpectedInlineTable(
@@ -70,29 +71,21 @@ internal object FlushInlinedDataValidator {
             "flushInlinedDataWithSnapshots: negative read snapshot $readSnapshotId"
         }
         validateFlushedRowIdRanges(files)
-        val seenDataPaths = HashSet<String>(files.size)
-        val seenDeletePaths = HashSet<String>(files.size + existingFileDeletes.size)
         for (f in files) {
-            validateFlushedFileInput(f, readSnapshotId, seenDataPaths, seenDeletePaths)
+            validateFlushedFileInput(f, readSnapshotId)
         }
         val seenFileIds = HashSet<Long>(existingFileDeletes.size)
         for (deletion in existingFileDeletes) {
-            validateExistingFileDeleteInput(deletion, readSnapshotId, seenFileIds, seenDeletePaths)
+            validateExistingFileDeleteInput(deletion, readSnapshotId, seenFileIds)
         }
+        FlushInlinedPathValidator.validateDistinctInputPaths(files, existingFileDeletes)
     }
 
     private fun validateFlushedFileInput(
         f: FlushedInlinedFile,
         readSnapshotId: Long,
-        seenDataPaths: MutableSet<String>,
-        seenDeletePaths: MutableSet<String>,
     ) {
-        require(f.fragment.path.isNotBlank()) {
-            "flushInlinedDataWithSnapshots: output file path must not be blank"
-        }
-        require(seenDataPaths.add(f.fragment.path)) {
-            "flushInlinedDataWithSnapshots: duplicate output file path ${f.fragment.path}"
-        }
+        FlushInlinedPathValidator.validateInputPath(f.fragment.path, "output file")
         require(f.fragment.fileSizeBytes >= 0 && f.fragment.footerSize >= 0) {
             "flushInlinedDataWithSnapshots: negative size/footer for ${f.fragment.path}"
         }
@@ -102,16 +95,18 @@ internal object FlushInlinedDataValidator {
         require(f.beginSnapshot <= f.partialMax) {
             "flushInlinedDataWithSnapshots: begin > partial_max for ${f.fragment.path}"
         }
+        require(f.fragment.recordCount > 1L || f.beginSnapshot == f.partialMax) {
+            "flushInlinedDataWithSnapshots: single-row output ${f.fragment.path} cannot span " +
+                "[${f.beginSnapshot}, ${f.partialMax}]"
+        }
         require(f.partialMax <= readSnapshotId) {
             "flushInlinedDataWithSnapshots: partial_max ${f.partialMax} exceeds read snapshot " +
                 "$readSnapshotId for ${f.fragment.path}"
         }
         f.deleteFragment?.let { del ->
-            require(del.path.isNotBlank()) {
-                "flushInlinedDataWithSnapshots: delete fragment path for ${f.fragment.path} must not be blank"
-            }
-            require(seenDeletePaths.add(del.path)) {
-                "flushInlinedDataWithSnapshots: duplicate delete file path ${del.path}"
+            FlushInlinedPathValidator.validateInputPath(del.path, "delete fragment")
+            require(del.format.isNotBlank()) {
+                "flushInlinedDataWithSnapshots: delete fragment format for ${del.path} must not be blank"
             }
             require(del.hasEmbeddedSnapshots) {
                 "flushInlinedDataWithSnapshots: delete fragment for ${f.fragment.path} must carry embedded snapshot ids"
@@ -128,6 +123,10 @@ internal object FlushInlinedDataValidator {
             require(delMin >= 0 && delMin <= delMax) {
                 "flushInlinedDataWithSnapshots: invalid embedded snapshot range [$delMin, $delMax] on ${del.path}"
             }
+            require(del.deleteCount > 1L || delMin == delMax) {
+                "flushInlinedDataWithSnapshots: single-position delete fragment ${del.path} cannot span " +
+                    "[$delMin, $delMax]"
+            }
             require(delMin >= f.beginSnapshot) {
                 "flushInlinedDataWithSnapshots: delete fragment ${del.path} embeddedSnapshotMin $delMin " +
                     "precedes file beginSnapshot ${f.beginSnapshot}"
@@ -143,19 +142,16 @@ internal object FlushInlinedDataValidator {
         deletion: DucklakeDeleteFragment,
         readSnapshotId: Long,
         seenFileIds: MutableSet<Long>,
-        seenDeletePaths: MutableSet<String>,
     ) {
-        require(deletion.path.isNotBlank()) {
-            "flushInlinedDataWithSnapshots: existing-file delete path must not be blank"
+        FlushInlinedPathValidator.validateInputPath(deletion.path, "existing-file delete")
+        require(deletion.format.isNotBlank()) {
+            "flushInlinedDataWithSnapshots: existing-file delete format for ${deletion.path} must not be blank"
         }
         require(deletion.dataFileId >= 0) {
             "flushInlinedDataWithSnapshots: negative data_file_id ${deletion.dataFileId} on ${deletion.path}"
         }
         require(seenFileIds.add(deletion.dataFileId)) {
             "flushInlinedDataWithSnapshots: duplicate existing-file delete for data_file_id ${deletion.dataFileId}"
-        }
-        require(seenDeletePaths.add(deletion.path)) {
-            "flushInlinedDataWithSnapshots: duplicate delete file path ${deletion.path}"
         }
         require(deletion.deleteCount > 0) {
             "flushInlinedDataWithSnapshots: non-positive deleteCount ${deletion.deleteCount} on ${deletion.path}"
@@ -170,6 +166,10 @@ internal object FlushInlinedDataValidator {
         val max = deletion.embeddedSnapshotMax!!
         require(min >= 0 && min <= max) {
             "flushInlinedDataWithSnapshots: invalid embedded snapshot range [$min, $max] on ${deletion.path}"
+        }
+        require(deletion.deleteCount > 1L || min == max) {
+            "flushInlinedDataWithSnapshots: single-position existing-file delete ${deletion.path} cannot span " +
+                "[$min, $max]"
         }
         require(max <= readSnapshotId) {
             "flushInlinedDataWithSnapshots: delete ${deletion.path} contains a snapshot newer than " +
@@ -210,10 +210,17 @@ internal object FlushInlinedDataValidator {
         val tablesToDrain = validateInlinedDataTables(
             ctx, reads, tableId, files, readSnapshotId, currentSnapshotId,
         )
-        val hasDeletesToDrain = FlushInlinedDeleteValidator.validate(
+        val deleteValidation = FlushInlinedDeleteValidator.validate(
             ctx, reads, tableId, existingFileDeletes, readSnapshotId, currentSnapshotId,
         )
-        return ValidatedFlush(tablesToDrain, hasDeletesToDrain)
+        FlushInlinedPathValidator.validateFreshPathsInTransaction(
+            ctx, reads, tableId, files, existingFileDeletes,
+        )
+        return ValidatedFlush(
+            tablesToDrain,
+            deleteValidation.hasInlinedFileDeletesToDrain,
+            deleteValidation.retiredEndSnapshots,
+        )
     }
 
     private fun validateInlinedDataTables(

@@ -33,6 +33,11 @@ import java.util.TreeSet
  * using bounded aggregate/paged queries (never transferring individual deleted positions).
  */
 internal object FlushInlinedDeleteValidator {
+    internal data class DeleteValidationResult(
+        val hasInlinedFileDeletesToDrain: Boolean,
+        val retiredEndSnapshots: Map<Long, Long> = emptyMap(),
+    )
+
     private data class ExpectedInlinedFileDelete(
         val dataFileId: Long,
         val distinctPositions: Long,
@@ -50,9 +55,18 @@ internal object FlushInlinedDeleteValidator {
 
     private data class ActiveDeleteMeta(
         val dataFileId: Long,
+        val tableId: Long?,
         val beginSnapshot: Long?,
         val partialMax: Long?,
         val deleteCount: Long?,
+    )
+
+    private data class EndedDeleteMeta(
+        val dataFileId: Long,
+        val corruptCount: Long,
+        val newerEndCount: Long,
+        val foreignTableCount: Long,
+        val maxEndSnapshot: Long?,
     )
 
     fun validate(
@@ -62,7 +76,7 @@ internal object FlushInlinedDeleteValidator {
         replacements: List<DucklakeDeleteFragment>,
         readSnapshotId: Long,
         currentSnapshotId: Long,
-    ): Boolean {
+    ): DeleteValidationResult {
         val suppliedByFileId = replacements.associateBy { it.dataFileId }
         val name = "ducklake_inlined_delete_$tableId"
         if (!reads.dynamicTableExists(ctx, name)) {
@@ -70,7 +84,7 @@ internal object FlushInlinedDeleteValidator {
                 "flushInlinedDataWithSnapshots: existingFileDeletes cover data_file_ids ${suppliedByFileId.keys}, " +
                     "expected [] through read snapshot $readSnapshotId"
             }
-            return false
+            return DeleteValidationResult(hasInlinedFileDeletesToDrain = false)
         }
         val expectedByFileId = loadExpectedInlinedFileDeletes(
             ctx, reads, name, suppliedByFileId.keys, readSnapshotId, currentSnapshotId,
@@ -80,15 +94,19 @@ internal object FlushInlinedDeleteValidator {
                 "expected ${expectedByFileId.keys} through read snapshot $readSnapshotId"
         }
         if (expectedByFileId.isEmpty()) {
-            return false
+            return DeleteValidationResult(hasInlinedFileDeletesToDrain = false)
         }
+        val retiredEndSnapshots = LinkedHashMap<Long, Long>()
         for (chunk in expectedByFileId.keys.chunked(PAGE_SIZE)) {
             validateReplacementChunk(
                 ctx, reads.metadata, tableId, chunk, suppliedByFileId, expectedByFileId,
-                readSnapshotId, currentSnapshotId,
+                readSnapshotId, currentSnapshotId, retiredEndSnapshots,
             )
         }
-        return true
+        return DeleteValidationResult(
+            hasInlinedFileDeletesToDrain = true,
+            retiredEndSnapshots = retiredEndSnapshots,
+        )
     }
 
     private fun loadExpectedInlinedFileDeletes(
@@ -205,10 +223,12 @@ internal object FlushInlinedDeleteValidator {
         expectedByFileId: Map<Long, ExpectedInlinedFileDelete>,
         readSnapshotId: Long,
         currentSnapshotId: Long,
+        retiredEndSnapshots: MutableMap<Long, Long>,
     ) {
         assertNoDeleteNewerThanRead(ctx, metadata, fileIds, readSnapshotId)
         val dataFiles = loadDataFileMeta(ctx, metadata, tableId, fileIds)
-        val activeDeletesGrouped = loadActiveDeleteMeta(ctx, metadata, tableId, fileIds)
+        val activeDeletesGrouped = loadActiveDeleteMeta(ctx, metadata, fileIds)
+        val endedDeletesByFileId = loadEndedDeleteMeta(ctx, metadata, tableId, fileIds, readSnapshotId)
 
         for (id in fileIds) {
             val df = dataFiles[id]
@@ -224,15 +244,40 @@ internal object FlushInlinedDeleteValidator {
                 )
             }
             val activeDeletes = activeDeletesGrouped[id].orEmpty()
+            if (activeDeletes.any { it.tableId != tableId }) {
+                corrupt("Active delete file for data_file_id $id belongs to a foreign table instead of $tableId")
+            }
             if (activeDeletes.size > 1) {
                 corrupt("Multiple active delete files found for data_file_id $id on table $tableId")
             }
             val prior = activeDeletes.singleOrNull()
-            if (df.endSnapshot != null && prior == null) {
-                requireNoEndedDeleteHistory(ctx, metadata, tableId, id)
+            val rep = suppliedByFileId.getValue(id)
+            val repMin = rep.embeddedSnapshotMin!!
+            val repMax = rep.embeddedSnapshotMax!!
+            if (df.endSnapshot != null) {
+                if (prior != null) {
+                    corrupt("Retired data_file_id $id on table $tableId still has an active delete file")
+                }
+                if (df.endSnapshot <= dfBegin) {
+                    corrupt("Invalid retired data_file_id $id lifetime [$dfBegin, ${df.endSnapshot}) on table $tableId")
+                }
+                if (expected.maxSnapshot >= df.endSnapshot) {
+                    corrupt(
+                        "Inlined delete snapshot ${expected.maxSnapshot} is not before retirement snapshot " +
+                            "${df.endSnapshot} of data_file_id $id",
+                    )
+                }
+                requireValid(repMax < df.endSnapshot) {
+                    "flushInlinedDataWithSnapshots: existing-file delete ${rep.path} for retired data_file_id $id " +
+                        "has embeddedSnapshotMax $repMax at or after data file end_snapshot ${df.endSnapshot}"
+                }
+                retiredEndSnapshots[id] = df.endSnapshot
             }
+            validateNoOverlappingEndedDeleteHistory(
+                ctx, metadata, id, rep.path, repMin, endedDeletesByFileId[id], readSnapshotId, currentSnapshotId,
+            )
             validateReplacementAgainstPrior(
-                suppliedByFileId.getValue(id),
+                rep,
                 dfBegin,
                 dfRecordCount,
                 expected,
@@ -269,26 +314,68 @@ internal object FlushInlinedDeleteValidator {
     private fun loadActiveDeleteMeta(
         ctx: DSLContext,
         metadata: MetadataQuery,
-        tableId: Long,
         fileIds: List<Long>,
     ): Map<Long, List<ActiveDeleteMeta>> {
         val delfile = DUCKLAKE_DELETE_FILE.`as`("delfile")
         return metadata.fetch(
             ctx,
-            ctx.select(delfile.DATA_FILE_ID, delfile.BEGIN_SNAPSHOT, delfile.PARTIAL_MAX, delfile.DELETE_COUNT)
+            ctx.select(
+                delfile.DATA_FILE_ID,
+                delfile.TABLE_ID,
+                delfile.BEGIN_SNAPSHOT,
+                delfile.PARTIAL_MAX,
+                delfile.DELETE_COUNT,
+            )
                 .from(delfile)
-                .where(delfile.TABLE_ID.eq(tableId))
-                .and(delfile.DATA_FILE_ID.`in`(fileIds))
+                .where(delfile.DATA_FILE_ID.`in`(fileIds))
                 .and(delfile.END_SNAPSHOT.isNull),
         ) { r ->
             val id = r.get(0, Long::class.javaObjectType) ?: corrupt("NULL data_file_id in ducklake_delete_file")
             ActiveDeleteMeta(
                 dataFileId = id,
-                beginSnapshot = r.get(1, Long::class.javaObjectType),
-                partialMax = r.get(2, Long::class.javaObjectType),
-                deleteCount = r.get(3, Long::class.javaObjectType),
+                tableId = r.get(1, Long::class.javaObjectType),
+                beginSnapshot = r.get(2, Long::class.javaObjectType),
+                partialMax = r.get(3, Long::class.javaObjectType),
+                deleteCount = r.get(4, Long::class.javaObjectType),
             )
         }.groupBy { it.dataFileId }
+    }
+
+    private fun loadEndedDeleteMeta(
+        ctx: DSLContext,
+        metadata: MetadataQuery,
+        tableId: Long,
+        fileIds: List<Long>,
+        readSnapshotId: Long,
+    ): Map<Long, EndedDeleteMeta> {
+        val delfile = DUCKLAKE_DELETE_FILE.`as`("delfile")
+        val corruptCond = delfile.BEGIN_SNAPSHOT.isNull
+            .or(delfile.BEGIN_SNAPSHOT.lt(0L))
+            .or(delfile.END_SNAPSHOT.lt(delfile.BEGIN_SNAPSHOT))
+        val newerEnd = delfile.END_SNAPSHOT.gt(readSnapshotId)
+        val foreignTable = delfile.TABLE_ID.isNull.or(delfile.TABLE_ID.ne(tableId))
+        val one = DSL.inline(1)
+        val query = ctx.select(
+            delfile.DATA_FILE_ID.`as`("fid"),
+            DSL.count(DSL.`when`(corruptCond, one)).cast(Long::class.javaObjectType).`as`("corrupt_count"),
+            DSL.count(DSL.`when`(newerEnd, one)).cast(Long::class.javaObjectType).`as`("newer_end_count"),
+            DSL.count(DSL.`when`(foreignTable, one)).cast(Long::class.javaObjectType).`as`("foreign_table_count"),
+            DSL.max(delfile.END_SNAPSHOT).`as`("max_end_snapshot"),
+        )
+            .from(delfile)
+            .where(delfile.DATA_FILE_ID.`in`(fileIds))
+            .and(delfile.END_SNAPSHOT.isNotNull)
+            .groupBy(delfile.DATA_FILE_ID)
+        return metadata.fetch(ctx, query) { r ->
+            val id = r.get(0, Long::class.javaObjectType) ?: corrupt("NULL data_file_id in ducklake_delete_file")
+            EndedDeleteMeta(
+                dataFileId = id,
+                corruptCount = r.get(1, Long::class.javaObjectType) ?: 0L,
+                newerEndCount = r.get(2, Long::class.javaObjectType) ?: 0L,
+                foreignTableCount = r.get(3, Long::class.javaObjectType) ?: 0L,
+                maxEndSnapshot = r.get(4, Long::class.javaObjectType),
+            )
+        }.associateBy { it.dataFileId }
     }
 
     private fun validateDataFileMeta(
@@ -309,6 +396,12 @@ internal object FlushInlinedDeleteValidator {
         }
         val begin = dfBegin
         val recordCount = dfRecordCount
+        if (df.endSnapshot != null && df.endSnapshot < begin) {
+            corrupt(
+                "Invalid ducklake_data_file end_snapshot ${df.endSnapshot} < begin_snapshot $begin " +
+                    "for data_file_id ${df.dataFileId} on table $tableId",
+            )
+        }
         if (begin > readSnapshotId) {
             staleOrCorrupt(
                 ctx,
@@ -328,26 +421,42 @@ internal object FlushInlinedDeleteValidator {
         return begin to recordCount
     }
 
-    private fun requireNoEndedDeleteHistory(
+    private fun validateNoOverlappingEndedDeleteHistory(
         ctx: DSLContext,
         metadata: MetadataQuery,
-        tableId: Long,
         dataFileId: Long,
+        replacementPath: String,
+        replacementMinSnapshot: Long,
+        ended: EndedDeleteMeta?,
+        readSnapshotId: Long,
+        currentSnapshotId: Long,
     ) {
-        val delfile = DUCKLAKE_DELETE_FILE.`as`("delfile")
-        val hasEndedDelete = metadata.fetchOne(
-            ctx,
-            ctx.selectOne()
-                .from(delfile)
-                .where(delfile.TABLE_ID.eq(tableId))
-                .and(delfile.DATA_FILE_ID.eq(dataFileId))
-                .and(delfile.END_SNAPSHOT.isNotNull)
-                .limit(1),
-        ) != null
-        if (hasEndedDelete) {
+        if (ended == null) {
+            return
+        }
+        if (ended.corruptCount > 0 || ended.foreignTableCount > 0) {
+            corrupt("Corrupt ended delete-file metadata for data_file_id $dataFileId; cannot safely flush")
+        }
+        if (ended.newerEndCount > 0) {
+            staleOrCorrupt(
+                ctx,
+                metadata,
+                readSnapshotId,
+                currentSnapshotId,
+                "Transaction conflict - a delete file for data_file_id $dataFileId was superseded after " +
+                    "read snapshot $readSnapshotId. Re-materialize from the current snapshot; " +
+                    "this conflict is not retried.",
+                "Ended delete file for data_file_id $dataFileId carries end_snapshot newer than current snapshot " +
+                    "$readSnapshotId",
+            )
+        }
+        val maxEnded = ended.maxEndSnapshot
+            ?: corrupt("Missing max end_snapshot for ended delete files on data_file_id $dataFileId")
+        if (maxEnded > replacementMinSnapshot) {
             invalid(
-                "flushInlinedDataWithSnapshots: cannot safely replace inlined deletes for retired " +
-                    "data_file_id $dataFileId that already has end-snapshotted delete-file history",
+                "flushInlinedDataWithSnapshots: existing-file delete $replacementPath for data_file_id $dataFileId " +
+                    "with embeddedSnapshotMin $replacementMinSnapshot overlaps ended delete-file history ending at " +
+                    "snapshot $maxEnded",
             )
         }
     }
@@ -398,24 +507,27 @@ internal object FlushInlinedDeleteValidator {
             )
         }
         val priorCount = prior.deleteCount
-        if (priorCount != null && priorCount < 0) {
-            corrupt("Negative active delete file delete_count $priorCount for data_file_id $id")
+            ?: invalid(
+                "flushInlinedDataWithSnapshots: active delete file for data_file_id $id has NULL delete_count; " +
+                    "cannot verify replacement coverage from metadata alone",
+            )
+        if (priorCount <= 0) {
+            corrupt("Non-positive active delete file delete_count $priorCount for data_file_id $id")
         }
-        if (priorCount != null) {
-            if (priorCount > Long.MAX_VALUE - expected.distinctPositions) {
-                corrupt("Active delete file delete_count $priorCount overflows with inlined deletes for data_file_id $id")
-            }
-            val expectedTotal = priorCount + expected.distinctPositions
-            requireValid(rep.deleteCount == expectedTotal) {
-                "flushInlinedDataWithSnapshots: existing-file delete ${rep.path} for data_file_id $id has " +
-                    "deleteCount ${rep.deleteCount}, expected $expectedTotal " +
-                    "(prior $priorCount + inlined ${expected.distinctPositions})"
-            }
-        } else {
-            requireValid(rep.deleteCount >= expected.distinctPositions) {
-                "flushInlinedDataWithSnapshots: existing-file delete ${rep.path} for data_file_id $id has " +
-                    "deleteCount ${rep.deleteCount}, expected at least ${expected.distinctPositions}"
-            }
+        if (priorPartialMax != null && priorCount == 1L && priorPartialMax != priorBegin) {
+            corrupt(
+                "Single-position active delete file for data_file_id $id cannot span [$priorBegin, $priorPartialMax]",
+            )
+        }
+        if (priorCount > Long.MAX_VALUE - expected.distinctPositions) {
+            corrupt("Active delete file delete_count $priorCount overflows with inlined deletes for data_file_id $id")
+        }
+        val expectedTotal = priorCount + expected.distinctPositions
+        requireValid(rep.deleteCount == expectedTotal) {
+            "flushInlinedDataWithSnapshots: existing-file delete ${rep.path} for data_file_id $id has " +
+                "deleteCount ${rep.deleteCount}, expected $expectedTotal " +
+                "(prior $priorCount + inlined ${expected.distinctPositions}); metadata-only validation cannot " +
+                "distinguish overlapping delete positions from omitted deletions"
         }
         val expectedMin = minOf(priorBegin, expected.minSnapshot)
         requireValid(repMin == expectedMin) {
@@ -428,8 +540,15 @@ internal object FlushInlinedDeleteValidator {
                 "flushInlinedDataWithSnapshots: existing-file delete ${rep.path} for data_file_id $id has " +
                     "embeddedSnapshotMax $repMax, expected $expectedMax"
             }
+        } else if (priorCount == 1L) {
+            // A single-position prior delete file can carry only one snapshot (priorBegin).
+            val expectedMax = maxOf(priorBegin, expected.maxSnapshot)
+            requireValid(repMax == expectedMax) {
+                "flushInlinedDataWithSnapshots: existing-file delete ${rep.path} for data_file_id $id has " +
+                    "embeddedSnapshotMax $repMax, expected $expectedMax"
+            }
         } else {
-            // A prior delete file with NULL partial_max may be either a 2-column plain file at
+            // A multi-position prior delete file with NULL partial_max may be either a 2-column plain file at
             // priorBegin or an upstream multi-snapshot flush delete file spanning [priorBegin, readSnapshotId].
             val minExpectedMax = maxOf(priorBegin, expected.maxSnapshot)
             requireValid(repMax in minExpectedMax..readSnapshotId) {
