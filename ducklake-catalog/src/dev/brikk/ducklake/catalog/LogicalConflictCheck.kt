@@ -162,7 +162,7 @@ internal object LogicalConflictCheck {
         }
     }
 
-    private fun checkTableActive(
+    fun checkTableActive(
         ctx: DSLContext,
         snapshotId: Long,
         tableId: Long,

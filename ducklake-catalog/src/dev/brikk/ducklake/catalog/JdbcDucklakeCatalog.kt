@@ -1948,9 +1948,19 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         val existingStats: DucklakeTableStatsRecord? = ctx.selectFrom(tabstats)
             .where(tabstats.TABLE_ID.eq(tableId))
             .fetchOne()
-        val initialRowId: Long = resolveRowIdStartAndValidateStats(
-            ctx, tableId, mode, preservedRowIdStart, existingStats, batchRecords, batchFileSize,
-        )
+        val initialRowId = try {
+            resolveRowIdStartAndValidateStats(
+                ctx, tableId, mode, preservedRowIdStart, existingStats, batchRecords, batchFileSize,
+            )
+        } catch (e: DucklakeCatalogCorruptionException) {
+            // DROP removes statistics. Under READ COMMITTED a concurrent writer can also
+            // advance the allocator between the stats read and the active-file check.
+            val snapshot = tx.getCurrentSnapshotId()
+            val operation = "register files on table $tableId"
+            ensureSnapshotLineageUnchanged(ctx, snapshot, operation)
+            LogicalConflictCheck.checkTableActive(ctx, snapshot, tableId, "file registration", operation)
+            throw e
+        }
         val initializeColumnStats = existingStats == null && !ctx.fetchExists(
             ctx.selectOne().from(file).where(file.TABLE_ID.eq(tableId)).and(activeAt(file, tx.getCurrentSnapshotId())),
         ) && !hasInlinedTables(ctx, tableId)
