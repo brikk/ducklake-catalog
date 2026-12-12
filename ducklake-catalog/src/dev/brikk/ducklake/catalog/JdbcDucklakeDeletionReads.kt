@@ -166,8 +166,7 @@ internal class JdbcDucklakeDeletionReads(
         }
 
         private fun validateDelete(row: DucklakeDeleteFileRecord, dataFileId: Long) {
-            reads.requireReadDescriptor(listOf(row.deleteFileId, row.tableId, row.dataFileId, row.beginSnapshot,
-                row.path, row.pathIsRelative, row.format, row.footerSize))
+            requireDeleteDescriptor(row)
             if (row.tableId != tableId || row.dataFileId != dataFileId) {
                 corrupt("Deletion candidate has a foreign delete-file owner")
             }
@@ -268,14 +267,33 @@ internal class JdbcDucklakeDeletionReads(
                     previous = previousDelete(deletesByDataFileId, orZero(dataFile.dataFileId), end))
             }
 
+    private fun requireDeleteDescriptor(row: DucklakeDeleteFileRecord) {
+        reads.requireReadDescriptor(
+            listOf(
+                row.deleteFileId, row.tableId, row.dataFileId, row.beginSnapshot,
+                row.path, row.pathIsRelative, row.format,
+            ),
+            optionalNonNegative = listOf(row.footerSize),
+        )
+    }
+
     private fun buildDeletion(
         snapshotId: Long,
         dataFile: DucklakeDataFileRecord,
         fullFileDelete: Boolean,
         current: DucklakeDeleteFileRecord?,
         previous: DucklakeDeleteFileRecord?,
-    ): DucklakeChangeFeedDeletion =
-        DucklakeChangeFeedDeletion(
+    ): DucklakeChangeFeedDeletion {
+        reads.requireReadDescriptor(
+            listOf(
+                dataFile.dataFileId, dataFile.tableId, dataFile.beginSnapshot, dataFile.path,
+                dataFile.pathIsRelative, dataFile.fileFormat, dataFile.recordCount, dataFile.fileSizeBytes,
+            ),
+            optionalNonNegative = listOf(dataFile.footerSize),
+        )
+        current?.let(::requireDeleteDescriptor)
+        previous?.let(::requireDeleteDescriptor)
+        return DucklakeChangeFeedDeletion(
             snapshotId,
             orZero(dataFile.beginSnapshot),
             dataFile.path!!,
@@ -297,4 +315,5 @@ internal class JdbcDucklakeDeletionReads(
             previous?.footerSize,
             previous?.partialMax,
         )
+    }
 }

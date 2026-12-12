@@ -207,6 +207,119 @@ internal class TestSpec11DeletionPages {
         }
 
         @Test
+        fun nullFooterHintsAreReadableWithoutAllowingNegativeSizesOrWeakeningRequiredFields() {
+            fixture().use { f ->
+                val s = seed(f)
+                val originalDataFileSize =
+                    f.metadataRows("SELECT file_size_bytes FROM ducklake_data_file WHERE data_file_id=${s.fileId}")
+                        .single().single()!!.toLong()
+                val originalDeleteFormat =
+                    f.metadataRows("SELECT format FROM ducklake_delete_file WHERE delete_file_id=${s.deleteId}")
+                        .single().single()!!
+
+                f.metadata("UPDATE ducklake_data_file SET footer_size=NULL")
+                f.metadata("UPDATE ducklake_delete_file SET footer_size=NULL")
+
+                f.reader().use { c ->
+                    c.readSession(
+                        Supplier {
+                            val active = c.getDataFiles(s.tableId, s.snapshot)
+                            val activePage = c.getDataFilesPage(s.tableId, s.snapshot, null, 1)
+                            assertThat(active).hasSize(1)
+                            assertThat(active.single().footerSize).isZero()
+                            assertThat(active.single().deleteFileFooterSize).isNull()
+                            assertThat(activePage.map { it.dataFile }).containsExactlyElementsOf(active)
+
+                            val added = c.getDataFilesAddedBetween(s.tableId, 0, s.snapshot)
+                            val addedPage = c.getDataFilesAddedBetweenPage(s.tableId, 0, s.snapshot, null, 1)
+                            assertThat(added).hasSize(1)
+                            assertThat(added.single().footerSize).isZero()
+                            assertThat(added.single().deleteFileFooterSize).isNull()
+                            assertThat(addedPage.map { it.dataFile }).containsExactlyElementsOf(added)
+
+                            val byIds = c.getDataFilesByIds(s.tableId, listOf(s.fileId))
+                            val byIdsBatch = c.getDataFilesByIdsBatch(s.tableId, listOf(s.fileId))
+                            assertThat(byIds).hasSize(1)
+                            assertThat(byIds.single().footerSize).isZero()
+                            assertThat(byIdsBatch).containsExactlyElementsOf(byIds)
+
+                            val deletions = c.getDeletionsBetween(s.tableId, s.snapshot, s.snapshot)
+                            val deletionPage = c.getDeletionsBetweenPage(s.tableId, s.snapshot, s.snapshot, null, 1)
+                            assertThat(deletions).hasSize(1)
+                            assertThat(deletions.single().dataFileFooterSize).isZero()
+                            assertThat(deletions.single().currentDeleteFooterSize).isNull()
+                            assertThat(deletions.single().previousDeleteFooterSize).isNull()
+                            assertThat(deletionPage.map { it.deletion }).containsExactlyElementsOf(deletions)
+                        }
+                    )
+                }
+                assertThat(f.native("SELECT count(*) FROM lake.t")).containsExactly(listOf("90"))
+
+                // Negative data footer_size must remain rejected on all data, paged, and CDC paths.
+                f.metadata("UPDATE ducklake_data_file SET footer_size=-1")
+                assertAllDataAndDeleteReadsCorrupt(f, s)
+
+                // Negative delete footer_size must remain rejected on delete-bearing paths.
+                f.metadata("UPDATE ducklake_data_file SET footer_size=NULL")
+                f.metadata("UPDATE ducklake_delete_file SET footer_size=-1")
+                assertDeleteReadsCorruptWhileDataOnlyReadsSucceed(f, s)
+
+                // Other required fields must not be weakened by nullable footer_size.
+                f.metadata("UPDATE ducklake_delete_file SET footer_size=NULL")
+                f.metadata("UPDATE ducklake_data_file SET file_size_bytes=NULL")
+                assertAllDataAndDeleteReadsCorrupt(f, s)
+
+                f.metadata("UPDATE ducklake_data_file SET file_size_bytes=$originalDataFileSize")
+                f.metadata("UPDATE ducklake_delete_file SET format=NULL")
+                assertDeleteReadsCorruptWhileDataOnlyReadsSucceed(f, s)
+
+                f.metadata("UPDATE ducklake_delete_file SET format=${q(originalDeleteFormat)}")
+            }
+        }
+
+        private fun assertAllDataAndDeleteReadsCorrupt(f: ReadAcceptanceFixture, s: Seed) {
+            f.reader().use { c ->
+                c.readSession(
+                    Supplier {
+                        for (read in listOf<() -> Any?>(
+                            { c.getDataFiles(s.tableId, s.snapshot) },
+                            { c.getDataFilesPage(s.tableId, s.snapshot, null, 1) },
+                            { c.getDataFilesAddedBetween(s.tableId, 0, s.snapshot) },
+                            { c.getDataFilesAddedBetweenPage(s.tableId, 0, s.snapshot, null, 1) },
+                            { c.getDataFilesByIds(s.tableId, listOf(s.fileId)) },
+                            { c.getDataFilesByIdsBatch(s.tableId, listOf(s.fileId)) },
+                            { c.getDeletionsBetween(s.tableId, s.snapshot, s.snapshot) },
+                            { c.getDeletionsBetweenPage(s.tableId, s.snapshot, s.snapshot, null, 1) },
+                        )) {
+                            assertThatThrownBy { read() }
+                                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                        }
+                    }
+                )
+            }
+        }
+
+        private fun assertDeleteReadsCorruptWhileDataOnlyReadsSucceed(f: ReadAcceptanceFixture, s: Seed) {
+            f.reader().use { c ->
+                c.readSession(
+                    Supplier {
+                        for (read in listOf<() -> Any?>(
+                            { c.getDataFiles(s.tableId, s.snapshot) },
+                            { c.getDataFilesPage(s.tableId, s.snapshot, null, 1) },
+                            { c.getDeletionsBetween(s.tableId, s.snapshot, s.snapshot) },
+                            { c.getDeletionsBetweenPage(s.tableId, s.snapshot, s.snapshot, null, 1) },
+                        )) {
+                            assertThatThrownBy { read() }
+                                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                        }
+                        assertThat(c.getDataFilesAddedBetweenPage(s.tableId, 0, s.snapshot, null, 1)).hasSize(1)
+                        assertThat(c.getDataFilesByIdsBatch(s.tableId, listOf(s.fileId))).hasSize(1)
+                    }
+                )
+            }
+        }
+
+        @Test
         fun negativeStoredRowIdentityCannotEscapeThroughFilePagesCdcOrLookupBatches() {
             fixture().use { f ->
                 val s = seed(f)
@@ -355,6 +468,44 @@ internal class TestSpec11DeletionPages {
     }
 
     interface NativeContract : Contract {
+        @Test
+        fun retiredFilesWithNullOrNegativePredecessorFooterHintsAreHandledStrictly() {
+            fixture().use { f ->
+                val first = seed(f)
+                f.native("TRUNCATE lake.t")
+                val retired = head(f)
+                f.metadata("UPDATE ducklake_data_file SET footer_size=NULL")
+                f.metadata("UPDATE ducklake_delete_file SET footer_size=NULL")
+                f.reader().use { c ->
+                    c.readSession(
+                        Supplier {
+                            val paged = candidates(c, first.tableId, first.snapshot, retired)
+                            val unpaged = c.getDeletionsBetween(first.tableId, first.snapshot, retired)
+                            assertThat(paged.map { it.deletion }).containsExactlyInAnyOrderElementsOf(unpaged)
+                            val full = paged.single { it.cursor.fullFileDelete }.deletion
+                            assertThat(full.dataFileFooterSize).isZero()
+                            assertThat(full.currentDeleteFooterSize).isNull()
+                            assertThat(full.previousDeletePath).isNotNull()
+                            assertThat(full.previousDeleteFooterSize).isNull()
+                        }
+                    )
+                }
+                f.metadata("UPDATE ducklake_delete_file SET footer_size=-1")
+                f.reader().use { c ->
+                    c.readSession(
+                        Supplier {
+                            assertThatThrownBy {
+                                c.getDeletionsBetweenPage(first.tableId, retired, retired, null, 1)
+                            }.isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                            assertThatThrownBy {
+                                c.getDeletionsBetween(first.tableId, retired, retired)
+                            }.isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                        }
+                    )
+                }
+            }
+        }
+
         @Test
         fun cumulativePredecessorsAndFullRetirementsKeepBothCursorPhasesAndWindowStates() {
             fixture().use { f ->

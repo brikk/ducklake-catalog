@@ -275,6 +275,23 @@ class TestJacksonWireFormat {
     }
 
     @Test
+    fun dataFileUnknownFooterHintsPreserveZeroAndNullAcrossWireRoundTrip() {
+        val instance = DucklakeDataFile(
+            1L, 2L, 3L, null, 5L, "f.parquet", true, "parquet",
+            100L, 1024L, 0L, 0L, null, "del.puffin",
+            true, null, "puffin",
+            null,
+        )
+        val c = codec(DucklakeDataFile::class.java)
+        val json = c.toJson(instance)
+        assertThat(json).contains("\"footerSize\":0").doesNotContain("deleteFileFooterSize")
+        val decoded = c.fromJson(json)
+        assertThat(decoded).isEqualTo(instance)
+        assertThat(decoded.footerSize).isZero()
+        assertThat(decoded.deleteFileFooterSize).isNull()
+    }
+
+    @Test
     fun snapshotChangeOptionalPresent() {
         val instance = DucklakeSnapshotChange(
             1L, "made", "me",

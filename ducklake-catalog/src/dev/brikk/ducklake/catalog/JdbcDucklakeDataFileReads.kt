@@ -134,16 +134,22 @@ internal class JdbcDucklakeDataFileReads(private val reads: JdbcDucklakeReadCont
         }
 
         private fun requireDescriptors(r: Record) {
-            reads.requireReadDescriptor(listOf(
-                r.get(file.DATA_FILE_ID), r.get(file.TABLE_ID), r.get(file.BEGIN_SNAPSHOT),
-                r.get(dataFilePath), r.get(dataFilePathIsRelative), r.get(file.FILE_FORMAT), r.get(file.RECORD_COUNT),
-                r.get(file.FILE_SIZE_BYTES), r.get(dataFileFooterSize),
-            ))
+            reads.requireReadDescriptor(
+                listOf(
+                    r.get(file.DATA_FILE_ID), r.get(file.TABLE_ID), r.get(file.BEGIN_SNAPSHOT),
+                    r.get(dataFilePath), r.get(dataFilePathIsRelative), r.get(file.FILE_FORMAT),
+                    r.get(file.RECORD_COUNT), r.get(file.FILE_SIZE_BYTES),
+                ),
+                optionalNonNegative = listOf(r.get(dataFileFooterSize)),
+            )
             if (r.get(delfile.DELETE_FILE_ID) != null) {
-                reads.requireReadDescriptor(listOf(
-                    r.get(delfile.DELETE_FILE_ID), r.get(deleteFilePath), r.get(deleteFilePathIsRelative),
-                    r.get(deleteFileFooterSize), r.get(delfile.FORMAT),
-                ))
+                reads.requireReadDescriptor(
+                    listOf(
+                        r.get(delfile.DELETE_FILE_ID), r.get(deleteFilePath), r.get(deleteFilePathIsRelative),
+                        r.get(delfile.FORMAT),
+                    ),
+                    optionalNonNegative = listOf(r.get(deleteFileFooterSize)),
+                )
             }
             if (paged) {
                 requirePagedDataIdentity(
@@ -239,8 +245,13 @@ internal class JdbcDucklakeDataFileReads(private val reads: JdbcDucklakeReadCont
     }
 
     private fun toDataFileNoDelete(r: DucklakeDataFileRecord): DucklakeDataFile {
-        reads.requireReadDescriptor(listOf(r.dataFileId, r.tableId, r.beginSnapshot, r.path, r.pathIsRelative,
-            r.fileFormat, r.recordCount, r.fileSizeBytes, r.footerSize))
+        reads.requireReadDescriptor(
+            listOf(
+                r.dataFileId, r.tableId, r.beginSnapshot, r.path, r.pathIsRelative,
+                r.fileFormat, r.recordCount, r.fileSizeBytes,
+            ),
+            optionalNonNegative = listOf(r.footerSize),
+        )
         return DucklakeDataFile(
             orZero(r.dataFileId),
             orZero(r.tableId),

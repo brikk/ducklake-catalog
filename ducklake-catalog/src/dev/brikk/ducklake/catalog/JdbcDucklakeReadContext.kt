@@ -128,14 +128,14 @@ internal class JdbcDucklakeReadContext(
         if (!snapshotVisible(snapshotId)) invalidRichMetadata("Read-page snapshot is not visible in this owned view")
     }
 
-    fun requireReadDescriptor(values: List<Any?>) {
+    fun requireReadDescriptor(values: List<Any?>, optionalNonNegative: List<Long?> = emptyList()) {
         if (!strictReads) return
         if (values.any { it == null }) {
             throw DucklakeCatalogCorruptionException(
                 "NULL required opt-in file descriptor value; cannot fabricate zero/false",
             )
         }
-        if (values.filterIsInstance<Long>().any { it < 0 }) {
+        if (values.filterIsInstance<Long>().any { it < 0 } || optionalNonNegative.filterNotNull().any { it < 0 }) {
             throw DucklakeCatalogCorruptionException("Negative opt-in file descriptor count/identity")
         }
     }
