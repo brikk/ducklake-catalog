@@ -7,8 +7,28 @@ internal interface LegacyWriteFixture : AutoCloseable {
     fun metadata(sql: String)
     fun native(sql: String): List<List<String?>>
 
+    // The local fixture explicitly attaches the metadata catalog as "meta".
+    val nativeMetadataName: String get() = if (this is Duck) "meta" else "__ducklake_metadata_lake"
+
+    fun writeParquet(sql: String) {
+        // COPY needs no lake attachment. An active local catalog reader already owns metadata.db.
+        java.sql.DriverManager.getConnection("jdbc:duckdb:").use { connection ->
+            connection.createStatement().use { it.execute(sql) }
+        }
+    }
+
     class Duck(route: Spec11ReadRoute) : LegacyWriteFixture {
         private val fixture = Spec11DuckDbBackendFixture(route, formatVersion = "1.0")
+        fun nextRowId(tableId: Long): String? = fixture.metadataConnection().use { connection ->
+            connection.createStatement().use { statement ->
+                statement.executeQuery("SELECT next_row_id FROM ducklake_table_stats WHERE table_id = $tableId").use {
+                    check(it.next())
+                    val value = it.getString(1)
+                    check(!it.next())
+                    value
+                }
+            }
+        }
         override fun seed() = fixture.native("SELECT 1")
         override fun reader() = fixture.reader(enableFinal11Reads = false)
         override fun metadata(sql: String) = fixture.metadata(sql)

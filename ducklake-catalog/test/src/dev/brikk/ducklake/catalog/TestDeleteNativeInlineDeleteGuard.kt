@@ -31,7 +31,7 @@ internal class TestDeleteNativeInlineDeleteGuard {
 
     abstract class Contract(private val fixture: () -> LegacyWriteFixture) {
         @Test
-        fun staleDeleteAndMergeRejectNewerNativeInlineDeleteOnSameFile() = fixture().use { f ->
+        fun staleDeleteAndMergeRejectNewerNativeInlineDeleteOnSameFile(): Unit = fixture().use { f ->
             val plan = seed(f)
             // Native inline delete on fileA after plan.snapshot (baseline ledger {fileA=[row]}).
             f.native("DELETE FROM lake.t WHERE id = 2")
@@ -70,7 +70,7 @@ internal class TestDeleteNativeInlineDeleteGuard {
         }
 
         @Test
-        fun priorNativeInlineDeleteAtOrBeforeReadSnapshotRemainsAllowed() = fixture().use { f ->
+        fun priorNativeInlineDeleteAtOrBeforeReadSnapshotRemainsAllowed(): Unit = fixture().use { f ->
             val plan = seed(f)
             f.native("DELETE FROM lake.t WHERE id = 2")
             val afterInline = f.reader().use { it.currentSnapshotId }
@@ -97,7 +97,7 @@ internal class TestDeleteNativeInlineDeleteGuard {
         }
 
         @Test
-        fun newerNativeInlineDeleteOnDisjointFileDoesNotConflict() = fixture().use { f ->
+        fun newerNativeInlineDeleteOnDisjointFileDoesNotConflict(): Unit = fixture().use { f ->
             val plan = seed(f)
             // Native inline delete touches fileB (id = 5), while JVM deletes from fileA using older plan.snapshot.
             f.native("DELETE FROM lake.t WHERE id = 5")
@@ -123,7 +123,7 @@ internal class TestDeleteNativeInlineDeleteGuard {
         }
 
         @Test
-        fun malformedInlineDeleteLedgerRejectsDeleteFailClosed() = fixture().use { f ->
+        fun malformedInlineDeleteLedgerRejectsDeleteFailClosed(): Unit = fixture().use { f ->
             val plan = seed(f)
             f.native("DELETE FROM lake.t WHERE id = 2")
             val deletedSnap = f.reader().use { it.currentSnapshotId }
@@ -157,7 +157,7 @@ internal class TestDeleteNativeInlineDeleteGuard {
     }
 
     @Test
-    fun retryAttemptRechecksNewerNativeInlineDeleteBeforePublishing() = LegacyWriteFixture.Postgres().use { f ->
+    fun retryAttemptRechecksNewerNativeInlineDeleteBeforePublishing(): Unit = LegacyWriteFixture.Postgres().use { f ->
         val plan = seed(f)
         f.reader().use { c ->
             val attempts = AtomicInteger()
@@ -232,7 +232,7 @@ internal class TestDeleteNativeInlineDeleteGuard {
             val rows = positions.sorted().joinToString(" UNION ALL ") { pos ->
                 "SELECT '${dataFilePath.replace("'", "''")}' AS file_path, ${pos}::BIGINT AS pos"
             }
-            f.native("COPY (SELECT * FROM ($rows) ORDER BY pos) TO '$dest' (FORMAT PARQUET)")
+            f.writeParquet("COPY (SELECT * FROM ($rows) ORDER BY pos) TO '$dest' (FORMAT PARQUET)")
             return Files.size(dest)
         }
     }

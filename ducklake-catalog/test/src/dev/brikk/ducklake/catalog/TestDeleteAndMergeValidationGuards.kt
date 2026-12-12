@@ -57,7 +57,7 @@ internal class TestDeleteAndMergeValidationGuards {
 
     abstract class Contract(private val fixture: () -> LegacyWriteFixture) {
         @Test
-        fun rejectsDuplicateTargetsAcrossPlainAndTaggedOnDeleteAndMerge() = fixture().use { f ->
+        fun rejectsDuplicateTargetsAcrossPlainAndTaggedOnDeleteAndMerge(): Unit = fixture().use { f ->
             val (tableId, colId, files) = seedTwoFiles(f)
             val targetId = files[0].dataFileId
             f.reader().use { c ->
@@ -116,7 +116,7 @@ internal class TestDeleteAndMergeValidationGuards {
         }
 
         @Test
-        fun rejectsInvalidReadSnapshotFutureTagNegativeMetricsAndStaleTagWithoutRetiringPrior() = fixture().use { f ->
+        fun rejectsInvalidReadSnapshotFutureTagNegativeMetricsAndStaleTagWithoutRetiringPrior(): Unit = fixture().use { f ->
             val (tableId, colId, files) = seedTwoFiles(f)
             val targetId = files[0].dataFileId
             f.reader().use { c ->
@@ -187,7 +187,7 @@ internal class TestDeleteAndMergeValidationGuards {
         }
 
         @Test
-        fun preservesValidLegacyTaggedMixedDistinctTargetsAndOlderReadSnapshotInterop() = fixture().use { f ->
+        fun preservesValidLegacyTaggedMixedDistinctTargetsAndOlderReadSnapshotInterop(): Unit = fixture().use { f ->
             val (tableId, _, files) = seedTwoFiles(f)
             val fileA = files[0]
             val fileB = files[1]
@@ -262,7 +262,7 @@ internal class TestDeleteAndMergeValidationGuards {
         }
 
         @Test
-        fun rejectsTaggedHistoryResurrectionEndedOverlapTargetBeginAfterReadAndPathReuse() = fixture().use { f ->
+        fun rejectsTaggedHistoryResurrectionEndedOverlapTargetBeginAfterReadAndPathReuse(): Unit = fixture().use { f ->
             f.native(
                 "CALL lake.set_option('data_inlining_row_limit', 0); " +
                     "CREATE TABLE lake.del_hist(id INTEGER); " +
@@ -485,7 +485,7 @@ internal class TestDeleteAndMergeValidationGuards {
         private fun deleteFileRows(f: LegacyWriteFixture, tableId: Long): List<List<String?>> =
             f.native(
                 "SELECT delete_file_id, path, begin_snapshot, end_snapshot, partial_max " +
-                    "FROM __ducklake_metadata_lake.ducklake_delete_file " +
+                    "FROM ${f.nativeMetadataName}.ducklake_delete_file " +
                     "WHERE table_id = $tableId ORDER BY delete_file_id",
             )
 
@@ -515,7 +515,7 @@ internal class TestDeleteAndMergeValidationGuards {
             val rows = positions.sorted().joinToString(" UNION ALL ") { pos ->
                 "SELECT '${dataFilePath.replace("'", "''")}' AS file_path, ${pos}::BIGINT AS pos"
             }
-            f.native("COPY (SELECT * FROM ($rows) ORDER BY pos) TO '$dest' (FORMAT PARQUET)")
+            f.writeParquet("COPY (SELECT * FROM ($rows) ORDER BY pos) TO '$dest' (FORMAT PARQUET)")
             return Files.size(dest)
         }
 
@@ -529,7 +529,7 @@ internal class TestDeleteAndMergeValidationGuards {
                 "SELECT '${dataFilePath.replace("'", "''")}' AS file_path, ${pos}::BIGINT AS pos, " +
                     "${snap}::BIGINT AS _ducklake_internal_snapshot_id"
             }
-            f.native("COPY (SELECT * FROM ($rows) ORDER BY pos) TO '$dest' (FORMAT PARQUET)")
+            f.writeParquet("COPY (SELECT * FROM ($rows) ORDER BY pos) TO '$dest' (FORMAT PARQUET)")
             return Files.size(dest)
         }
     }

@@ -30,7 +30,7 @@ internal class TestPartialRewriteInvariants {
 
     abstract class Contract(private val fixture: () -> LegacyWriteFixture) {
         @Test
-        fun enforcesCardinalityEndpointsCoverageAndPathUniquenessWhilePreservingValidSplits() =
+        fun enforcesCardinalityEndpointsCoverageAndPathUniquenessWhilePreservingValidSplits(): Unit =
             fixture().use { f ->
                 f.seed()
                 f.reader().use { c ->
@@ -239,7 +239,7 @@ internal class TestPartialRewriteInvariants {
             }
 
         @Test
-        fun greedyAssignmentRejectsEndpointOverdemandAndAcceptsNestedValidGaps() = fixture().use { f ->
+        fun greedyAssignmentRejectsEndpointOverdemandAndAcceptsNestedValidGaps(): Unit = fixture().use { f ->
             f.seed()
             f.reader().use { c ->
                 // Astra counterexample: sources 3:1 and 5:3, two 2-row outputs [3,5] both demand a row from 3.

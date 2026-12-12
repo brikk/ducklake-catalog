@@ -33,7 +33,7 @@ internal class TestRowIdentityAndRewriteGuards {
 
     abstract class Contract(private val fixture: () -> LegacyWriteFixture) {
         @Test
-        fun missingNullAndNegativeAllocatorFailClosedOnPopulatedTablesWhilePreservingFreshFirstInsert() =
+        fun missingNullAndNegativeAllocatorFailClosedOnPopulatedTablesWhilePreservingFreshFirstInsert(): Unit =
             fixture().use { f ->
                 f.seed()
                 val (freshId, freshCol) = f.reader().use { c ->
@@ -146,7 +146,7 @@ internal class TestRowIdentityAndRewriteGuards {
             }
 
         @Test
-        fun rejectsNegativeCountsAndAllocatorOverflowWhileAllowingExactBoundary() = fixture().use { f ->
+        fun rejectsNegativeCountsAndAllocatorOverflowWhileAllowingExactBoundary(): Unit = fixture().use { f ->
             f.seed()
             val seed = f.reader().use { c ->
                 c.createTable("main", "bounds_t", listOf(TableColumnSpec.leaf("id", "int32", true)), null, null)
@@ -194,17 +194,11 @@ internal class TestRowIdentityAndRewriteGuards {
             assertThat(nextRowId(f, tableId)).isEqualTo("5")
 
             // Legacy negative footerSize hint is treated as absent and persisted as SQL NULL on write.
-            f.reader().use { c ->
+            val writtenId = f.reader().use { c ->
                 val negFooterInsert = DucklakeWriteFragment("neg-footer-hint.parquet", 100L, -1L, 1L, emptyList())
                 c.commitInsert(tableId, listOf(negFooterInsert))
                 val written = c.getDataFiles(tableId, c.currentSnapshotId).single { it.path == "neg-footer-hint.parquet" }
                 assertThat(written.footerSize).isEqualTo(0L)
-                assertThat(
-                    f.native(
-                        "SELECT footer_size FROM __ducklake_metadata_lake.ducklake_data_file " +
-                            "WHERE data_file_id = ${written.dataFileId}",
-                    ),
-                ).containsExactly(listOf(null))
 
                 val snap = c.currentSnapshotId
                 c.commitDelete(
@@ -216,11 +210,11 @@ internal class TestRowIdentityAndRewriteGuards {
                     c.getDataFiles(tableId, c.currentSnapshotId).single { it.dataFileId == written.dataFileId }
                         .deleteFileFooterSize,
                 ).isNull()
+                written.dataFileId
+            }
+            for (kind in listOf("data", "delete")) {
                 assertThat(
-                    f.native(
-                        "SELECT footer_size FROM __ducklake_metadata_lake.ducklake_delete_file " +
-                            "WHERE data_file_id = ${written.dataFileId}",
-                    ),
+                    f.native("SELECT footer_size FROM ${f.nativeMetadataName}.ducklake_${kind}_file WHERE data_file_id = $writtenId"),
                 ).containsExactly(listOf(null))
             }
             assertThat(nextRowId(f, tableId)).isEqualTo("6")
@@ -272,7 +266,7 @@ internal class TestRowIdentityAndRewriteGuards {
         }
 
         @Test
-        fun validatesRewriteReadSnapshotsAndPartialRewritePlanningBoundary() = fixture().use { f ->
+        fun validatesRewriteReadSnapshotsAndPartialRewritePlanningBoundary(): Unit = fixture().use { f ->
             f.seed()
             f.reader().use { c ->
                 c.createTable("main", "prw_t", listOf(TableColumnSpec.leaf("id", "int32", true)), null, null)
@@ -366,7 +360,7 @@ internal class TestRowIdentityAndRewriteGuards {
         }
 
         @Test
-        fun preservesValidRowIdGapsThroughDeleteRewriteAndSubsequentInsert() = fixture().use { f ->
+        fun preservesValidRowIdGapsThroughDeleteRewriteAndSubsequentInsert(): Unit = fixture().use { f ->
             f.native(
                 "CALL lake.set_option('data_inlining_row_limit', 0); " +
                     "CREATE TABLE lake.gaps(id INTEGER); " +
@@ -439,7 +433,7 @@ internal class TestRowIdentityAndRewriteGuards {
         }
 
         @Test
-        fun analyzeAndFlushFailClosedOnMissingInvalidOrStaleAllocatorWhilePreservingFreshEmptyAnalyze() =
+        fun analyzeAndFlushFailClosedOnMissingInvalidOrStaleAllocatorWhilePreservingFreshEmptyAnalyze(): Unit =
             fixture().use { f ->
                 // Confirmed real-file repro: 10000 rows -> truncate -> 10000 more (rowids 10000..19999)
                 // -> remove ducklake_table_stats -> analyzeTable MUST NOT seed next_row_id = 10000.
@@ -535,7 +529,10 @@ internal class TestRowIdentityAndRewriteGuards {
                     Triple(tid, c.getTableColumns(tid, s).single().columnId, s)
                 }
                 val savedAllocator = nextRowId(f, flTableId)!!
-                val flushFile = FlushedInlinedFile(frag("fl.parquet", flColId, 4L), flSnap - 2, flSnap, 0L)
+                val flushFile = FlushedInlinedFile(
+                    frag("fl.parquet", flColId, 4L), flSnap - 2, flSnap, 0L,
+                    DucklakeDeleteFragment(0, "fl-delete.parquet", 2, 64, 0, 2, "parquet", flSnap - 1, flSnap),
+                )
 
                 f.metadata("DELETE FROM ducklake_table_stats WHERE table_id = $flTableId")
                 f.reader().use { c ->
@@ -604,7 +601,7 @@ internal class TestRowIdentityAndRewriteGuards {
     }
 
     @Test
-    fun partialRewriteRetryRechecksNewerNativeInlineDeleteBeforePublishing() = LegacyWriteFixture.Postgres().use { f ->
+    fun partialRewriteRetryRechecksNewerNativeInlineDeleteBeforePublishing(): Unit = LegacyWriteFixture.Postgres().use { f ->
         f.native(
             "CALL lake.set_option('data_inlining_row_limit', 0); " +
                 "CREATE TABLE lake.prw_retry(id INTEGER); " +
@@ -669,7 +666,8 @@ internal class TestRowIdentityAndRewriteGuards {
         )
 
         private fun nextRowId(f: LegacyWriteFixture, tableId: Long): String? =
-            f.native("SELECT next_row_id FROM __ducklake_metadata_lake.ducklake_table_stats WHERE table_id = $tableId")
+            if (f is LegacyWriteFixture.Duck) f.nextRowId(tableId)
+            else f.native("SELECT next_row_id FROM ${f.nativeMetadataName}.ducklake_table_stats WHERE table_id = $tableId")
                 .single()
                 .single()
     }
