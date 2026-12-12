@@ -115,61 +115,53 @@ internal object TableRowIdAllocator {
     }
 
     /**
-     * Bounded active-file `EXISTS` check proving [nextRowId] is not below any active file's
-     * proven allocated row-ID range.
+     * Bounded active-file check proving the proposed allocation interval `[nextRowId, nextRowId +
+     * batchRecords)` (or `[nextRowId, nextRowId + 1)` when [batchRecords] is `0`, as in ANALYZE)
+     * does not conflict with any active data file.
      *
-     * - Unconditional lower bound: any non-empty active non-partial file (`partial_max IS NULL`)
-     *   holds `record_count` distinct row IDs, so `next_row_id` must be at least `record_count`;
-     *   any non-empty partial file requires `next_row_id >= 1`.
-     * - Authoritative `row_id_start` range: a non-partial file's `[row_id_start, row_id_start +
-     *   record_count)` (or a partial file's lower bound `row_id_start`) is enforced unless another
-     *   active file on the same table overlaps its claimed range (with at least one file
-     *   non-partial), which rules out contiguous allocation and indicates embedded Parquet row-ID
-     *   lineage overriding synthetic `row_id_start` values.
+     * - Independent count floor: any non-empty active non-partial file (`partial_max IS NULL`)
+     *   contains `record_count` distinct row IDs, so `next_row_id` must be at least
+     *   `record_count`; any non-empty partial file requires `next_row_id >= 1` (repeated inlined
+     *   UPDATE versions can duplicate row IDs, so `record_count` is not a valid floor there).
+     * - Claimed contiguous range intersection: a non-partial file claims `[row_id_start,
+     *   row_id_start + record_count)` and a partial file conservatively claims `[row_id_start,
+     *   row_id_start + 1)`. Any active file whose claimed range intersects or is straddled by the
+     *   proposed allocation interval is rejected without overlap exemptions. A start strictly
+     *   above the proposed last allocated ID cannot collide now and may be an overridden
+     *   embedded-lineage hint rather than proof of stale state.
      */
     fun assertAllocatorNotBelowActiveFiles(
         ctx: DSLContext,
         reads: JdbcDucklakeReadContext,
         tableId: Long,
         nextRowId: Long,
+        batchRecords: Long = 0L,
         operation: String = "insert into",
         activeAtSnapshotId: Long? = null,
     ) {
+        require(batchRecords >= 0L) { "batchRecords must be nonnegative ($batchRecords)" }
         val file = DUCKLAKE_DATA_FILE.`as`("file")
-        val other = DUCKLAKE_DATA_FILE.`as`("other")
         val fileActive = activeCondition(file, activeAtSnapshotId)
-        val otherActive = activeCondition(other, activeAtSnapshotId)
         val fileSpan = activeRangeSpan(file)
-        val otherSpan = activeRangeSpan(other)
+        val allocStart = DSL.inline(nextRowId)
+        val allocSpan = DSL.inline(if (batchRecords > 0L) batchRecords else 1L)
 
-        val overlappingOther = ctx.selectOne()
-            .from(other)
-            .where(other.TABLE_ID.eq(tableId))
-            .and(otherActive)
-            .and(other.DATA_FILE_ID.ne(file.DATA_FILE_ID))
-            .and(other.ROW_ID_START.isNotNull)
-            .and(other.ROW_ID_START.ge(0L))
-            .and(other.RECORD_COUNT.gt(0L))
-            .and(file.PARTIAL_MAX.isNull.or(other.PARTIAL_MAX.isNull))
-            .and(startsBeforeEnd(file.ROW_ID_START, other.ROW_ID_START, otherSpan))
-            .and(startsBeforeEnd(other.ROW_ID_START, file.ROW_ID_START, fileSpan))
-
-        val authoritativeRangeStale = file.ROW_ID_START.isNotNull
+        val rangeConflicts = file.ROW_ID_START.isNotNull
             .and(file.ROW_ID_START.ge(0L))
-            .and(startsBeforeEnd(DSL.inline(nextRowId), file.ROW_ID_START, fileSpan))
-            .andNotExists(overlappingOther)
+            .and(startsBeforeEnd(allocStart, file.ROW_ID_START, fileSpan))
+            .and(startsBeforeEnd(file.ROW_ID_START, allocStart, allocSpan))
 
-        val hasStaleActive = reads.metadata.fetchOne(
+        val hasConflict = reads.metadata.fetchOne(
             ctx,
             ctx.selectOne()
                 .from(file)
                 .where(file.TABLE_ID.eq(tableId))
                 .and(fileActive)
                 .and(file.RECORD_COUNT.gt(0L))
-                .and(fileSpan.gt(nextRowId).or(authoritativeRangeStale))
+                .and(fileSpan.gt(nextRowId).or(rangeConflicts))
                 .limit(1),
         ) != null
-        if (hasStaleActive) {
+        if (hasConflict) {
             corrupt(
                 "Cannot $operation table $tableId: next_row_id allocator ($nextRowId) is below " +
                     "an active data file's allocated row-ID range",

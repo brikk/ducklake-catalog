@@ -22,8 +22,9 @@ import org.junit.jupiter.api.Test
  * Regression tests for row-ID allocator edge cases:
  * - Newly created native tables with empty inline registrations and no `ducklake_table_stats` row
  *   vs real historical inline/flushed/corrupt data.
- * - Active files with overlapping synthetic `row_id_start` values (embedded Parquet lineage)
- *   vs genuine stale-positive allocator corruption in INSERT/MERGE and ANALYZE.
+ * - Proposed allocation interval collision checks (`[next, next + batchRecords)`) against active
+ *   file ranges without overlap exemptions, exact exclusive-end boundaries, partial-file
+ *   conservatism, independent count floors, and `Long.MAX_VALUE` overflow safety.
  */
 internal class TestRowIdAllocatorEdgeCases {
     @Nested inner class Local : Contract({ LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB) })
@@ -90,7 +91,7 @@ internal class TestRowIdAllocatorEdgeCases {
                     tid to c.getTableColumns(tid, s).single().columnId
                 }
                 f.metadata("DELETE FROM ducklake_table_stats WHERE table_id = $delHistId")
-                assertMissingAllocatorRejected(f, delHistId, delHistCol, "after-del-inlined.parquet")
+                assertInsertAndAnalyzeCorrupt(f, delHistId, delHistCol, "after-del-inlined.parquet")
 
                 // 4. Flushed inline table (now empty inline table + data file history) + missing stats MUST fail closed.
                 f.native(
@@ -104,7 +105,7 @@ internal class TestRowIdAllocatorEdgeCases {
                     tid to c.getTableColumns(tid, s).single().columnId
                 }
                 f.metadata("DELETE FROM ducklake_table_stats WHERE table_id = $flHistId")
-                assertMissingAllocatorRejected(f, flHistId, flHistCol, "after-flush-hist.parquet")
+                assertInsertAndAnalyzeCorrupt(f, flHistId, flHistCol, "after-flush-hist.parquet")
 
                 // 5. Missing physical table for a registered inline table + missing stats MUST fail closed.
                 f.native("CREATE TABLE lake.missing_phys_inline(id INTEGER)")
@@ -117,7 +118,7 @@ internal class TestRowIdAllocatorEdgeCases {
                     "SELECT table_name FROM ${f.nativeMetadataName}.ducklake_inlined_data_tables WHERE table_id = $missId",
                 ).single().single()!!
                 f.metadata("DROP TABLE $physName")
-                assertMissingAllocatorRejected(f, missId, missCol, "after-drop-phys.parquet")
+                assertInsertAndAnalyzeCorrupt(f, missId, missCol, "after-drop-phys.parquet")
 
                 // 6. Corrupt schema_version in ducklake_inlined_data_tables + missing stats MUST fail closed.
                 f.native("CREATE TABLE lake.corrupt_reg_inline(id INTEGER)")
@@ -130,12 +131,12 @@ internal class TestRowIdAllocatorEdgeCases {
                     f.metadata(
                         "UPDATE ducklake_inlined_data_tables SET schema_version = $badVersion WHERE table_id = $corruptId",
                     )
-                    assertMissingAllocatorRejected(f, corruptId, corruptCol, "after-corrupt-reg.parquet")
+                    assertInsertAndAnalyzeCorrupt(f, corruptId, corruptCol, "after-corrupt-reg.parquet")
                 }
             }
 
         @Test
-        fun allowsOverlappingSyntheticRowIdStartsWhilePreservingStalePositiveAllocatorGuard(): Unit =
+        fun allowsHigherSyntheticStartsUntilProposedIntervalReachesThemAndEnforcesCountFloor(): Unit =
             fixture().use { f ->
                 // Replicates TestDucklakeNullableRowIds.embeddedLineageWinsEvenWithOverlappingNonNullStarts:
                 // two partitioned rewritten files carry embedded row IDs, then both get row_id_start = 777
@@ -165,43 +166,31 @@ internal class TestRowIdAllocatorEdgeCases {
                         "WHERE end_snapshot IS NULL AND table_id = $tableId",
                 )
 
-                // Both analyzeTable and commitMerge/commitInsert must succeed without inflating or lowering next_row_id.
+                // Both analyzeTable and commitMerge succeed when proposed [16, 18) stays strictly below 777.
                 f.reader().use { c ->
                     c.analyzeTable(tableId)
                     assertThat(nextRowId(f, tableId)).isEqualTo("16")
 
                     val beforeMerge = c.currentSnapshotId
-                    val mergeFrag = DucklakeWriteFragment(
-                        "update-out.parquet",
-                        100L,
-                        0L,
-                        2L,
-                        listOf(DucklakeFileColumnStats(colId, 16L, 2L, 0L, "4", "12", false)),
-                        mapOf(0 to "0"),
-                        partitionId,
+                    c.commitMerge(
+                        tableId,
+                        emptyList(),
+                        listOf(partFrag("update-out.parquet", colId, 2L, partitionId)),
+                        beforeMerge,
                     )
-                    c.commitMerge(tableId, emptyList(), listOf(mergeFrag), beforeMerge)
                     val added = c.getDataFiles(tableId, c.currentSnapshotId).single { it.path == "update-out.parquet" }
                     assertThat(added.rowIdStart).isEqualTo(16L)
                     assertThat(nextRowId(f, tableId)).isEqualTo("18")
                 }
 
-                // A genuine stale-positive allocator below the non-overlapping file [16, 18) or below
-                // active non-partial record_count (6) MUST still fail closed in both commitInsert and analyzeTable.
+                // Stale-positive allocator inside [16, 18) or below independent count floor (6) MUST fail closed.
                 for (badNext in listOf("17", "5", "0")) {
                     f.metadata("UPDATE ducklake_table_stats SET next_row_id = $badNext WHERE table_id = $tableId")
                     f.reader().use { c ->
                         val before = c.currentSnapshotId
-                        val nextFrag = DucklakeWriteFragment(
-                            "stale-after-overlap.parquet",
-                            100L,
-                            0L,
-                            1L,
-                            listOf(DucklakeFileColumnStats(colId, 8L, 1L, 0L, "1", "1", false)),
-                            mapOf(0 to "0"),
-                            partitionId,
-                        )
-                        assertThatThrownBy { c.commitInsert(tableId, listOf(nextFrag)) }
+                        assertThatThrownBy {
+                            c.commitInsert(tableId, listOf(partFrag("stale.parquet", colId, 1L, partitionId)))
+                        }
                             .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
                             .hasMessageContaining("next_row_id")
                         assertThatThrownBy { c.analyzeTable(tableId) }
@@ -211,48 +200,153 @@ internal class TestRowIdAllocatorEdgeCases {
                     }
                 }
 
-                // Restoring valid next_row_id = 18 allows subsequent ANALYZE and INSERT.
-                f.metadata("UPDATE ducklake_table_stats SET next_row_id = 18 WHERE table_id = $tableId")
+                // Upcoming allocation reaching or crossing higher start 777 is rejected, while exact exclusive end
+                // [775, 777) succeeds and subsequent allocation/ANALYZE at 777 fails closed.
+                f.metadata("UPDATE ducklake_table_stats SET next_row_id = 775 WHERE table_id = $tableId")
                 f.reader().use { c ->
                     c.analyzeTable(tableId)
-                    val nextFrag = DucklakeWriteFragment(
-                        "valid-after-restore.parquet",
-                        100L,
-                        0L,
-                        1L,
-                        listOf(DucklakeFileColumnStats(colId, 8L, 1L, 0L, "100", "100", false)),
-                        mapOf(0 to "0"),
-                        partitionId,
-                    )
-                    c.commitInsert(tableId, listOf(nextFrag))
-                    val added = c.getDataFiles(tableId, c.currentSnapshotId).single { it.path == "valid-after-restore.parquet" }
-                    assertThat(added.rowIdStart).isEqualTo(18L)
-                }
-                assertThat(nextRowId(f, tableId)).isEqualTo("19")
+                    assertThat(nextRowId(f, tableId)).isEqualTo("775")
 
-                // Adjacent (non-overlapping) files [0, 5) and [5, 10) with stale next_row_id = 7 MUST fail closed.
-                val (adjId, adjCol) = f.reader().use { c ->
-                    c.createTable("main", "adj_stale", listOf(TableColumnSpec.leaf("id", "int32", true)), null, null)
-                    val s = c.currentSnapshotId
-                    val tid = c.getTable("main", "adj_stale", s)!!.tableId
-                    val cid = c.getTableColumns(tid, s).single().columnId
-                    c.commitInsert(tid, listOf(frag("a.parquet", cid, 5L)))
-                    c.commitInsert(tid, listOf(frag("b.parquet", cid, 5L)))
-                    tid to cid
-                }
-                f.metadata("UPDATE ducklake_table_stats SET next_row_id = 7 WHERE table_id = $adjId")
-                assertMissingAllocatorRejected(f, adjId, adjCol, "c.parquet")
+                    val before = c.currentSnapshotId
+                    for (crossingRows in listOf(3L, 20L)) {
+                        assertThatThrownBy {
+                            c.commitInsert(tableId, listOf(partFrag("cross-$crossingRows.parquet", colId, crossingRows, partitionId)))
+                        }
+                            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                            .hasMessageContaining("next_row_id")
+                    }
+                    assertThat(c.currentSnapshotId).isEqualTo(before)
 
-                // Two partial files sharing row_id_start = 10 do NOT exempt each other when next_row_id <= 10.
-                f.metadata(
-                    "UPDATE ducklake_data_file SET row_id_start = 10, partial_max = begin_snapshot " +
-                        "WHERE end_snapshot IS NULL AND table_id = $adjId",
-                )
-                f.metadata("UPDATE ducklake_table_stats SET next_row_id = 10 WHERE table_id = $adjId")
-                assertMissingAllocatorRejected(f, adjId, adjCol, "d.parquet")
+                    // Exact exclusive end: [775, 777) allocates 775 and 776, stopping right before 777.
+                    c.commitInsert(tableId, listOf(partFrag("exact-before-777.parquet", colId, 2L, partitionId)))
+                    val exact = c.getDataFiles(tableId, c.currentSnapshotId)
+                        .single { it.path == "exact-before-777.parquet" }
+                    assertThat(exact.rowIdStart).isEqualTo(775L)
+                    assertThat(nextRowId(f, tableId)).isEqualTo("777")
+
+                    // Now next_row_id == 777 itself conflicts with [777, 783) in both ANALYZE and INSERT.
+                    val at777 = c.currentSnapshotId
+                    assertThatThrownBy { c.analyzeTable(tableId) }
+                        .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                        .hasMessageContaining("next_row_id")
+                    assertThatThrownBy {
+                        c.commitInsert(tableId, listOf(partFrag("collide-777.parquet", colId, 1L, partitionId)))
+                    }
+                        .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                        .hasMessageContaining("next_row_id")
+                    assertThat(c.currentSnapshotId).isEqualTo(at777)
+                }
             }
 
-        private fun assertMissingAllocatorRejected(
+        @Test
+        fun rejectsUnequalOverlappingRangesEnforcesPartialConservatismAndGuardsOverflowBoundaries(): Unit =
+            fixture().use { f ->
+                f.seed()
+                // 1. Unequal overlapping files [0, 5) and [4, 9): MUST NOT exempt each other at next = 7 or 4.
+                val (ovId, ovCol) = f.reader().use { c ->
+                    c.createTable("main", "unequal_overlap", listOf(TableColumnSpec.leaf("id", "int32", true)), null, null)
+                    val s = c.currentSnapshotId
+                    val tid = c.getTable("main", "unequal_overlap", s)!!.tableId
+                    val cid = c.getTableColumns(tid, s).single().columnId
+                    c.commitInsert(tid, listOf(frag("f1.parquet", cid, 5L)))
+                    c.commitInsert(tid, listOf(frag("f2.parquet", cid, 5L)))
+                    tid to cid
+                }
+                val f2Id = f.reader().use { c ->
+                    c.getDataFiles(ovId, c.currentSnapshotId).single { it.path == "f2.parquet" }.dataFileId
+                }
+                f.metadata("UPDATE ducklake_data_file SET row_id_start = 4 WHERE data_file_id = $f2Id")
+                for (badNext in listOf("7", "4")) {
+                    f.metadata("UPDATE ducklake_table_stats SET next_row_id = $badNext WHERE table_id = $ovId")
+                    assertInsertAndAnalyzeCorrupt(f, ovId, ovCol, "ov-$badNext.parquet")
+                }
+                // Once next_row_id = 9 (strictly at the end of [4, 9)), ANALYZE and INSERT succeed.
+                f.metadata("UPDATE ducklake_table_stats SET next_row_id = 9 WHERE table_id = $ovId")
+                f.reader().use { c ->
+                    c.analyzeTable(ovId)
+                    assertThat(nextRowId(f, ovId)).isEqualTo("9")
+                    c.commitInsert(ovId, listOf(frag("after-ov.parquet", ovCol, 1L)))
+                    val added = c.getDataFiles(ovId, c.currentSnapshotId).single { it.path == "after-ov.parquet" }
+                    assertThat(added.rowIdStart).isEqualTo(9L)
+                }
+                assertThat(nextRowId(f, ovId)).isEqualTo("10")
+
+                // 2. Partial-file conservatism: partial file (partial_max IS NOT NULL) with row_id_start = 10,
+                // record_count = 5 claims [10, 11) and count floor 1.
+                val (pId, pCol) = f.reader().use { c ->
+                    c.createTable("main", "partial_cons", listOf(TableColumnSpec.leaf("id", "int32", true)), null, null)
+                    val s = c.currentSnapshotId
+                    val tid = c.getTable("main", "partial_cons", s)!!.tableId
+                    val cid = c.getTableColumns(tid, s).single().columnId
+                    c.commitInsert(tid, listOf(frag("p1.parquet", cid, 5L)))
+                    tid to cid
+                }
+                f.metadata(
+                    "UPDATE ducklake_data_file SET row_id_start = 10, partial_max = begin_snapshot " +
+                        "WHERE end_snapshot IS NULL AND table_id = $pId",
+                )
+                // Count floor 1 rejects next = 0.
+                f.metadata("UPDATE ducklake_table_stats SET next_row_id = 0 WHERE table_id = $pId")
+                assertInsertAndAnalyzeCorrupt(f, pId, pCol, "p-zero.parquet")
+
+                // At next = 8: reaching 10 ([8, 11)) is rejected; exact exclusive end [8, 10) succeeds -> next = 10.
+                f.metadata("UPDATE ducklake_table_stats SET next_row_id = 8 WHERE table_id = $pId")
+                f.reader().use { c ->
+                    val before = c.currentSnapshotId
+                    assertThatThrownBy { c.commitInsert(pId, listOf(frag("p-cross.parquet", pCol, 3L))) }
+                        .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                        .hasMessageContaining("next_row_id")
+                    assertThat(c.currentSnapshotId).isEqualTo(before)
+
+                    c.commitInsert(pId, listOf(frag("p-exact.parquet", pCol, 2L)))
+                    assertThat(nextRowId(f, pId)).isEqualTo("10")
+                }
+                // At next = 10: conflicts with partial file's row_id_start = 10 in both ANALYZE and INSERT.
+                assertInsertAndAnalyzeCorrupt(f, pId, pCol, "p-at-10.parquet")
+
+                // At next = 11: succeeds even though 10 + 5 = 15 > 11 (repeated UPDATE versions in partial file).
+                f.metadata("UPDATE ducklake_table_stats SET next_row_id = 11 WHERE table_id = $pId")
+                f.reader().use { c ->
+                    c.analyzeTable(pId)
+                    c.commitInsert(pId, listOf(frag("p-after-10.parquet", pCol, 1L)))
+                    val added = c.getDataFiles(pId, c.currentSnapshotId).single { it.path == "p-after-10.parquet" }
+                    assertThat(added.rowIdStart).isEqualTo(11L)
+                }
+                assertThat(nextRowId(f, pId)).isEqualTo("12")
+
+                // 3. Long.MAX_VALUE boundary safety (no SQL BIGINT overflow in INSERT or ANALYZE).
+                val (maxId, maxCol) = f.reader().use { c ->
+                    c.createTable("main", "max_bound", listOf(TableColumnSpec.leaf("id", "int32", true)), null, null)
+                    val s = c.currentSnapshotId
+                    val tid = c.getTable("main", "max_bound", s)!!.tableId
+                    val cid = c.getTableColumns(tid, s).single().columnId
+                    c.commitInsert(tid, listOf(frag("m1.parquet", cid, 1L)))
+                    tid to cid
+                }
+                f.metadata(
+                    "UPDATE ducklake_data_file SET row_id_start = ${Long.MAX_VALUE - 1} WHERE table_id = $maxId",
+                )
+                f.metadata("UPDATE ducklake_table_stats SET next_row_id = ${Long.MAX_VALUE - 1} WHERE table_id = $maxId")
+                assertInsertAndAnalyzeCorrupt(f, maxId, maxCol, "m-collide.parquet")
+
+                f.metadata("UPDATE ducklake_table_stats SET next_row_id = ${Long.MAX_VALUE} WHERE table_id = $maxId")
+                f.reader().use { c ->
+                    // Exact exclusive end at Long.MAX_VALUE passes ANALYZE; INSERT(+1) hits overflow guard.
+                    c.analyzeTable(maxId)
+                    assertThatThrownBy { c.commitInsert(maxId, listOf(frag("m-ovf.parquet", maxCol, 1L))) }
+                        .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                        .hasMessageContaining("overflow")
+                }
+
+                f.metadata("UPDATE ducklake_data_file SET row_id_start = ${Long.MAX_VALUE} WHERE table_id = $maxId")
+                f.reader().use { c ->
+                    assertThatThrownBy { c.analyzeTable(maxId) }
+                        .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                        .hasMessageContaining("next_row_id")
+                }
+            }
+
+        private fun assertInsertAndAnalyzeCorrupt(
             f: LegacyWriteFixture,
             tableId: Long,
             colId: Long,
@@ -278,6 +372,16 @@ internal class TestRowIdAllocatorEdgeCases {
             0L,
             records,
             listOf(DucklakeFileColumnStats(colId, records * 4L, records, 0L, "1", "9", false)),
+        )
+
+        private fun partFrag(path: String, colId: Long, records: Long, partitionId: Long?) = DucklakeWriteFragment(
+            path,
+            100L,
+            0L,
+            records,
+            listOf(DucklakeFileColumnStats(colId, records * 8L, records, 0L, "1", "100", false)),
+            mapOf(0 to "0"),
+            partitionId,
         )
 
         private fun nextRowId(f: LegacyWriteFixture, tableId: Long): String? =

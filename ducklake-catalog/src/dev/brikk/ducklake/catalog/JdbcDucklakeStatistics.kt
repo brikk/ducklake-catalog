@@ -168,7 +168,7 @@ internal class JdbcDucklakeStatistics(
                 )
             }
             TableRowIdAllocator.assertAllocatorNotBelowActiveFiles(
-                ctx, reads, tableId, nextRowId, "analyze", activeAtSnapshotId = snapshotId,
+                ctx, reads, tableId, nextRowId, batchRecords = 0L, operation = "analyze", activeAtSnapshotId = snapshotId,
             )
             metadata.execute(
                 ctx,

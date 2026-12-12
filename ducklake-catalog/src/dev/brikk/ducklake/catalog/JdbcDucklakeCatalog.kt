@@ -2453,17 +2453,19 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         val baseNextRowId = TableRowIdAllocator.requireNextRowId(
             ctx, reads, tableId, existingStats, operation, allowFreshEmpty = mode == InsertMode.INSERT,
         )
-        if (existingStats != null) {
-            checkExistingStatsOverflow(tableId, existingStats, batchRecords, batchFileSize, countRecords = true)
-            if (mode == InsertMode.INSERT) {
-                TableRowIdAllocator.assertAllocatorNotBelowActiveFiles(ctx, reads, tableId, baseNextRowId)
-            }
-        }
         if (mode == InsertMode.INSERT && batchRecords > Long.MAX_VALUE - baseNextRowId) {
             invalidOperation(
                 "Cannot insert $batchRecords row(s) into table $tableId: " +
                     "next_row_id allocator ($baseNextRowId) would overflow Long.MAX_VALUE",
             )
+        }
+        if (existingStats != null) {
+            checkExistingStatsOverflow(tableId, existingStats, batchRecords, batchFileSize, countRecords = true)
+            if (mode == InsertMode.INSERT) {
+                TableRowIdAllocator.assertAllocatorNotBelowActiveFiles(
+                    ctx, reads, tableId, baseNextRowId, batchRecords = batchRecords,
+                )
+            }
         }
         return baseNextRowId
     }
