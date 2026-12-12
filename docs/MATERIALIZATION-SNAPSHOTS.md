@@ -44,6 +44,36 @@ A live-only legacy flush file cannot simply be relabeled as a historical flush.
 The catalog does not delete private materialized output on refusal. Supported
 operations retain the [COMMIT outcome contract](COMMIT-OUTCOME-CONTRACT.md).
 
+## Validation of the supplied materialization
+
+The current development version checks the following before publication. These
+checks apply to the supported overloads too.
+
+- **Flush:** Supply one data file for each nonempty physical inline table
+  through the read snapshot. Include deleted versions and any corresponding
+  tagged deletes. A delete-only flush is valid when there are no inline data
+  rows to drain. A retired file may still have inlined deletes needed for time
+  travel; considering only currently active files can miss them.
+- **DELETE and MERGE:** Supply at most one cumulative delete fragment per
+  target. Set both embedded snapshot bounds or neither. A newer inlined
+  deletion on a touched file requires replanning, just like a newer delete file.
+- **Partial rewrite:** Every source row must survive. Counts and snapshot
+  ranges must be consistent with the source files, even when splitting or
+  combining outputs. Use an ordinary rewrite to apply deletions.
+
+The catalog cannot tell whether a reduced delete count represents overlapping
+positions or an omitted deletion without reading the files. A flush rejects
+that ambiguity and preserves the ledger. It also rejects promotion of
+cumulative delete history when a tagged replacement could move an earlier
+deletion into a later change-feed window. Retrying unchanged output does not
+resolve either condition. Do not discard ledger entries to force a flush.
+
+Use new, unique paths across all output roles. The writer must establish
+ownership **before writing**: catalog checks cannot undo an overwrite or
+identify all aliases across custom table locations and storage backends.
+The writer remains responsible for the actual file contents, including
+per-row identities, original snapshot tags and delete positions.
+
 ## Consumer assessment and remaining boundaries
 
 Source review of clean Trino `3385429` found the four-argument flush in

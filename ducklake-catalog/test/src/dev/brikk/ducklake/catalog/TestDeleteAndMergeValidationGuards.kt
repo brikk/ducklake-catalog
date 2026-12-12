@@ -413,7 +413,7 @@ internal class TestDeleteAndMergeValidationGuards {
                 .containsExactly(listOf("3"), listOf("4"), listOf("5"), listOf("6"))
 
             // 4. Reusing plain-a1.parquet (now in ducklake_files_scheduled_for_deletion) is rejected!
-            f.reader().use { c ->
+            fun assertQueuedPathRejected() = f.reader().use { c ->
                 val before = c.currentSnapshotId
                 assertThatThrownBy {
                     c.commitDelete(
@@ -430,6 +430,14 @@ internal class TestDeleteAndMergeValidationGuards {
                     .hasMessageContaining("already scheduled for deletion")
                 assertThat(c.currentSnapshotId).isEqualTo(before)
             }
+            assertQueuedPathRejected()
+            // Native queue entries may spell this same file relative to data_path, not the table.
+            f.metadata(
+                "UPDATE ducklake_files_scheduled_for_deletion SET path_is_relative = TRUE, " +
+                    "path = REPLACE(path, (SELECT value FROM ducklake_metadata " +
+                    "WHERE key = 'data_path' AND scope IS NULL), '') WHERE path LIKE '%plain-a1.parquet'",
+            )
+            assertQueuedPathRejected()
 
             // 5. Repeated plain history (plain-b1 -> plain-b2): promoting cumulative plain-b2 to tagged
             // is rejected (both overlapping and adjacent ended predecessor), while plain -> plain remains valid.

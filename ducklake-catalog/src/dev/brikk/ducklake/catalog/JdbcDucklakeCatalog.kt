@@ -21,7 +21,6 @@ import dev.brikk.ducklake.catalog.SnapshotRange.activeAt
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_COLUMN_TAG
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DATA_FILE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DELETE_FILE
-import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILES_SCHEDULED_FOR_DELETION
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILE_COLUMN_STATS
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILE_PARTITION_VALUE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILE_VARIANT_STATS
@@ -2606,7 +2605,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             }
             seenOutputs.addAll(candidates)
         }
-        assertNoScheduledPathReuse(ctx, seenOutputs, "Partial rewrite output")
+        FlushInlinedPathValidator.rejectQueuedOutputs(ctx, reads, seenOutputs)
     }
 
     /** Partial output replaces all source history, so its sources must be active, non-partial and delete-free. */
@@ -2959,20 +2958,6 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         if (pathIsRelative && tableDataPath != null) linkedSetOf(path, joinPath(tableDataPath, path))
         else linkedSetOf(path)
 
-    private fun assertNoScheduledPathReuse(ctx: DSLContext, candidatePaths: Set<String>, kind: String) {
-        if (candidatePaths.isEmpty()) return
-        val queue = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION.`as`("queue")
-        for (chunk in candidatePaths.asSequence().chunked(256)) {
-            val reused = metadata.fetchOne(
-                ctx,
-                ctx.select(queue.PATH).from(queue).where(queue.PATH.`in`(chunk)).limit(1),
-            )?.value1()
-            if (reused != null) {
-                invalidOperation("$kind path $reused is already scheduled for deletion")
-            }
-        }
-    }
-
     private fun applyDeleteFragments(
         tx: DucklakeWriteTransaction,
         tableId: Long,
@@ -3089,7 +3074,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             }
             replacementCandidates.addAll(candidates)
         }
-        assertNoScheduledPathReuse(ctx, replacementCandidates, "Delete file")
+        FlushInlinedPathValidator.rejectQueuedOutputs(ctx, reads, replacementCandidates)
         return activeByFile
     }
 

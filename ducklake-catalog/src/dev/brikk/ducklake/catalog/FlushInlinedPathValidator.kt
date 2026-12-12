@@ -315,6 +315,21 @@ internal object FlushInlinedPathValidator {
         ) { found -> "flushInlinedDataWithSnapshots: output path $found is already registered in ducklake_delete_file" }
     }
 
+    /** Rewrites and deletes supply both raw and table-resolved paths. Queue paths are relative to the lake root. */
+    fun rejectQueuedOutputs(ctx: DSLContext, reads: JdbcDucklakeReadContext, candidates: Set<String>) {
+        if (candidates.isEmpty()) return
+        val root = reads.globalMetadataValue("data_path", ctx)?.let(::normalizePath)
+        val absolute = candidates.toMutableSet()
+        val relative = linkedSetOf<String>()
+        for (path in candidates) {
+            val normalized = normalizePath(path)
+            absolute.add(normalized)
+            stripDirectoryPrefix(normalized, root)?.let(relative::add)
+            if (root == null) relative.add(normalized)
+        }
+        rejectScheduledDeletionPaths(ctx, reads, absolute, relative)
+    }
+
     private fun rejectScheduledDeletionPaths(
         ctx: DSLContext,
         reads: JdbcDucklakeReadContext,
@@ -329,7 +344,7 @@ internal object FlushInlinedPathValidator {
             sched.PATH_IS_RELATIVE.eq(false).or(sched.PATH_IS_RELATIVE.isNull),
             candidateAbsPaths, preflightMultiChunk = true,
         ) { found ->
-            "flushInlinedDataWithSnapshots: output path $found is already scheduled for deletion " +
+            "Output path $found is already scheduled for deletion " +
                 "in ducklake_files_scheduled_for_deletion"
         }
         rejectFirstChunkMatch(
@@ -337,7 +352,7 @@ internal object FlushInlinedPathValidator {
             sched.PATH_IS_RELATIVE.eq(true),
             candidateRootRelPaths, preflightMultiChunk = true,
         ) { found ->
-            "flushInlinedDataWithSnapshots: output path $found is already scheduled for deletion " +
+            "Output path $found is already scheduled for deletion " +
                 "in ducklake_files_scheduled_for_deletion"
         }
         rejectNonCanonicalScheduledAliases(ctx, reads, candidateAbsPaths, candidateRootRelPaths)
