@@ -135,6 +135,68 @@ internal class TestCatalogTypedPruning {
                 val guardStats = c.getColumnStats(guardTable, guardSnap).single()
                 assertThat(guardStats.minValue).isNull()
                 assertThat(guardStats.maxValue).isNull()
+
+                // Isolated inverted TIMETZ file + valid singleton (no other malformed files): must invalidate both bounds.
+                c.createTable("main", "t_timetz_inverted", listOf(TableColumnSpec.leaf("v", "timetz", true)), null, null)
+                val invTable = c.getTable("main", "t_timetz_inverted", c.currentSnapshotId)!!.tableId
+                val invCol = c.getTableColumns(invTable, c.currentSnapshotId).single().columnId
+                c.commitInsert(
+                    invTable,
+                    listOf(
+                        "11:00:00-01" to "13:00:00+01",
+                        "12:00:00+00" to "12:00:00+00",
+                    ).mapIndexed { index, (minVal, maxVal) ->
+                        DucklakeWriteFragment(
+                            "c07/timetz_inverted/$index.parquet",
+                            100L, 0L, 1L,
+                            listOf(DucklakeFileColumnStats(invCol, 8L, 1L, 0L, minVal, maxVal, false)),
+                        )
+                    },
+                )
+                val invSnap = c.currentSnapshotId
+                val invStats = c.getColumnStats(invTable, invSnap).single()
+                assertThat(invStats.minValue).isNull()
+                assertThat(invStats.maxValue).isNull()
+                assertThat(c.readSession { c.getCurrentColumnBounds(invTable) }).isEmpty()
+                val invFiles = c.getDataFiles(invTable, invSnap).associate {
+                    it.path.substringAfterLast('/').removeSuffix(".parquet").toInt() to it.dataFileId
+                }
+                assertThat(c.findDataFileIdsInRange(invTable, invSnap, ColumnRangePredicate(invCol, "13:00:00+01", "13:00:00+01")))
+                    .containsExactly(invFiles.getValue(0))
+                assertThat(c.findDataFileIdsInRange(invTable, invSnap, ColumnRangePredicate(invCol, "11:00:00-01", "11:00:00-01")))
+                    .containsExactly(invFiles.getValue(0))
+                assertThat(c.findDataFileIdsInRange(invTable, invSnap, ColumnRangePredicate(invCol, "12:00:00+00", "12:00:00+00")).toSet())
+                    .isEqualTo(invFiles.values.toSet())
+
+                // Isolated AggregatedColumnStats.mergeExisting path: existing inverted global row + valid singleton insert.
+                c.createTable("main", "t_timetz_existing_inv", listOf(TableColumnSpec.leaf("v", "timetz", true)), null, null)
+                val existTable = c.getTable("main", "t_timetz_existing_inv", c.currentSnapshotId)!!.tableId
+                val existCol = c.getTableColumns(existTable, c.currentSnapshotId).single().columnId
+                c.commitInsert(
+                    existTable,
+                    listOf(
+                        DucklakeWriteFragment(
+                            "c07/timetz_existing_inv/0.parquet",
+                            100L, 0L, 1L,
+                            listOf(DucklakeFileColumnStats(existCol, 8L, 1L, 0L, "12:00:00+00", "12:00:00+00", false)),
+                        ),
+                    ),
+                )
+                f.metadata(
+                    "UPDATE ducklake_table_column_stats SET min_value = '11:00:00-01', max_value = '13:00:00+01' " +
+                        "WHERE table_id = $existTable AND column_id = $existCol",
+                )
+                c.commitInsert(
+                    existTable,
+                    listOf(
+                        DucklakeWriteFragment(
+                            "c07/timetz_existing_inv/1.parquet",
+                            100L, 0L, 1L,
+                            listOf(DucklakeFileColumnStats(existCol, 8L, 1L, 0L, "12:00:00+00", "12:00:00+00", false)),
+                        ),
+                    ),
+                )
+                assertThat(c.readSession { c.getCurrentColumnBounds(existTable) }).isEmpty()
             } }
         }
 

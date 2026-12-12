@@ -218,8 +218,9 @@ object DucklakeStatTypes {
      * Folds per-file bounds using upstream's count-aware `AnyValid` / `MergeStats` semantics:
      *  - a file proven to contain no non-NULL values contributes nothing;
      *  - the first potentially non-NULL contribution seeds the accumulator, even without bounds;
-     *  - afterwards a missing or unparseable bound on either side makes that bound UNKNOWN, and
-     *    unknown never recovers — later files cannot resurrect a bound some earlier file lacked;
+     *  - afterwards a missing, unparseable, or inverted `timetz` (`min > max`) bound makes the
+     *    affected bound(s) UNKNOWN, and unknown never recovers — later files cannot resurrect a
+     *    bound some earlier file lacked or invalidated;
      *  - [ComparisonClass.UNCOMPARABLE] types never yield a bound.
      *
      * A persisted global row has no counts. Unlike upstream's `FromGlobalStats`, [seed] must treat
@@ -247,8 +248,11 @@ object DucklakeStatTypes {
             if (valueCount == 0L && nullCount != null && nullCount >= 0L) {
                 return
             }
-            val validMin = fileMin?.takeIf { parseStat(canonicalType, it) != null }
-            val validMax = fileMax?.takeIf { parseStat(canonicalType, it) != null }
+            val parsedMin = parseStat(canonicalType, fileMin)
+            val parsedMax = parseStat(canonicalType, fileMax)
+            val invertedTimeTz = isInvertedTimeTzPair(parsedMin, parsedMax)
+            val validMin = if (invertedTimeTz) null else fileMin.takeIf { parsedMin != null }
+            val validMax = if (invertedTimeTz) null else fileMax.takeIf { parsedMax != null }
             if (!hasValues) {
                 hasValues = true
                 min = validMin
@@ -297,6 +301,10 @@ object DucklakeStatTypes {
 
         override fun toString(): String = value
     }
+
+    /** True when both parsed endpoints are `timetz` keys with `min > max` under DuckDB order. */
+    internal fun isInvertedTimeTzPair(parsedMin: Comparable<*>?, parsedMax: Comparable<*>?): Boolean =
+        parsedMin is TimeTzKey && parsedMax is TimeTzKey && parsedMin > parsedMax
 
     /**
      * DuckDB `dtime_tz_t::sort_key()` order: UTC-adjusted microsecond clock first (without 24h

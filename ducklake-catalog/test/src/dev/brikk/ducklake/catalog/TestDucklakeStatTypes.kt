@@ -130,6 +130,54 @@ internal class TestDucklakeStatTypes {
     }
 
     @Test
+    fun invertedTimeTzPairPermanentlyInvalidatesBothBounds() {
+        // Inverted pair first, then valid singleton: must NOT collapse to [12:00:00+00, 12:00:00+00].
+        val invFirst = DucklakeStatTypes.BoundsAccumulator("timetz")
+        invFirst.merge("11:00:00-01", "13:00:00+01")
+        assertThat(invFirst.min).isNull()
+        assertThat(invFirst.max).isNull()
+        invFirst.merge("12:00:00+00", "12:00:00+00")
+        invFirst.merge("00:00:00+00", "23:00:00+00")
+        assertThat(invFirst.min).isNull()
+        assertThat(invFirst.max).isNull()
+
+        // Valid singleton first, then inverted pair, then another valid file.
+        val validFirst = DucklakeStatTypes.BoundsAccumulator("timetz")
+        validFirst.merge("12:00:00+00", "12:00:00+00")
+        validFirst.merge("11:00:00-01", "13:00:00+01")
+        validFirst.merge("00:00:00+00", "23:00:00+00")
+        assertThat(validFirst.min).isNull()
+        assertThat(validFirst.max).isNull()
+
+        // Seeded from an existing inverted global row, then merged with a valid singleton.
+        val seeded = DucklakeStatTypes.BoundsAccumulator("timetz").seed("11:00:00-01", "13:00:00+01")
+        seeded.merge("12:00:00+00", "12:00:00+00")
+        assertThat(seeded.min).isNull()
+        assertThat(seeded.max).isNull()
+
+        // AggregatedColumnStats.mergeExisting with an inverted existing global record.
+        val existing = dev.brikk.ducklake.catalog.schema.tables.records.DucklakeTableColumnStatsRecord().apply {
+            minValue = "11:00:00-01"
+            maxValue = "13:00:00+01"
+            containsNull = false
+            containsNan = null
+        }
+        val aggAfterFile = AggregatedColumnStats("timetz")
+        aggAfterFile.merge(DucklakeFileColumnStats(1L, 8L, 1L, 0L, "12:00:00+00", "12:00:00+00", false), 1L)
+        aggAfterFile.mergeExisting(existing)
+        assertThat(aggAfterFile.minValue).isNull()
+        assertThat(aggAfterFile.maxValue).isNull()
+        assertThat(aggAfterFile.canPublish).isFalse()
+
+        val aggBeforeFile = AggregatedColumnStats("timetz")
+        aggBeforeFile.mergeExisting(existing)
+        aggBeforeFile.merge(DucklakeFileColumnStats(1L, 8L, 1L, 0L, "12:00:00+00", "12:00:00+00", false), 1L)
+        assertThat(aggBeforeFile.minValue).isNull()
+        assertThat(aggBeforeFile.maxValue).isNull()
+        assertThat(aggBeforeFile.canPublish).isFalse()
+    }
+
+    @Test
     fun timeTzPairwiseOrderMatchesNativeDuckDb() {
         val values = listOf(
             "00:00:00+15:59:59",
