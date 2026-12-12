@@ -1133,6 +1133,59 @@ interface DucklakeCatalog : AutoCloseable {
     )
 
     /**
+     * Versioned compare-and-set form of [replaceViewMetadata]. Replaces the view definition and
+     * tags only if `(schemaName, viewName)` still satisfies [precondition]: it must resolve to
+     * [ViewMetadataPrecondition.expectedViewId], retain [ViewMetadataPrecondition.expectedBeginSnapshot]
+     * when supplied, and have no view-row, tag, or `altered_view` change after
+     * [ViewMetadataPrecondition.readSnapshotId].
+     *
+     * Throws [DucklakeEntityNotFoundException] when the schema or view name is absent at the
+     * current snapshot. Throws non-retryable [LogicalConflictException] on any precondition
+     * mismatch. Throws [DucklakeInvalidOperationException] when
+     * [ViewMetadataPrecondition.readSnapshotId] is newer than the current snapshot. Unrelated
+     * concurrent commits that advance the catalog snapshot without modifying this view succeed
+     * normally.
+     */
+    fun replaceViewMetadata(
+        schemaName: String,
+        viewName: String,
+        sql: String,
+        dialect: String,
+        columnAliases: List<String>,
+        tags: Map<String, String?>,
+        precondition: ViewMetadataPrecondition,
+    )
+
+    /**
+     * Atomically set (or clear, when [tagValue] is null) a single tag [tagKey] on an existing view
+     * while retaining its current SQL, dialect, column aliases, and all other tags.
+     *
+     * Enforces [precondition] inside the write transaction before modifying `ducklake_tag`:
+     * `(schemaName, viewName)` must still resolve to [ViewMetadataPrecondition.expectedViewId],
+     * retain [ViewMetadataPrecondition.expectedBeginSnapshot] when supplied, and have no view-row,
+     * tag, or `altered_view` change after [ViewMetadataPrecondition.readSnapshotId].
+     *
+     * Only the requested [tagKey] row in `ducklake_tag` is end-snapshotted and (when [tagValue] is
+     * non-null) re-inserted at the new snapshot; the `ducklake_view` row and all other tags remain
+     * untouched. Bumps `schema_version` and records `altered_view`, matching upstream
+     * `COMMENT ON VIEW`.
+     *
+     * Throws [DucklakeEntityNotFoundException] when the schema or view name is absent at the
+     * current snapshot. Throws non-retryable [LogicalConflictException] on any precondition
+     * mismatch. Throws [DucklakeInvalidOperationException] when
+     * [ViewMetadataPrecondition.readSnapshotId] is newer than the current snapshot. Unrelated
+     * concurrent commits that advance the catalog snapshot without modifying this view succeed
+     * normally.
+     */
+    fun setViewTag(
+        schemaName: String,
+        viewName: String,
+        tagKey: String,
+        tagValue: String?,
+        precondition: ViewMetadataPrecondition,
+    )
+
+    /**
      * Drop an existing view. One snapshot: end-snapshots the view row and all of its
      * active tags.
      */

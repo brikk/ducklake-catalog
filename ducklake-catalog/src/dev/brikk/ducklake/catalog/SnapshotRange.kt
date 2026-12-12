@@ -48,4 +48,28 @@ internal object SnapshotRange
         return beginSnapshot.le(snapshotId)
                 .and(endSnapshot.isNull.or(endSnapshot.gt(snapshotId)))
     }
+
+    /**
+     * Builds the "row lifetime `[begin_snapshot, end_snapshot)` overlaps inclusive
+     * `[fromSnapshot, toSnapshot]`" predicate:
+     *
+     * ```
+     * begin_snapshot <= toSnapshot
+     *   AND (end_snapshot IS NULL OR (end_snapshot > fromSnapshot AND end_snapshot <> begin_snapshot))
+     * ```
+     *
+     * Zero-width lifetimes (`begin_snapshot = end_snapshot`) are visible at no snapshot and are
+     * excluded; inverted lifetimes (`end_snapshot < begin_snapshot`) remain visible to caller
+     * corruption checks.
+     */
+    fun overlapping(
+        beginSnapshot: Field<Long>,
+        endSnapshot: Field<Long>,
+        fromSnapshot: Long,
+        toSnapshot: Long,
+    ): Condition
+    {
+        return beginSnapshot.le(toSnapshot)
+                .and(endSnapshot.isNull.or(endSnapshot.gt(fromSnapshot).and(endSnapshot.ne(beginSnapshot))))
+    }
 }
