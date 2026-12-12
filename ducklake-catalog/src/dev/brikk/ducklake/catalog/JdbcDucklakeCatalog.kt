@@ -2661,6 +2661,10 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         val ctx = tx.dsl()
         val touchedDataFileIds: Set<Long> = deleteFragments.mapTo(HashSet()) { it.dataFileId }
         assertNoDeleteNewerThanRead(ctx, touchedDataFileIds, readSnapshotId)
+        val inlined = "ducklake_inlined_delete_$tableId"
+        if (reads.dynamicTableExists(ctx, inlined)) {
+            RewriteInlinedDeleteGuard.checkForDelete(ctx, metadata, inlined, touchedDataFileIds, readSnapshotId)
+        }
         replaceDeleteFiles(tx, tableId, deleteFragments, requireCommitSnapshotMatch = true)
     }
 

@@ -55,6 +55,28 @@ internal class TestRewriteInlinedDeleteGuard {
         }
     }
 
+    @Test fun deleteCheckIsChunkedAndPreservesPriorAndDisjointRows() = database { ctx ->
+        ctx.execute("INSERT INTO inline_deletes VALUES(4,1),(99,2),(99,NULL)")
+        RewriteInlinedDeleteGuard.checkForDelete(ctx, DirectMetadataQuery(), "inline_deletes", setOf(4), 1)
+
+        ctx.execute("DELETE FROM inline_deletes")
+        ctx.execute("INSERT INTO inline_deletes VALUES(1024,2)")
+        val metadata = Recording()
+        assertThatThrownBy {
+            RewriteInlinedDeleteGuard.checkForDelete(
+                ctx, metadata, "inline_deletes", (0L..1024L).toCollection(linkedSetOf()), 1,
+            )
+        }
+            .isInstanceOf(LogicalConflictException::class.java)
+            .hasMessageContaining("1024")
+            .hasMessageContaining("inlined deletion")
+            .satisfies({ e -> assertThat((e as TransactionConflictException).retryable()).isFalse() })
+        assertThat(metadata.sql).hasSize(5).allSatisfy { sql ->
+            assertThat(sql).contains("limit 1").doesNotContain("select *")
+        }
+        assertThat(metadata.bindings).allSatisfy { assertThat(it).isLessThanOrEqualTo(260) }
+    }
+
     @Test fun emptySourceSelectionDoesNotReadTheLedger() = database { ctx ->
         val metadata = Recording()
         RewriteInlinedDeleteGuard.check(ctx, metadata, "inline_deletes", emptySet(), 1)
