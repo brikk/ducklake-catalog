@@ -651,14 +651,17 @@ internal object FlushInlinedPathValidator {
         normalizePath(joinPaths(parent, child))
 
     /**
-     * Maps equivalent local filesystem path spellings (`/a/b`, `file:/a/b`, `file:///a/b`) to a
-     * shared POSIX comparison identity (`/a/b`), leaving non-local URIs and relative paths intact.
+     * Maps equivalent local filesystem path spellings (`/a/b`, `file:/a/b`, `file:///a/b`,
+     * `file://localhost/a/b`) to a shared POSIX comparison identity (`/a/b`), leaving non-local
+     * authorities (e.g. `file://otherhost/...`, `s3://...`) and relative paths intact.
      */
     internal fun localComparisonIdentity(raw: String): String {
         val norm = normalizePath(raw)
         return when {
             norm.startsWith("file:///") -> "/" + norm.substring(8)
-            norm.startsWith("file:/") -> "/" + norm.substring(6)
+            norm.equals("file://localhost", ignoreCase = true) -> "/"
+            norm.startsWith("file://localhost/", ignoreCase = true) -> "/" + norm.substring(17)
+            norm.startsWith("file:/") && !norm.startsWith("file://") -> "/" + norm.substring(6)
             else -> norm
         }
     }
@@ -667,7 +670,10 @@ internal object FlushInlinedPathValidator {
         val norm = normalizePath(raw)
         val posix = localComparisonIdentity(norm)
         if (!posix.startsWith("/")) return listOf(norm)
-        return listOf(posix, "file:$posix", "file://$posix")
+        val variants = linkedSetOf(posix, "file:$posix", "file://$posix", "file://localhost$posix")
+        if (posix == "/") variants.add("file://localhost")
+        variants.add(norm)
+        return variants.toList()
     }
 
     internal fun hasLeadingParentTraversal(normalizedPath: String): Boolean =

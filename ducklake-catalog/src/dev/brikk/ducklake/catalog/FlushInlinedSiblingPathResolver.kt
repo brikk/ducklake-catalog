@@ -673,10 +673,15 @@ internal object FlushInlinedSiblingPathResolver {
 
     private fun dirVariants(dir: String): List<String> = when {
         dir.isEmpty() -> listOf(".", "./")
-        dir == "/" -> listOf("/", "file:/", "file:///")
+        dir == "/" -> listOf("/", "file:/", "file:///", "file://localhost", "file://localhost/")
         dir.startsWith("/") -> {
             val trimmed = dir.trimEnd('/')
-            listOf(trimmed, "$trimmed/", "file:$trimmed", "file:$trimmed/", "file://$trimmed", "file://$trimmed/")
+            listOf(
+                trimmed, "$trimmed/",
+                "file:$trimmed", "file:$trimmed/",
+                "file://$trimmed", "file://$trimmed/",
+                "file://localhost$trimmed", "file://localhost$trimmed/",
+            )
         }
         dir == "file:/" || dir.endsWith(":///") -> listOf(dir)
         else -> {
