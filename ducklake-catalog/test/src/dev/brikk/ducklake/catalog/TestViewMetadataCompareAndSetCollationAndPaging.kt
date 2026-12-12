@@ -305,18 +305,39 @@ internal class TestViewMetadataCompareAndSetCollationAndPaging {
                         assertThat(utf8.getView("win1252_tags", "v", s2)!!.tags).containsEntry("雪", "snow-❄️")
                     }
 
-                    // 4. Normal UTF-8 Unicode round-trip (insert, update, clear).
+                    // 4. Normal UTF-8 Unicode round-trip (insert, update, clear), including supplementary pair.
                     val s3 = utf8.currentSnapshotId
                     val v3 = utf8.getView("win1252_tags", "v", s3)!!
-                    utf8.setViewTag("win1252_tags", "v", "雪", "雪-v1", ViewMetadataPrecondition.fromRead(v3, s3))
+                    utf8.setViewTag("win1252_tags", "v", "雪", "雪-😀", ViewMetadataPrecondition.fromRead(v3, s3))
                     val s4 = utf8.currentSnapshotId
                     val v4 = utf8.getView("win1252_tags", "v", s4)!!
-                    assertThat(v4.tags).containsEntry("雪", "雪-v1").containsEntry("?", "keep-question")
+                    assertThat(v4.tags).containsEntry("雪", "雪-😀").containsEntry("?", "keep-question")
                     utf8.setViewTag("win1252_tags", "v", "雪", "雪-v2", ViewMetadataPrecondition.fromRead(v4, s4))
                     val s5 = utf8.currentSnapshotId
                     assertThat(utf8.getView("win1252_tags", "v", s5)!!.tags)
                         .containsEntry("雪", "雪-v2")
                         .containsEntry("?", "keep-question")
+
+                    // 4b. Unpaired UTF-16 surrogates must reject before any snapshot/mutation; '?' survives.
+                    val preS5 = ViewMetadataPrecondition.fromRead(utf8.getView("win1252_tags", "v", s5)!!, s5)
+                    for (bad in listOf("\uD800", "\uDC00", "a\uD800b")) {
+                        assertThatThrownBy { utf8.setViewTag("win1252_tags", "v", bad, null, preS5) }
+                            .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            .hasMessageContaining("UTF-16")
+                        assertThatThrownBy { utf8.setViewTag("win1252_tags", "v", "comment", bad, preS5) }
+                            .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            .hasMessageContaining("UTF-16")
+                    }
+                    assertThatThrownBy {
+                        utf8.replaceViewMetadata(
+                            "win1252_tags", "v", "SELECT 1", "trino", listOf("a"), mapOf("\uD800" to "x"), preS5,
+                        )
+                    }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                        .hasMessageContaining("UTF-16")
+                    assertThat(utf8.currentSnapshotId).isEqualTo(s5)
+                    assertThat(utf8.getView("win1252_tags", "v", s5)!!.tags)
+                        .containsEntry("?", "keep-question")
+                        .containsEntry("雪", "雪-v2")
 
                     // 5. Lossy column storage (latin1 column cannot hold '雪') rejects before mutation.
                     utf8.setViewTag(
@@ -455,6 +476,40 @@ internal class TestViewMetadataCompareAndSetCollationAndPaging {
             assertThat(replaceResult.loserAttemptCount).isEqualTo(2)
             assertThat(catalog.getView("retry_paged", "target_rep_p3", catalog.currentSnapshotId)!!.sql)
                 .isEqualTo("SELECT 1 AS a")
+        }
+
+        @Test
+        fun unpairedSurrogateTagKeyOrValueRejectsBeforeMutationAndPreservesQuestionMarkTag() {
+            catalog.createView(
+                "retry_paged",
+                "surrogate_guard",
+                "SELECT 1 AS a",
+                "trino",
+                listOf("a"),
+                mapOf("?" to "keep-q", "other" to "stay"),
+            )
+            val s0 = catalog.currentSnapshotId
+            val v0 = catalog.getView("retry_paged", "surrogate_guard", s0)!!
+            val pre0 = ViewMetadataPrecondition.fromRead(v0, s0)
+
+            assertThatThrownBy { catalog.setViewTag("retry_paged", "surrogate_guard", "\uD800", null, pre0) }
+                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("UTF-16")
+            assertThatThrownBy { catalog.setViewTag("retry_paged", "surrogate_guard", "\uDC00", "v", pre0) }
+                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("UTF-16")
+            assertThatThrownBy { catalog.setViewTag("retry_paged", "surrogate_guard", "comment", "\uD800", pre0) }
+                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("UTF-16")
+            assertThat(catalog.currentSnapshotId).isEqualTo(s0)
+            assertThat(catalog.getView("retry_paged", "surrogate_guard", s0)!!.tags)
+                .containsExactlyInAnyOrderEntriesOf(mapOf("?" to "keep-q", "other" to "stay"))
+
+            // Valid supplementary-plane Unicode (paired surrogate) still works cleanly.
+            catalog.setViewTag("retry_paged", "surrogate_guard", "雪", "ok-😀", pre0)
+            val s1 = catalog.currentSnapshotId
+            assertThat(catalog.getView("retry_paged", "surrogate_guard", s1)!!.tags)
+                .containsExactlyInAnyOrderEntriesOf(mapOf("?" to "keep-q", "other" to "stay", "雪" to "ok-😀"))
         }
 
         private fun appendSnapshots(

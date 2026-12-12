@@ -25,6 +25,10 @@ import org.jooq.Record
 import org.jooq.SQLDialect
 import org.jooq.impl.DSL
 import org.jooq.impl.SQLDataType
+import java.nio.CharBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
 import java.util.HexFormat
 import java.util.Locale
 import java.util.UUID
@@ -518,7 +522,7 @@ internal class JdbcDucklakeViewChanges(
         }
     }
 
-    private fun utf8Hex(text: String): String = HEX_FORMAT.formatHex(text.toByteArray(Charsets.UTF_8))
+    private fun utf8Hex(text: String): String = HEX_FORMAT.formatHex(encodeStrictUtf8("text", text))
 
     private fun endSnapshotActiveView(viewId: Long, expectedBeginSnapshot: Long? = null) {
         val view = DUCKLAKE_VIEW.`as`("view")
@@ -568,6 +572,35 @@ internal class JdbcDucklakeViewChanges(
         internal const val DEFAULT_ALTERED_VIEW_CHANGE_PAGE_SIZE: Int = JdbcDucklakeCatalog.CONFLICT_CHANGE_PAGE_SIZE
         private val HEX_FORMAT: HexFormat = HexFormat.of()
         private val MYSQL_CHARSET_TOKEN = Regex("^[a-z0-9_]+$")
+
+        /**
+         * Encodes [text] as UTF-8 with strict malformed/unmappable reporting so unpaired UTF-16
+         * surrogates are never silently replaced with `?` (0x3F).
+         */
+        internal fun encodeStrictUtf8(label: String, text: String): ByteArray {
+            val encoder = StandardCharsets.UTF_8.newEncoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            try {
+                val buffer = encoder.encode(CharBuffer.wrap(text))
+                val bytes = ByteArray(buffer.remaining())
+                buffer.get(bytes)
+                return bytes
+            } catch (e: CharacterCodingException) {
+                throw DucklakeInvalidOperationException(
+                    "View tag $label contains malformed UTF-16 characters and cannot be encoded as UTF-8",
+                ).apply { initCause(e) }
+            }
+        }
+
+        internal fun validateViewTags(tags: Map<String, String?>) {
+            for ((key, value) in tags) {
+                encodeStrictUtf8("key", key)
+                if (value != null) {
+                    encodeStrictUtf8("value", value)
+                }
+            }
+        }
     }
 }
 

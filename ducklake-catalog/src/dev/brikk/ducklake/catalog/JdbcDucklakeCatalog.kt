@@ -1556,6 +1556,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         columnAliases: List<String>,
         tags: Map<String, String?>,
     ) {
+        JdbcDucklakeViewChanges.validateViewTags(tags)
         val definition = ViewDefinition(sql, dialect, columnAliases)
         executeWriteTransaction("create view $schemaName.$viewName") { tx ->
             JdbcDucklakeViewChanges(tx, metadata).createView(schemaName, viewName, definition, tags)
@@ -1590,6 +1591,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         columnAliases: List<String>,
         tags: Map<String, String?>,
     ) {
+        JdbcDucklakeViewChanges.validateViewTags(tags)
         val definition = ViewDefinition(sql, dialect, columnAliases)
         executeWriteTransaction("alter view $schemaName.$viewName") { tx ->
             JdbcDucklakeViewChanges(tx, metadata).replaceViewMetadata(schemaName, viewName, definition, tags)
@@ -1605,6 +1607,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         tags: Map<String, String?>,
         precondition: ViewMetadataPrecondition,
     ) {
+        JdbcDucklakeViewChanges.validateViewTags(tags)
         val definition = ViewDefinition(sql, dialect, columnAliases)
         executeWriteTransaction("alter view $schemaName.$viewName") { tx ->
             JdbcDucklakeViewChanges(tx, metadata)
@@ -1620,6 +1623,10 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         precondition: ViewMetadataPrecondition,
     ) {
         require(tagKey.isNotEmpty()) { "View tag key must not be empty" }
+        JdbcDucklakeViewChanges.encodeStrictUtf8("key", tagKey)
+        if (tagValue != null) {
+            JdbcDucklakeViewChanges.encodeStrictUtf8("value", tagValue)
+        }
         executeWriteTransaction("alter view $schemaName.$viewName") { tx ->
             JdbcDucklakeViewChanges(tx, metadata)
                 .setViewTag(schemaName, viewName, tagKey, tagValue, precondition)
