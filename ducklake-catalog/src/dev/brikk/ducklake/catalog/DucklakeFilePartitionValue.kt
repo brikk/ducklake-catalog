@@ -13,15 +13,31 @@
  */
 package dev.brikk.ducklake.catalog
 
+import com.fasterxml.jackson.annotation.JsonInclude
+
 /**
  * Partition value for a data file. The partitionValue may be null when the source column value is NULL.
  * A stored bucket value is not an equality-class identifier: equal NaNs or nested signed zeros
  * can have different historical hashes. Predicate pruning must retain every bucket that could match
  * (including mixed IN lists with an unsafe constant), not rehash stored values.
+ *
+ * [partitionId] is the backing `ducklake_data_file.partition_id` (spec identity) populated by catalog
+ * reads so callers can resolve [partitionKeyIndex] against the exact partition spec (active or retired)
+ * under which the file was written; it is nullable only for backwards compatibility with legacy
+ * 3-argument constructors.
  */
 @JvmRecord
 data class DucklakeFilePartitionValue(
     val dataFileId: Long,
     val partitionKeyIndex: Int,
     val partitionValue: String?,
-)
+    @get:JsonInclude(JsonInclude.Include.NON_NULL)
+    val partitionId: Long? = null,
+) {
+    /** Backwards-compatible constructor for call sites that do not carry a file partition spec ID. */
+    constructor(
+        dataFileId: Long,
+        partitionKeyIndex: Int,
+        partitionValue: String?,
+    ) : this(dataFileId, partitionKeyIndex, partitionValue, null)
+}

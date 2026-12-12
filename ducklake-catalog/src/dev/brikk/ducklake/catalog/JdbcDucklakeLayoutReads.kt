@@ -115,6 +115,7 @@ internal class JdbcDucklakeLayoutReads(private val reads: JdbcDucklakeReadContex
             dsl,
             dsl.select(
                 partval.DATA_FILE_ID,
+                file.PARTITION_ID,
                 partval.PARTITION_KEY_INDEX,
                 partval.PARTITION_VALUE,
             )
@@ -125,13 +126,18 @@ internal class JdbcDucklakeLayoutReads(private val reads: JdbcDucklakeReadContex
                 .where(partval.TABLE_ID.eq(tableId))
                 .and(activeAt(file, snapshotId)),
         ) { r ->
-            val dataFileId = orZero(r.get(partval.DATA_FILE_ID))
+            val rawDataFileId = r.get(partval.DATA_FILE_ID)
+            val rawPartitionId = r.get(file.PARTITION_ID)
+            val rawKeyIndex = r.get(partval.PARTITION_KEY_INDEX)
+            reads.requireReadDescriptor(listOf(rawDataFileId, rawPartitionId, rawKeyIndex))
+            val dataFileId = orZero(rawDataFileId)
             result.getOrPut(dataFileId) { mutableListOf() }
                 .add(
                     DucklakeFilePartitionValue(
                         dataFileId,
-                        orZero(r.get(partval.PARTITION_KEY_INDEX)).toInt(),
+                        orZero(rawKeyIndex).toInt(),
                         r.get(partval.PARTITION_VALUE),
+                        rawPartitionId,
                     ),
                 )
             null
