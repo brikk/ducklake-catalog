@@ -758,7 +758,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     }
 
     private fun expiredObjectCollector(maxFiles: Int, onlyTable: Long?) =
-        ExpiredObjectCollector(maxFiles, onlyTable, maintenance, metadata)
+        ExpiredObjectCollector(maxFiles, onlyTable, maintenance, metadata, reads::dynamicTableExists)
 
     override fun ensureRecommendedIndexes(): DucklakeRecommendedIndexesResult {
         requireNotInReadSession("ensure recommended indexes")

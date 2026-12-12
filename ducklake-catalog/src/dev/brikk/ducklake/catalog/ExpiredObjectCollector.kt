@@ -45,6 +45,8 @@ internal class ExpiredObjectCollector(
     private val onlyTable: Long?,
     private val transactions: MaintenanceTransactions,
     private val metadata: MetadataQuery,
+    private val dynamicTableExists: (DSLContext, String) -> Boolean =
+        { ctx, name -> JdbcDucklakeReadContext.dynamicTableExists(ctx, metadata, name) },
 ) {
     /** Files scheduled by committed pages only. */
     var scheduled = 0
@@ -295,6 +297,7 @@ internal class ExpiredObjectCollector(
         if (orphanDeletes.isNotEmpty()) removeDeleteFiles(ctx, orphanDeletes)
         if (ids.isEmpty()) return orphanDeletes.size
         schedule(ctx, data, data.DATA_FILE_ID, data.TABLE_ID, data.PATH, data.PATH_IS_RELATIVE, ids)
+        deleteInlinedFileDeletes(ctx, ids)
         deleteByDataFileId(ctx, DUCKLAKE_FILE_COLUMN_STATS, DUCKLAKE_FILE_COLUMN_STATS.DATA_FILE_ID, ids)
         deleteByDataFileId(ctx, DUCKLAKE_FILE_VARIANT_STATS, DUCKLAKE_FILE_VARIANT_STATS.DATA_FILE_ID, ids)
         deleteByDataFileId(ctx, DUCKLAKE_FILE_PARTITION_VALUE, DUCKLAKE_FILE_PARTITION_VALUE.DATA_FILE_ID, ids)
@@ -302,6 +305,34 @@ internal class ExpiredObjectCollector(
         pageProcessed += ids.size
         lastRemovedDataFile = ids.last()
         return ids.size + orphanDeletes.size
+    }
+
+    /**
+     * Removes `ducklake_inlined_delete_<tableId>` ledger rows whose `file_id` is in [ids] (the
+     * dead data files being removed in this page transaction). Runs before `ducklake_data_file`
+     * deletion in the same transaction, transfers only `(table_id, data_file_id)` for [ids], and
+     * never reads raw rows from any inlined-delete ledger.
+     */
+    private fun deleteInlinedFileDeletes(ctx: DSLContext, ids: List<Long>) {
+        val data = DUCKLAKE_DATA_FILE
+        val fileIdsByTable = metadata.fetch(
+            ctx,
+            ctx.select(data.TABLE_ID, data.DATA_FILE_ID).from(data).where(data.DATA_FILE_ID.`in`(ids)),
+        ) { row ->
+            val tableId = row.get(data.TABLE_ID)
+            val fileId = row.get(data.DATA_FILE_ID)
+            if (tableId != null && fileId != null) tableId to fileId else null
+        }.filterNotNull().groupBy({ it.first }, { it.second })
+
+        val fileIdField = DSL.field(DSL.name("file_id"), Long::class.javaObjectType)
+        for ((tableId, tableFileIds) in fileIdsByTable) {
+            val ledgerName = "ducklake_inlined_delete_$tableId"
+            if (!dynamicTableExists(ctx, ledgerName)) continue
+            metadata.execute(
+                ctx,
+                ctx.deleteFrom(DSL.table(DSL.name(ledgerName))).where(fileIdField.`in`(tableFileIds)),
+            )
+        }
     }
 
     private fun deleteByDataFileId(ctx: DSLContext, table: Table<*>, dataFileId: Field<Long?>, ids: List<Long>) {
