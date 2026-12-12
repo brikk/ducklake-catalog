@@ -37,7 +37,8 @@ import java.util.Locale
  * wrong extreme. This object is the one place the per-type rule lives:
  *  - [ComparisonClass.NUMERIC] → [BigDecimal], after declared binary-precision rounding for floats;
  *  - [ComparisonClass.TEMPORAL] → a normalised epoch key (see [parseTemporal]) that accepts both
- *    DuckDB's and ISO-8601's spellings;
+ *    DuckDB's and ISO-8601's spellings, and for `timetz` DuckDB's `dtime_tz_t::sort_key()` order
+ *    (UTC-adjusted microsecond clock first, then reverse-ordered UTC offset);
  *  - [ComparisonClass.BOOLEAN] → `false < true`;
  *  - [ComparisonClass.TEXT] → Unicode code-point order (= UTF-8 byte order, what DuckDB uses;
  *    `String.compareTo` is UTF-16 code-unit order and differs for supplementary characters);
@@ -114,7 +115,8 @@ object DucklakeStatTypes {
         return try {
             when (comparisonClass(canonicalType)) {
                 ComparisonClass.NUMERIC -> parseNumeric(canonicalType, value)
-                ComparisonClass.TEMPORAL -> parseTemporal(value)
+                ComparisonClass.TEMPORAL ->
+                    if (canonicalType?.let(::normalize) == "timetz") parseTimeTz(value) else parseTemporal(value)
                 ComparisonClass.BOOLEAN -> parseBoolean(value)
                 ComparisonClass.TEXT -> CodePointString(value)
                 ComparisonClass.UNCOMPARABLE -> null
@@ -296,6 +298,26 @@ object DucklakeStatTypes {
         override fun toString(): String = value
     }
 
+    /**
+     * DuckDB `dtime_tz_t::sort_key()` order: UTC-adjusted microsecond clock first (without 24h
+     * wrap-around), then reverse-ordered UTC offset (`13:00:00+01 < 12:00:00+00 < 11:00:00-01`).
+     */
+    private data class TimeTzKey(
+        val normalizedMicros: Long,
+        val offsetSeconds: Int,
+    ) : Comparable<TimeTzKey> {
+        override fun compareTo(other: TimeTzKey): Int {
+            val byNormalized = normalizedMicros.compareTo(other.normalizedMicros)
+            return if (byNormalized != 0) byNormalized else other.offsetSeconds.compareTo(offsetSeconds)
+        }
+    }
+
+    private const val MAX_TIMETZ_OFFSET_SECONDS = 16 * 60 * 60 - 1 // ±15:59:59 (dtime_tz_t::MAX_OFFSET)
+    private const val MICROS_PER_SECOND = 1_000_000L
+    private const val MICROS_PER_DAY = 86_400L * MICROS_PER_SECOND
+    private val TIMETZ_CLOCK_REGEX = Regex("^(\\d{1,2}):(\\d{2}):(\\d{2})(?:\\.(\\d{1,9}))?$")
+    private val TIMETZ_OFFSET_REGEX = Regex("([+-]\\d{2}(?:\\d{2}|:\\d{2}(?::\\d{2})?)?|Z)$")
+
     private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatterBuilder()
         .appendValue(ChronoField.HOUR_OF_DAY, 2).appendLiteral(':')
         .appendValue(ChronoField.MINUTE_OF_HOUR, 2)
@@ -330,7 +352,7 @@ object DucklakeStatTypes {
         var body = v
         var offsetSeconds = 0L
         val offset = OFFSET_REGEX.find(v)
-        if (offset != null && v.length > 10 && v.indexOf(':') >= 0) {
+        if (offset != null && v.substring(0, offset.range.first).indexOf(':') >= 0) {
             body = v.substring(0, offset.range.first)
             offsetSeconds = parseOffsetSeconds(offset.value)
         }
@@ -385,6 +407,65 @@ object DucklakeStatTypes {
         val hours = digits.substring(0, 2).toLong()
         val minutes = if (digits.length >= 4) digits.substring(2, 4).toLong() else 0
         return sign * (hours * 3600 + minutes * 60)
+    }
+
+    /**
+     * Parses a `timetz` stat string into DuckDB's `dtime_tz_t` sort order, returning `null` (fail-open
+     * unknown) for anything native DuckDB rejects or interprets ambiguously: missing explicit offsets
+     * (session-timezone dependent), seconds-omitted zoned spellings (`12:34Z`, `12:34+02`), offsets
+     * outside `±15:59:59`, non-zero sub-microsecond digits, non-finite words, and malformed clocks.
+     */
+    private fun parseTimeTz(value: String): TimeTzKey? {
+        val v = value.trim()
+        val offset = TIMETZ_OFFSET_REGEX.find(v) ?: return null
+        val offsetSeconds = parseTimeTzOffsetSeconds(offset.value) ?: return null
+        val body = v.substring(0, offset.range.first).trimEnd { it == ' ' || it == '\t' }
+        val timeMicros = parseTimeTzMicros(body) ?: return null
+        return TimeTzKey(timeMicros - offsetSeconds * MICROS_PER_SECOND, offsetSeconds)
+    }
+
+    private fun parseTimeTzOffsetSeconds(text: String): Int? {
+        if (text == "Z") {
+            return 0
+        }
+        val sign = if (text[0] == '-') -1 else 1
+        val digits = text.substring(1).replace(":", "")
+        val hours = digits.substring(0, 2).toInt()
+        val minutes = if (digits.length >= 4) digits.substring(2, 4).toInt() else 0
+        val seconds = if (digits.length == 6) digits.substring(4, 6).toInt() else 0
+        if (minutes >= 60 || seconds >= 60) {
+            return null
+        }
+        val totalSeconds = hours * 3600 + minutes * 60 + seconds
+        if (totalSeconds > MAX_TIMETZ_OFFSET_SECONDS) {
+            return null
+        }
+        return sign * totalSeconds
+    }
+
+    private fun parseTimeTzMicros(body: String): Long? {
+        val match = TIMETZ_CLOCK_REGEX.matchEntire(body) ?: return null
+        val hour = match.groupValues[1].toInt()
+        val minute = match.groupValues[2].toInt()
+        val second = match.groupValues[3].toInt()
+        val micros = parseExactMicros(match.groupValues[4]) ?: return null
+        if (hour == 24) {
+            return if (minute == 0 && second == 0 && micros == 0L) MICROS_PER_DAY else null
+        }
+        if (hour > 23 || minute >= 60 || second >= 60) {
+            return null
+        }
+        return ((hour * 3600L + minute * 60L + second) * MICROS_PER_SECOND) + micros
+    }
+
+    private fun parseExactMicros(fraction: String): Long? {
+        if (fraction.isEmpty()) {
+            return 0L
+        }
+        if (fraction.length > 6 && fraction.substring(6).any { it != '0' }) {
+            return null
+        }
+        return fraction.take(6).padEnd(6, '0').toLong()
     }
 
     private fun parseBoolean(value: String): Boolean {

@@ -17,6 +17,7 @@ import dev.brikk.ducklake.catalog.SnapshotRange.activeAt
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_COLUMN
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DATA_FILE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILE_COLUMN_STATS
+import java.util.Locale
 import java.util.OptionalInt
 
 /** Data-file pruning by per-file column statistics (`ducklake_file_column_stats`). */
@@ -136,12 +137,20 @@ internal class JdbcDucklakeRangePruning(private val reads: JdbcDucklakeReadConte
         }
         val nanInvalidatesMax = DucklakeStatTypes.isFloatType(columnType) && containsNan != false
         val effectiveMax: String? = if (nanInvalidatesMax) null else rawMax
-        return isWithinBounds(
-            lowerBound,
-            upperBound,
-            parseStatValue(columnType, rawMin),
-            parseStatValue(columnType, effectiveMax),
-        )
+        val minStat = parseStatValue(columnType, rawMin)
+        val maxStat = parseStatValue(columnType, effectiveMax)
+        if (isInvertedTimeTzBounds(columnType, minStat, maxStat)) {
+            return true
+        }
+        return isWithinBounds(lowerBound, upperBound, minStat, maxStat)
+    }
+
+    private fun isInvertedTimeTzBounds(columnType: String, minStat: Comparable<*>?, maxStat: Comparable<*>?): Boolean {
+        if (columnType.trim().lowercase(Locale.ROOT) != "timetz") {
+            return false
+        }
+        val minVsMax = compareValues(minStat, maxStat)
+        return minVsMax.isPresent && minVsMax.asInt > 0
     }
 
     private fun parseStatValue(columnType: String, value: String?): Comparable<*>? =

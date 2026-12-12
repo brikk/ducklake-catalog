@@ -49,6 +49,95 @@ internal class TestCatalogTypedPruning {
             } }
         }
 
+        @Test fun timeTzPredicatesMatchNativeOffsetTieBreaksAndFailOpenOnUnknowns(): Unit = fixture().use { f ->
+            f.seed()
+            f.reader().use { c -> DriverManager.getConnection("jdbc:duckdb:").use { oracle ->
+                val values = listOf(
+                    "00:00:00+15:59:59",
+                    "13:00:00+01",
+                    "12:00:00+00",
+                    "11:00:00-01",
+                    "12:34:56Z",
+                    "12:34:56.123456+05:30:15",
+                    "24:00:00+01",
+                    "24:00:00-15:59:59",
+                )
+                verify(
+                    c, oracle, "timetz", values,
+                    listOf(
+                        "13:00:00+01" to "13:00:00+01",
+                        "12:00:00+00" to "12:00:00+00",
+                        "11:00:00-01" to "11:00:00-01",
+                        null to "12:00:00+00",
+                        "12:00:00+00" to null,
+                        "13:00:00+01" to "11:00:00-01",
+                        "12:34:56Z" to "12:34:56+00",
+                        "12:34:56+00" to "12:34:56Z",
+                        null to "00:00:00+15:59:59",
+                        "24:00:00-15:59:59" to null,
+                    ),
+                )
+                val table = c.getTable("main", "t_timetz", c.currentSnapshotId)!!.tableId
+                val column = c.getTableColumns(table, c.currentSnapshotId).single().columnId
+                val snapshot = c.currentSnapshotId
+                val merged = c.getColumnStats(table, snapshot).single()
+                assertThat(merged.minValue).isEqualTo("00:00:00+15:59:59")
+                assertThat(merged.maxValue).isEqualTo("24:00:00-15:59:59")
+
+                // Unknown / native-rejected predicate spellings fail open and retain every file.
+                val allFileIds = c.getDataFiles(table, snapshot).map { it.dataFileId }.toSet()
+                for (unknown in listOf("12:34Z", "12:34+02", "12:34+02:00", "12:34:56", "12:34:56.0000005+00")) {
+                    assertThat(c.findDataFileIdsInRange(table, snapshot, ColumnRangePredicate(column, unknown, unknown)).toSet())
+                        .describedAs("unknown timetz predicate $unknown")
+                        .isEqualTo(allFileIds)
+                }
+
+                // Equal-UTC tie-break merge order (Sol #3) + fail-open on unknown/swapped file bounds.
+                c.createTable("main", "t_timetz_tie", listOf(TableColumnSpec.leaf("v", "timetz", true)), null, null)
+                val tieTable = c.getTable("main", "t_timetz_tie", c.currentSnapshotId)!!.tableId
+                val tieCol = c.getTableColumns(tieTable, c.currentSnapshotId).single().columnId
+                c.commitInsert(
+                    tieTable,
+                    listOf("12:00:00+00", "13:00:00+01", "11:00:00-01").mapIndexed { index, value ->
+                        DucklakeWriteFragment(
+                            "c07/timetz_tie/$index.parquet",
+                            100L, 0L, 1L,
+                            listOf(DucklakeFileColumnStats(tieCol, 8L, 1L, 0L, value, value, false)),
+                        )
+                    },
+                )
+                val tieStats = c.getColumnStats(tieTable, c.currentSnapshotId).single()
+                assertThat(tieStats.minValue).isEqualTo("13:00:00+01")
+                assertThat(tieStats.maxValue).isEqualTo("11:00:00-01")
+
+                // File with unknown or inverted timetz bounds must never be pruned.
+                c.createTable("main", "t_timetz_guard", listOf(TableColumnSpec.leaf("v", "timetz", true)), null, null)
+                val guardTable = c.getTable("main", "t_timetz_guard", c.currentSnapshotId)!!.tableId
+                val guardCol = c.getTableColumns(guardTable, c.currentSnapshotId).single().columnId
+                c.commitInsert(
+                    guardTable,
+                    listOf(
+                        "11:00:00-01" to "13:00:00+01", // inverted under DuckDB tie-break order
+                        "12:34Z" to "12:34Z", // native-rejected short spelling
+                        "12:34:56" to "12:34:56", // missing explicit offset
+                    ).mapIndexed { index, (minVal, maxVal) ->
+                        DucklakeWriteFragment(
+                            "c07/timetz_guard/$index.parquet",
+                            100L, 0L, 1L,
+                            listOf(DucklakeFileColumnStats(guardCol, 8L, 1L, 0L, minVal, maxVal, false)),
+                        )
+                    },
+                )
+                val guardSnap = c.currentSnapshotId
+                val guardFiles = c.getDataFiles(guardTable, guardSnap).map { it.dataFileId }.toSet()
+                assertThat(c.findDataFileIdsInRange(guardTable, guardSnap, ColumnRangePredicate(guardCol, "12:00:00+00", "12:00:00+00")).toSet())
+                    .isEqualTo(guardFiles)
+                val guardStats = c.getColumnStats(guardTable, guardSnap).single()
+                assertThat(guardStats.minValue).isNull()
+                assertThat(guardStats.maxValue).isNull()
+            } }
+        }
+
         private fun verify(
             c: JdbcDucklakeCatalog,
             oracle: Connection,
@@ -61,6 +150,7 @@ internal class TestCatalogTypedPruning {
                     "float32" -> "FLOAT"
                     "float64" -> "DOUBLE"
                     "time_ns" -> "TIME_NS"
+                    "timetz" -> "TIMETZ"
                     else -> "TIME"
                 }
             c.createTable("main", "t_$type", listOf(TableColumnSpec.leaf("v", type, true)), null, null)
