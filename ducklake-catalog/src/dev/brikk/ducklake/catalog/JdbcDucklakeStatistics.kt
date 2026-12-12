@@ -17,6 +17,7 @@ import dev.brikk.ducklake.catalog.SnapshotRange.activeAt
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DATA_FILE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILE_COLUMN_STATS
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_INLINED_DATA_TABLES
+import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SNAPSHOT
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_TABLE_COLUMN_STATS
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_TABLE_STATS
 import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeTableColumnStatsRecord
@@ -123,22 +124,53 @@ internal class JdbcDucklakeStatistics(
     fun recomputeTableStats(ctx: DSLContext, tableId: Long, snapshotId: Long, schemaVersion: Long) {
         val tabstats = DUCKLAKE_TABLE_STATS.`as`("tabstats")
         val file = DUCKLAKE_DATA_FILE.`as`("file")
-        val counts = ctx.select(DSL.sum(file.RECORD_COUNT), DSL.sum(file.FILE_SIZE_BYTES))
+        val counts = ctx.select(
+            DSL.sum(file.RECORD_COUNT),
+            DSL.sum(file.FILE_SIZE_BYTES),
+            DSL.max(file.ROW_ID_START.plus(file.RECORD_COUNT)),
+        )
             .from(file)
             .where(file.TABLE_ID.eq(tableId))
             .and(activeAt(file, snapshotId))
             .fetchOne()!!
         val fileRecordCount = counts.get(0, Long::class.java) ?: 0L
-        val grossRecordCount = fileRecordCount + countGrossInlinedRows(ctx, tableId, snapshotId, schemaVersion)
+        val inlined = summarizeGrossInlinedRows(ctx, tableId, snapshotId, schemaVersion)
+        val grossRecordCount = fileRecordCount + inlined.grossCount
         val totalFileSize = counts.get(1, Long::class.java) ?: 0L
+        val maxActiveFileEnd = counts.get(2, Long::class.java)
+        val minRequiredNextRowId = maxOf(
+            maxActiveFileEnd ?: 0L,
+            inlined.maxRowId?.let { if (it < Long.MAX_VALUE) it + 1L else Long.MAX_VALUE } ?: 0L,
+        )
 
         beforePublication()
+
+        // Under READ COMMITTED, a concurrent DROP TABLE during analyze removes ducklake_table_stats
+        // while advancing ducklake_snapshot. Retry on snapshot advancement instead of misclassifying
+        // a dropped table's removed stats row as allocator corruption.
+        val snap = DUCKLAKE_SNAPSHOT.`as`("snap")
+        val latestSnapshot = metadata.fetchOne(ctx, ctx.select(DSL.max(snap.SNAPSHOT_ID)).from(snap))?.value1()
+        if (latestSnapshot != null && latestSnapshot != snapshotId) {
+            throw TransactionConflictException(
+                "Concurrent commit advanced snapshot from $snapshotId to $latestSnapshot during analyze of table $tableId",
+                null,
+            )
+        }
 
         val existing: DucklakeTableStatsRecord? = ctx.selectFrom(tabstats)
             .where(tabstats.TABLE_ID.eq(tableId))
             .limit(2)
             .fetchOne()
+        val nextRowId = TableRowIdAllocator.requireNextRowId(
+            ctx, reads, tableId, existing, "analyze", allowFreshEmpty = grossRecordCount == 0L,
+        )
         if (existing != null) {
+            if (nextRowId < minRequiredNextRowId) {
+                throw DucklakeCatalogCorruptionException(
+                    "Cannot analyze table $tableId: next_row_id allocator ($nextRowId) is below " +
+                        "active row-ID high-water mark ($minRequiredNextRowId)",
+                )
+            }
             metadata.execute(
                 ctx,
                 ctx.update(tabstats)
@@ -150,27 +182,45 @@ internal class JdbcDucklakeStatistics(
         else {
             ctx.insertInto(tabstats)
                 .set(tabstats.TABLE_ID, tableId)
-                .set(tabstats.RECORD_COUNT, grossRecordCount)
-                // No prior row (the table never went through the insert path): seed the row-id
-                // allocator high-water mark at the gross row count.
-                .set(tabstats.NEXT_ROW_ID, grossRecordCount)
-                .set(tabstats.FILE_SIZE_BYTES, totalFileSize)
+                .set(tabstats.RECORD_COUNT, 0L)
+                // Fresh empty table with no prior data history: seed the allocator at 0.
+                .set(tabstats.NEXT_ROW_ID, 0L)
+                .set(tabstats.FILE_SIZE_BYTES, 0L)
                 .execute()
         }
     }
 
+    private data class InlinedStatsSummary(val grossCount: Long, val maxRowId: Long?)
+
     /**
      * Rows ever inserted into the table's inlined-data tables that are still there (`begin_snapshot <=
-     * S`, deleted or not). Flushed rows have been physically removed and are counted through the
-     * Parquet file they were flushed into instead.
+     * S`, deleted or not) plus their highest `row_id`. Flushed rows have been physically removed and
+     * are counted through the Parquet file they were flushed into instead.
      */
-    private fun countGrossInlinedRows(ctx: DSLContext, tableId: Long, snapshotId: Long, schemaVersion: Long): Long =
-        inlinedTablesForStats(ctx, tableId, schemaVersion).sumOf { inlined ->
-            if (reads.dynamicTableExists(ctx, inlined.name)) {
-                ctx.fetchCount(ctx.selectOne().from(inlined.table).where(inlined.beginSnapshot.le(snapshotId))).toLong()
+    private fun summarizeGrossInlinedRows(
+        ctx: DSLContext,
+        tableId: Long,
+        snapshotId: Long,
+        schemaVersion: Long,
+    ): InlinedStatsSummary {
+        var total = 0L
+        var maxRowId: Long? = null
+        for (inlined in inlinedTablesForStats(ctx, tableId, schemaVersion)) {
+            if (!reads.dynamicTableExists(ctx, inlined.name)) continue
+            val row = ctx.select(DSL.count(), DSL.max(inlined.rowId))
+                .from(inlined.table)
+                .where(inlined.beginSnapshot.le(snapshotId))
+                .fetchOne()
+            if (row != null) {
+                total += row.get(0, Long::class.java) ?: 0L
+                val tableMax = row.get(1, Long::class.java)
+                if (tableMax != null && (maxRowId == null || tableMax > maxRowId)) {
+                    maxRowId = tableMax
+                }
             }
-            else 0L
         }
+        return InlinedStatsSummary(total, maxRowId)
+    }
 
     /**
      * `ducklake_table_column_stats`: full replace with aggregates freshly recomputed from the

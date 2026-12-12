@@ -107,6 +107,30 @@ class TestJacksonWireFormat {
         // Puffin variant round-trips with the explicit format too.
         assertRoundTrip(DucklakeDeleteFragment::class.java,
             DucklakeDeleteFragment(11L, "del.puffin", 5L, 1024L, 0L, 2L, "puffin"))
+
+        // Snapshot-tagged variant round-trips with both embedded bounds preserved.
+        val tagged = DucklakeDeleteFragment(11L, "del-tagged.parquet", 5L, 1024L, 200L, 2L, "parquet", 3L, 7L)
+        assertJson(
+            DucklakeDeleteFragment::class.java,
+            tagged,
+            """{"dataFileId":11,"path":"del-tagged.parquet","deleteCount":5,""" +
+                """"fileSizeBytes":1024,"footerSize":200,"newDeleteCount":2,"format":"parquet",""" +
+                """"embeddedSnapshotMin":3,"embeddedSnapshotMax":7}""",
+        )
+        assertRoundTrip(DucklakeDeleteFragment::class.java, tagged)
+
+        // Half-populated, negative, and inverted embedded snapshot bounds are rejected on deserialization.
+        val c = codec(DucklakeDeleteFragment::class.java)
+        val base = """{"dataFileId":11,"path":"bad.parquet","deleteCount":1,"fileSizeBytes":64,"footerSize":0,"newDeleteCount":1,"format":"parquet""""
+        for (tail in listOf(
+            ""","embeddedSnapshotMin":3}""",
+            ""","embeddedSnapshotMax":3}""",
+            ""","embeddedSnapshotMin":-1,"embeddedSnapshotMax":3}""",
+            ""","embeddedSnapshotMin":5,"embeddedSnapshotMax":3}""",
+        )) {
+            assertThatThrownBy { c.fromJson(base + tail) }
+                .isInstanceOf(IllegalArgumentException::class.java)
+        }
     }
 
     @Test
