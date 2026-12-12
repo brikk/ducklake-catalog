@@ -21,6 +21,7 @@ import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.PREVIEW_LENGTH
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.TablePathContext
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.hasRowMatching
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.rejectFirstChunkMatch
+import dev.brikk.ducklake.catalog.FlushPathIdentity.absDirTargetCondition
 import dev.brikk.ducklake.catalog.FlushPathIdentity.canonicalDir
 import dev.brikk.ducklake.catalog.FlushPathIdentity.computeRelativeToRoot
 import dev.brikk.ducklake.catalog.FlushPathIdentity.dirTargetSuffixCondition
@@ -307,6 +308,41 @@ internal object FlushInlinedSiblingPathResolver {
         return siblingIds.toList()
     }
 
+    private fun fetchSiblingPage(
+        ctx: DSLContext,
+        reads: JdbcDucklakeReadContext,
+        tab: DucklakeTableTable,
+        sch: DucklakeSchemaTable,
+        tableId: Long,
+        condition: Condition,
+        cursor: Long?,
+        ordered: Boolean,
+        budget: FlushPathWorkBudget,
+    ): List<SiblingTablePathRow> {
+        budget.consumeQuery()
+        val where = tab.TABLE_ID.ne(tableId)
+            .and(cursor?.let { tab.TABLE_ID.gt(it) } ?: DSL.trueCondition())
+            .and(condition)
+        val base = ctx.selectDistinct(
+            tab.TABLE_ID,
+            DSL.substring(tab.PATH, 1, DucklakeCleanupLimits.MAX_PATH_LENGTH + 1).`as`("tp"),
+            tab.PATH_IS_RELATIVE,
+            DSL.substring(sch.PATH, 1, DucklakeCleanupLimits.MAX_PATH_LENGTH + 1).`as`("sp"),
+            sch.PATH_IS_RELATIVE,
+        ).from(tab).leftJoin(sch).on(sch.SCHEMA_ID.eq(tab.SCHEMA_ID)).where(where)
+        val query = if (ordered) base.orderBy(tab.TABLE_ID.asc()).limit(SIBLING_LOOKUP_LIMIT + 1)
+        else base.limit(SIBLING_LOOKUP_LIMIT + 1)
+        return reads.metadata.fetch(ctx, query) { r ->
+            SiblingTablePathRow(
+                tableId = r.get(0, Long::class.javaObjectType),
+                tablePath = r.get(1, String::class.java),
+                tablePathRel = r.get(2, Boolean::class.javaObjectType),
+                schemaPath = r.get(3, String::class.java),
+                schemaPathRel = r.get(4, Boolean::class.javaObjectType),
+            )
+        }
+    }
+
     private fun fetchSiblingTableRows(
         ctx: DSLContext,
         reads: JdbcDucklakeReadContext,
@@ -317,30 +353,7 @@ internal object FlushInlinedSiblingPathResolver {
         label: String,
         budget: FlushPathWorkBudget,
     ): List<SiblingTablePathRow> {
-        budget.consumeQuery()
-        val rows = reads.metadata.fetch(
-            ctx,
-            ctx.selectDistinct(
-                tab.TABLE_ID,
-                DSL.substring(tab.PATH, 1, DucklakeCleanupLimits.MAX_PATH_LENGTH + 1).`as`("tp"),
-                tab.PATH_IS_RELATIVE,
-                DSL.substring(sch.PATH, 1, DucklakeCleanupLimits.MAX_PATH_LENGTH + 1).`as`("sp"),
-                sch.PATH_IS_RELATIVE,
-            )
-                .from(tab)
-                .leftJoin(sch).on(sch.SCHEMA_ID.eq(tab.SCHEMA_ID))
-                .where(tab.TABLE_ID.ne(tableId))
-                .and(condition)
-                .limit(SIBLING_LOOKUP_LIMIT + 1),
-        ) { r ->
-            SiblingTablePathRow(
-                tableId = r.get(0, Long::class.javaObjectType),
-                tablePath = r.get(1, String::class.java),
-                tablePathRel = r.get(2, Boolean::class.javaObjectType),
-                schemaPath = r.get(3, String::class.java),
-                schemaPathRel = r.get(4, Boolean::class.javaObjectType),
-            )
-        }
+        val rows = fetchSiblingPage(ctx, reads, tab, sch, tableId, condition, cursor = null, ordered = false, budget = budget)
         if (rows.size > SIBLING_LOOKUP_LIMIT) {
             invalid(
                 "flushInlinedDataWithSnapshots: more than $SIBLING_LOOKUP_LIMIT sibling table metadata rows " +
@@ -351,10 +364,43 @@ internal object FlushInlinedSiblingPathResolver {
         return rows
     }
 
+    private fun processPagedSiblingRows(
+        ctx: DSLContext,
+        reads: JdbcDucklakeReadContext,
+        tab: DucklakeTableTable,
+        sch: DucklakeSchemaTable,
+        tableId: Long,
+        condition: Condition,
+        budget: FlushPathWorkBudget,
+        onRow: (SiblingTablePathRow) -> Unit,
+    ) {
+        var cursor: Long? = null
+        while (true) {
+            val rows = fetchSiblingPage(ctx, reads, tab, sch, tableId, condition, cursor = cursor, ordered = true, budget = budget)
+            if (rows.size <= SIBLING_LOOKUP_LIMIT) {
+                budget.consumeWork(rows.size)
+                rows.forEach(onRow)
+                return
+            }
+            val lastTid = rows.last().tableId
+            val complete = rows.filter { it.tableId != null && it.tableId != lastTid }
+            if (complete.isEmpty()) {
+                invalid(
+                    "flushInlinedDataWithSnapshots: sibling table_id $lastTid has more than " +
+                        "$SIBLING_LOOKUP_LIMIT non-canonical metadata rows; cannot safely verify path freshness",
+                )
+            }
+            budget.consumeWork(complete.size)
+            complete.forEach(onRow)
+            cursor = complete.last().tableId
+        }
+    }
+
     /**
-     * Narrowed non-canonical sibling lookup: filters `ducklake_table.path` and `ducklake_schema.path`
-     * to candidate directory/ancestor leaf suffixes BEFORE the bounded [SIBLING_LOOKUP_LIMIT] so
-     * unrelated non-canonical tables (e.g. `./archive/`) never block valid flushes.
+     * Narrowed, keyset-paged non-canonical sibling lookup: filters absolute non-canonical paths by
+     * full candidate directory segments, narrows relative paths by candidate leaf/ancestor targets,
+     * and pages ambiguous matches by `table_id` within [FlushPathWorkBudget] before rejecting so
+     * unrelated non-canonical tables (e.g. `./archive/`, `/archive-i//t/`) never block valid flushes.
      */
     private fun rejectNonCanonicalSiblingTableCollisions(
         ctx: DSLContext,
@@ -370,8 +416,10 @@ internal object FlushInlinedSiblingPathResolver {
         val targets = extractCandidateDirTargets(fileRelsByAbsDir.keys, fileRelsByRelDir.keys)
         val nonCanonTab = nonCanonicalPathCondition(tab.PATH)
         val nonCanonSch = nonCanonicalPathCondition(sch.PATH)
+        val absChunks = fileRelsByAbsDir.keys.chunked(LEAF_ALIAS_CHUNK_SIZE)
         val leafChunks = targets.leaves.chunked(LEAF_ALIAS_CHUNK_SIZE).ifEmpty { listOf(emptyList()) }
-        if (leafChunks.size > 1 &&
+        val multiChunk = absChunks.size > 1 || leafChunks.size > 1
+        if (multiChunk &&
             !hasRowMatching(ctx, reads, tab, tab.TABLE_ID.ne(tableId).and(nonCanonTab), budget) &&
             !hasRowMatching(ctx, reads, sch, nonCanonSch, budget)
         ) {
@@ -380,13 +428,15 @@ internal object FlushInlinedSiblingPathResolver {
         val blankTab = tab.PATH.isNull.or(tab.PATH.eq(""))
         val blankSch = sch.PATH.isNull.or(sch.PATH.eq(""))
         val absTab = tab.PATH_IS_RELATIVE.eq(false).or(tab.PATH_IS_RELATIVE.isNull)
+        val absSch = sch.PATH_IS_RELATIVE.eq(false).or(sch.PATH_IS_RELATIVE.isNull)
         val relTab = tab.PATH_IS_RELATIVE.eq(true)
+        val relSch = sch.PATH_IS_RELATIVE.eq(true)
         val tabHasParent = parentTraversalCondition(tab.PATH)
         val matchedByDir = LinkedHashMap<Pair<Boolean, String>, MutableSet<Long>>()
 
-        fun collectMatches(rows: List<SiblingTablePathRow>) {
-            for (row in rows) {
-                val tid = row.tableId ?: continue
+        val onRow: (SiblingTablePathRow) -> Unit = { row ->
+            val tid = row.tableId
+            if (tid != null) {
                 validateBoundedSiblingRow(row)
                 val absDir = resolveTableCanonicalDir(row, pathCtx.rawDataRoot)
                 if (absDir != null && absDir in fileRelsByAbsDir) {
@@ -401,21 +451,31 @@ internal object FlushInlinedSiblingPathResolver {
             }
         }
 
+        // 1. Absolute non-canonical table paths or blank-table + absolute non-canonical schema paths,
+        // narrowed by full candidate directory segments.
+        for ((idx, absChunk) in absChunks.withIndex()) {
+            val tabAbs = absDirTargetCondition(tab.PATH, absChunk, idx == 0, budget)
+            val schAbs = absDirTargetCondition(sch.PATH, absChunk, idx == 0, budget)
+            val cond = listOfNotNull(
+                tabAbs?.let { absTab.and(nonCanonTab).and(it) },
+                schAbs?.let { blankTab.and(absSch).and(nonCanonSch).and(it) },
+            ).reduceOrNull(Condition::or) ?: continue
+            processPagedSiblingRows(ctx, reads, tab, sch, tableId, cond, budget, onRow)
+        }
+
+        // 2. Relative non-canonical table/schema paths (and blank-table + relative non-canonical schema).
         for ((tabIdx, tabLeaves) in leafChunks.withIndex()) {
             val tabTarget = dirTargetSuffixCondition(tab.PATH, targets, tabLeaves, tabIdx == 0, budget)
-            val singleSideParts = mutableListOf<Condition>()
-            if (tabTarget != null) {
-                singleSideParts.add(absTab.and(nonCanonTab).and(tabTarget))
-                singleSideParts.add(relTab.and(tabHasParent).and(tabTarget))
-            }
             val schSelfTarget = dirTargetSuffixCondition(sch.PATH, targets, tabLeaves, tabIdx == 0, budget)
-            if (schSelfTarget != null) singleSideParts.add(blankTab.and(nonCanonSch).and(schSelfTarget))
+            val parts = mutableListOf<Condition>()
+            if (tabTarget != null) parts.add(relTab.and(tabHasParent).and(tabTarget))
+            if (schSelfTarget != null) parts.add(blankTab.and(relSch).and(nonCanonSch).and(schSelfTarget))
             if (leafChunks.size == 1 && tabTarget != null) {
                 val schMatch = if (schSelfTarget != null) blankSch.or(schSelfTarget) else blankSch
-                singleSideParts.add(relTab.and(nonCanonTab.or(nonCanonSch)).and(tabTarget).and(schMatch))
+                parts.add(relTab.and(nonCanonTab.or(nonCanonSch)).and(tabTarget).and(schMatch))
             }
-            singleSideParts.reduceOrNull(Condition::or)?.let { cond ->
-                collectMatches(fetchSiblingTableRows(ctx, reads, tab, sch, tableId, cond, "non-canonical table/schema paths", budget))
+            parts.reduceOrNull(Condition::or)?.let { cond ->
+                processPagedSiblingRows(ctx, reads, tab, sch, tableId, cond, budget, onRow)
             }
             if (leafChunks.size > 1 && tabTarget != null) {
                 for ((schIdx, schLeaves) in leafChunks.withIndex()) {
@@ -426,7 +486,7 @@ internal object FlushInlinedSiblingPathResolver {
                         else -> schTarget
                     } ?: continue
                     val relCond = relTab.and(nonCanonTab.or(nonCanonSch)).and(tabTarget).and(schMatch)
-                    collectMatches(fetchSiblingTableRows(ctx, reads, tab, sch, tableId, relCond, "non-canonical table/schema paths", budget))
+                    processPagedSiblingRows(ctx, reads, tab, sch, tableId, relCond, budget, onRow)
                 }
             }
         }
@@ -533,20 +593,22 @@ internal object FlushInlinedSiblingPathResolver {
             candidates.add(rel)
             candidates.add("./$rel")
         }
-        rejectFirstChunkMatch(
-            ctx, reads, DUCKLAKE_DATA_FILE, DUCKLAKE_DATA_FILE.PATH,
-            DUCKLAKE_DATA_FILE.TABLE_ID.`in`(tableIds)
-                .and(DUCKLAKE_DATA_FILE.PATH_IS_RELATIVE.eq(true).or(DUCKLAKE_DATA_FILE.PATH_IS_RELATIVE.isNull)),
-            candidates, preflightMultiChunk = false, checkNonCanonicalAliases = true,
-            aliasBaseDir = siblingAbsDir, budget = budget,
-        ) { found -> "flushInlinedDataWithSnapshots: output path $found is already registered in ducklake_data_file" }
-        rejectFirstChunkMatch(
-            ctx, reads, DUCKLAKE_DELETE_FILE, DUCKLAKE_DELETE_FILE.PATH,
-            DUCKLAKE_DELETE_FILE.TABLE_ID.`in`(tableIds)
-                .and(DUCKLAKE_DELETE_FILE.PATH_IS_RELATIVE.eq(true).or(DUCKLAKE_DELETE_FILE.PATH_IS_RELATIVE.isNull)),
-            candidates, preflightMultiChunk = false, checkNonCanonicalAliases = true,
-            aliasBaseDir = siblingAbsDir, budget = budget,
-        ) { found -> "flushInlinedDataWithSnapshots: output path $found is already registered in ducklake_delete_file" }
+        for (idChunk in tableIds.chunked(PAGE_SIZE)) {
+            rejectFirstChunkMatch(
+                ctx, reads, DUCKLAKE_DATA_FILE, DUCKLAKE_DATA_FILE.PATH,
+                DUCKLAKE_DATA_FILE.TABLE_ID.`in`(idChunk)
+                    .and(DUCKLAKE_DATA_FILE.PATH_IS_RELATIVE.eq(true).or(DUCKLAKE_DATA_FILE.PATH_IS_RELATIVE.isNull)),
+                candidates, preflightMultiChunk = false, checkNonCanonicalAliases = true,
+                aliasBaseDir = siblingAbsDir, budget = budget,
+            ) { found -> "flushInlinedDataWithSnapshots: output path $found is already registered in ducklake_data_file" }
+            rejectFirstChunkMatch(
+                ctx, reads, DUCKLAKE_DELETE_FILE, DUCKLAKE_DELETE_FILE.PATH,
+                DUCKLAKE_DELETE_FILE.TABLE_ID.`in`(idChunk)
+                    .and(DUCKLAKE_DELETE_FILE.PATH_IS_RELATIVE.eq(true).or(DUCKLAKE_DELETE_FILE.PATH_IS_RELATIVE.isNull)),
+                candidates, preflightMultiChunk = false, checkNonCanonicalAliases = true,
+                aliasBaseDir = siblingAbsDir, budget = budget,
+            ) { found -> "flushInlinedDataWithSnapshots: output path $found is already registered in ducklake_delete_file" }
+        }
     }
 
     internal fun validateBoundedSiblingRow(row: SiblingTablePathRow) {

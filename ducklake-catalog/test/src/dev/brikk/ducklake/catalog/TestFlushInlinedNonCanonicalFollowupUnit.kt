@@ -1,0 +1,86 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package dev.brikk.ducklake.catalog
+
+import dev.brikk.ducklake.catalog.TestFlushInlinedDataValidatorUnit.Companion.database
+import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.junit.jupiter.api.Test
+
+internal class TestFlushInlinedNonCanonicalFollowupUnit {
+    @Test
+    fun unrelatedSameLeafNonCanonicalSiblingDirsDoNotBlockValidFlushWhileRealCollisionRejects() =
+        database { ctx, reads, recording ->
+            ctx.execute("UPDATE ducklake_metadata SET value = '/lake' WHERE key = 'data_path'")
+            ctx.execute("INSERT INTO ducklake_inlined_data_tables VALUES (1, 'ducklake_inlined_data_1_0', 0)")
+            ctx.execute("CREATE TABLE ducklake_inlined_data_1_0 (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT)")
+            ctx.execute("INSERT INTO ducklake_inlined_data_1_0 VALUES (0, 1, 2)")
+
+            // 65 unrelated '/archive-i//t/' (same leaf 't'), 65 unrelated '/lake/main/other-i//t/'
+            // (same ancestors + leaf 't'), and 65 unrelated '/archive-i/sub/..' (trailing '..').
+            ctx.execute(
+                "INSERT INTO ducklake_table " +
+                    "SELECT 100 + i, 1, 0, '/archive-' || i || '//t/', false FROM range(65) t(i)",
+            )
+            ctx.execute(
+                "INSERT INTO ducklake_table " +
+                    "SELECT 200 + i, 1, 0, '/lake/main/other-' || i || '//t/', false FROM range(65) t(i)",
+            )
+            ctx.execute(
+                "INSERT INTO ducklake_table " +
+                    "SELECT 300 + i, 1, 0, '/archive-' || i || '/sub/..', false FROM range(65) t(i)",
+            )
+            // Register a file on one of the unrelated '/archive-0//t/' tables to confirm distinct dirs stay allowed.
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (100, 100, 1, NULL, 1, 'ArchiveOnly.parquet', true)")
+
+            // Real colliding siblings placed AFTER the 65+ unrelated rows in table_id order.
+            ctx.execute("INSERT INTO ducklake_table VALUES (500, 1, 0, '/lake/main//t/', false)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (500, 500, 1, NULL, 1, 'RealAbsData.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_delete_file VALUES (501, 500, 1, NULL, 500, 1, 1, 'RealAbsDel.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_schema VALUES (8, 0, 'other/', true)")
+            ctx.execute("INSERT INTO ducklake_table VALUES (501, 8, 0, '../main/t/', true)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (502, 501, 1, NULL, 1, 'RealRelData.parquet', true)")
+
+            val freshDel = DucklakeDeleteFragment(0L, "fresh-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)
+            val freshData = DucklakeWriteFragment("out.parquet", 100L, 0L, 1L, emptyList())
+
+            // 1. Fresh output and unrelated-dir filename must NOT be blocked, with every query strictly bounded.
+            for (validName in listOf("out.parquet", "ArchiveOnly.parquet")) {
+                recording.reset()
+                assertThat(
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L,
+                        files = listOf(FlushedInlinedFile(DucklakeWriteFragment(validName, 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel)),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    ).inlineTablesToDrain,
+                ).hasSize(1)
+                assertThat(recording.maxRowsReturned).isLessThanOrEqualTo(65)
+            }
+
+            // 2. Real collisions past the 65+ unrelated rows still reject for data and delete files.
+            for ((badFile, expectedMsg) in listOf(
+                FlushedInlinedFile(DucklakeWriteFragment("RealAbsData.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(freshData, 1L, 1L, 0L, DucklakeDeleteFragment(0L, "RealAbsDel.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "ducklake_delete_file",
+                FlushedInlinedFile(DucklakeWriteFragment("RealRelData.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+            )) {
+                assertThatThrownBy {
+                    FlushInlinedDataValidator.validateInTransaction(
+                        ctx, reads, tableId = 1L, files = listOf(badFile),
+                        existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                    )
+                }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining(expectedMsg)
+            }
+        }
+}

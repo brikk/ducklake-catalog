@@ -183,6 +183,59 @@ internal object FlushPathIdentity {
     }
 
     /**
+     * Narrows an absolute directory path column to rows containing every segment of a candidate
+     * directory in [absDirChunk] (with the final segment at the end ignoring trailing `/` or
+     * followed by trailing `.`/`..`), plus root directories when [includeRoots] is true.
+     */
+    fun absDirTargetCondition(
+        pathField: Field<String?>,
+        absDirChunk: Collection<String>,
+        includeRoots: Boolean,
+        budget: FlushPathWorkBudget,
+    ): Condition? {
+        val stripped = DSL.field("TRIM(TRAILING '/' FROM {0})", String::class.java, pathField)
+        val trailingDotOrParent = stripped.like("%/.", '!').or(stripped.like("%/..", '!'))
+        var cond: Condition? = null
+        fun addOr(c: Condition) {
+            cond = cond?.or(c) ?: c
+        }
+        for (dir in absDirChunk) {
+            val (prefix, body) = splitAbsolutePrefix(dir)
+            val segs = body.split('/').filter { it.isNotEmpty() }
+            if (segs.isEmpty()) {
+                if (includeRoots) {
+                    budget.consumeWork(1)
+                    val lower = prefix.lowercase()
+                    when {
+                        lower == "/" || lower == "file:/" || lower == "file:///" ||
+                            lower == "file://localhost" || lower == "file://localhost/" ->
+                            addOr(
+                                pathField.like("/%").and(stripped.eq(""))
+                                    .or(DSL.lower(stripped).eq("file:"))
+                                    .or(DSL.lower(stripped).eq("file://localhost"))
+                                    .or(trailingDotOrParent),
+                            )
+                        lower.startsWith("file://") ->
+                            addOr(DSL.lower(stripped).eq(lower.trimEnd('/')).or(trailingDotOrParent))
+                        prefix.isNotEmpty() ->
+                            addOr(stripped.eq(prefix.trimEnd('/')).or(trailingDotOrParent))
+                    }
+                }
+            } else {
+                budget.consumeWork(segs.size)
+                val last = escapeLike(segs.last(), '!')
+                var dirCond: Condition = stripped.like("%/$last", '!')
+                    .or(pathField.like("%/$last/%", '!').and(trailingDotOrParent))
+                for (i in 0 until segs.size - 1) {
+                    dirCond = dirCond.and(pathField.like("%/${escapeLike(segs[i], '!')}/%", '!'))
+                }
+                addOr(dirCond)
+            }
+        }
+        return cond
+    }
+
+    /**
      * Narrows a directory path column to rows whose final non-empty segment (ignoring trailing `/`)
      * could normalize to one of [targets] (ending in `.` or `..`, matching a candidate root, or
      * matching a case-sensitive candidate leaf segment in [leafChunk]).
