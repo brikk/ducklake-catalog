@@ -629,13 +629,17 @@ internal object FlushInlinedPathValidator {
     }
 
     internal fun stripDirectoryPrefix(path: String, dir: String?): String? {
-        if (dir.isNullOrEmpty()) return null
+        if (dir == null) return null
+        if (dir.isEmpty()) return if (splitAbsolutePrefix(path).first.isEmpty() && path.isNotEmpty()) path else null
         val prefix = if (dir.endsWith("/")) dir else "$dir/"
         return if (path.startsWith(prefix) && path.length > prefix.length) path.substring(prefix.length) else null
     }
 
-    internal fun joinPaths(parent: String, child: String): String =
-        if (parent.endsWith("/")) "$parent$child" else "$parent/$child"
+    internal fun joinPaths(parent: String, child: String): String = when {
+        parent.isEmpty() -> child
+        parent.endsWith("/") -> "$parent$child"
+        else -> "$parent/$child"
+    }
 
     internal fun joinNormalized(parent: String, child: String): String =
         normalizePath(joinPaths(parent, child))

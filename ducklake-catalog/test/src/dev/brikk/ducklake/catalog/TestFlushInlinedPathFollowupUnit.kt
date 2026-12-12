@@ -380,15 +380,25 @@ internal class TestFlushInlinedPathFollowupUnit {
                 ).hasSize(1)
             }
 
-            // 2. Non-absolute 'tmp' data_path: sibling tables sharing tmp/main/t (both relative and non-relative
-            //    table paths) must reject data and delete collisions while preserving distinct table-local outputs.
+            // 2. Non-absolute 'tmp' data_path: sibling tables sharing tmp/main/t (relative, non-relative, and
+            //    current-directory path='.') must reject data/delete collisions while preserving table-local outputs.
             ctx.execute("UPDATE ducklake_metadata SET value = 'tmp' WHERE key = 'data_path'")
             ctx.execute("INSERT INTO ducklake_table VALUES (5, 1, 0, 'tmp/main/t/', false)")
             ctx.execute("INSERT INTO ducklake_data_file VALUES (50, 5, 1, NULL, 1, 'tmp-abs-tab.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_table VALUES (6, 1, 0, '.', false)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (60, 6, 1, NULL, 1, 'tmp/main/t/dot-data.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (61, 6, 1, NULL, 1, 'tmp//main/t/dot-alias.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_delete_file VALUES (62, 6, 1, NULL, 60, 1, 1, 'tmp/main/t/dot-del.parquet', true)")
+            ctx.execute("INSERT INTO ducklake_data_file VALUES (63, 6, 1, NULL, 1, 'tmp/main/other/dot-other.parquet', true)")
+            assertThat(FlushInlinedPathValidator.joinNormalized("", "tmp/main/t/out.parquet"))
+                .isEqualTo("tmp/main/t/out.parquet")
             for ((badFile, expectedTable) in listOf(
                 FlushedInlinedFile(DucklakeWriteFragment("sib-data.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
                 FlushedInlinedFile(freshData, 1L, 1L, 0L, DucklakeDeleteFragment(0L, "sib-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "ducklake_delete_file",
                 FlushedInlinedFile(DucklakeWriteFragment("tmp-abs-tab.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(DucklakeWriteFragment("dot-data.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(DucklakeWriteFragment("dot-alias.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+                FlushedInlinedFile(freshData, 1L, 1L, 0L, DucklakeDeleteFragment(0L, "dot-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "ducklake_delete_file",
             )) {
                 assertThatThrownBy {
                     FlushInlinedDataValidator.validateInTransaction(
@@ -398,7 +408,7 @@ internal class TestFlushInlinedPathFollowupUnit {
                 }.isInstanceOf(DucklakeInvalidOperationException::class.java)
                     .hasMessageContaining(expectedTable)
             }
-            for (validName in listOf("fresh.parquet", "other-local.parquet")) {
+            for (validName in listOf("fresh.parquet", "other-local.parquet", "dot-other.parquet")) {
                 assertThat(
                     FlushInlinedDataValidator.validateInTransaction(
                         ctx, reads, tableId = 1L,

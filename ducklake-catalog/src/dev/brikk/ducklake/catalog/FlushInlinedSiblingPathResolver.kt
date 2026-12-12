@@ -638,10 +638,8 @@ internal object FlushInlinedSiblingPathResolver {
         if (prefix.isNotEmpty() && !prefix.endsWith("/")) return
         val segs = body.split('/').filter { it.isNotEmpty() }
         if (segs.isEmpty()) return
-        val minIdx = if (prefix.isNotEmpty()) 0 else 1
-        if (segs.size - 1 < minIdx) return
-        budget.consumeWork(segs.size - minIdx)
-        for (idx in (segs.size - 1) downTo minIdx) {
+        budget.consumeWork(segs.size)
+        for (idx in (segs.size - 1) downTo 0) {
             val dir = canonicalDir(if (idx == 0) prefix else prefix + segs.subList(0, idx).joinToString("/"))
             val rel = segs.subList(idx, segs.size).joinToString("/")
             val bucket = if (isUnderOrEqualRoot(dir, normDataRoot)) underRootDirs else externalDirs
@@ -668,6 +666,7 @@ internal object FlushInlinedSiblingPathResolver {
     }
 
     private fun dirVariants(dir: String): List<String> = when (dir) {
+        "" -> listOf(".", "./")
         "/", "file:/" -> listOf(dir)
         else -> {
             val trimmed = dir.trimEnd('/')
