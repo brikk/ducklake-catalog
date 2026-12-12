@@ -159,14 +159,13 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
     fun partialRewriteFindsLiveInlineRowsInOlderSchemaEvenWhenLatestInlineTableIsEmpty() {
         val (table, source) = createSource("mixed_partial", listOf(1, 2))
         val sourceRows = scanWithRowIds(table, source.beginSnapshot)
-        val readSnapshot = catalog.currentSnapshotId
-        val output = materializeRewrite(table, source, readSnapshot, partial = true)
         insertInlineRows(table)
         val inlineSnapshot = catalog.currentSnapshotId
         val beforeRows = scanWithRowIds(table, inlineSnapshot)
         val oldVersion = catalog.getInlinedDataInfos(table.tableId, inlineSnapshot).single()
         catalog.addColumn(table.tableId, TableColumnSpec.leaf("added", "int32", true))
         val schemaSnapshot = catalog.currentSnapshotId
+        val output = materializeRewrite(table, source, schemaSnapshot, partial = true)
         val versions = catalog.getInlinedDataInfos(table.tableId, schemaSnapshot).sortedBy { it.schemaVersion }
         assertThat(versions).hasSize(2)
         assertThat(versions.first().schemaVersion).isEqualTo(oldVersion.schemaVersion)
@@ -189,7 +188,7 @@ class TestJdbcDucklakeCatalogMixedStorageStatsInterop {
             )
 
         catalog.rewriteDataFilesPartial(table.tableId, setOf(source.dataFileId),
-            listOf(PartialMergedFile(output, source.beginSnapshot, source.beginSnapshot)), readSnapshot)
+            listOf(PartialMergedFile(output, source.beginSnapshot, source.beginSnapshot)), schemaSnapshot)
 
         val rewritten = catalog.getDataFiles(table.tableId, catalog.currentSnapshotId).single()
         assertThat(rewritten.path).isEqualTo(output.path)

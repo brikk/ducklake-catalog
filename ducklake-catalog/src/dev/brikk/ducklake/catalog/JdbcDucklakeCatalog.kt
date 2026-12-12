@@ -2382,6 +2382,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             return
         }
         executeWriteTransaction("rewrite data files for table $tableId", registersFiles = true) { tx ->
+            val ctx = tx.dsl()
+            val currentSnapshotId = tx.getCurrentSnapshotId()
             assertValidReadSnapshot(tx, readSnapshotId, "rewrite data files for table $tableId")
             assertActiveDataFilesVisibleAtRead(
                 tx,
@@ -2391,10 +2393,17 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                 "rewrite data files for table $tableId",
                 checkPartialMax = true,
             )
+            val rewriteChange = WriteChange.RewriteDelete(tableId, sourceDataFileIds)
+            if (currentSnapshotId > readSnapshotId) {
+                // Rewritten files and stats describe readSnapshotId. Run the conflict matrix across
+                // the caller's read→commit gap on every attempt, not merely from
+                // transactionStartSnapshotId (captured after materialization).
+                runConflictMatrix(ctx, listOf(rewriteChange), readSnapshotId, currentSnapshotId)
+            }
             assertNoNewerDeleteOnRewriteSources(tx, sourceDataFileIds, readSnapshotId)
             val inlined = "ducklake_inlined_delete_$tableId"
-            if (reads.dynamicTableExists(tx.dsl(), inlined)) {
-                RewriteInlinedDeleteGuard.check(tx.dsl(), metadata, inlined, sourceDataFileIds, readSnapshotId)
+            if (reads.dynamicTableExists(ctx, inlined)) {
+                RewriteInlinedDeleteGuard.check(ctx, metadata, inlined, sourceDataFileIds, readSnapshotId)
             }
             val retired = sumActiveSourceStats(tx, tableId, sourceDataFileIds)
 
@@ -2409,8 +2418,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
 
             // Upstream's `rewrite_delete` compaction kind: LogicalConflictCheck verifies the sources
             // are still active at commit (stale-read aborts non-retryably); ConflictMatrix aborts on a
-            // concurrent drop / delete / compaction of the table, exactly as upstream does.
-            tx.recordChange(WriteChange.RewriteDelete(tableId, sourceDataFileIds))
+            // concurrent drop / alter / delete / compaction of the table.
+            tx.recordChange(rewriteChange)
         }
     }
 
@@ -2427,8 +2436,16 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         val file = DUCKLAKE_DATA_FILE.`as`("file")
         executeWriteTransaction("partial-rewrite data files for table $tableId", registersFiles = true) { tx ->
             val ctx = tx.dsl()
+            val currentSnapshotId = tx.getCurrentSnapshotId()
             assertValidReadSnapshot(tx, readSnapshotId, "partial-rewrite data files for table $tableId")
             validatePartialMergedFiles(tableId, mergedFiles, readSnapshotId)
+            val mergeChange = WriteChange.MergeAdjacent(tableId, sourceDataFileIds)
+            if (currentSnapshotId > readSnapshotId) {
+                // Rewritten files and stats describe readSnapshotId. Run the conflict matrix across
+                // the caller's read→commit gap on every attempt, not merely from
+                // transactionStartSnapshotId (captured after materialization).
+                runConflictMatrix(ctx, listOf(mergeChange), readSnapshotId, currentSnapshotId)
+            }
             // Recheck eligibility on every attempt before registering output or deleting history.
             // Applying deletes requires the ordinary, end-snapshotting rewrite instead.
             assertNoNewerDeleteOnRewriteSources(tx, sourceDataFileIds, readSnapshotId)
@@ -2455,7 +2472,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             scheduleAndDeleteRewriteSources(tx, sourceDataFileIds)
             netRewriteStats(tx, tableId, retired)
             // Upstream's `merge_adjacent` compaction kind (see rewriteDataFiles for the conflict surface).
-            tx.recordChange(WriteChange.MergeAdjacent(tableId, sourceDataFileIds))
+            tx.recordChange(mergeChange)
         }
     }
 
