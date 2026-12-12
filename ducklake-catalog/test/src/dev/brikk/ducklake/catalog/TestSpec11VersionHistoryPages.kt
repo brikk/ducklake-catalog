@@ -67,7 +67,8 @@ internal class TestSpec11VersionHistoryPages {
                 f.native("DROP TABLE lake.db")
                 val dDrop = f.reader().use { c -> c.readSession(Supplier { c.currentSnapshotId }) }
 
-                // Authored schema rename (ducklake_schema PK on schema_id: new schema_id, repointed table row).
+                // Authored schema rename chain s1 -> s2 -> s3 (new schema_id per rename, same schema_uuid),
+                // plus drop s3 and recreate same-name s1 with a distinct schema_uuid.
                 f.native("CREATE SCHEMA lake.s1")
                 val s1Create = f.reader().use { c -> c.readSession(Supplier { c.currentSnapshotId }) }
                 f.native("CREATE TABLE lake.s1.st(i INTEGER)")
@@ -79,27 +80,49 @@ internal class TestSpec11VersionHistoryPages {
                         },
                     )
                 }
-                val sRenameSchema = stCreate + 1
+                val s2Rename = stCreate + 1
+                val s3Rename = stCreate + 2
+                val s3Drop = stCreate + 3
                 val s2Id = st.tableId + 100
-                f.metadata(
-                    "INSERT INTO ducklake_snapshot(snapshot_id,snapshot_time,schema_version,next_catalog_id,next_file_id) " +
-                        "SELECT $sRenameSchema,snapshot_time,schema_version+1,${s2Id + 1},next_file_id " +
-                        "FROM ducklake_snapshot WHERE snapshot_id=$stCreate",
-                )
-                f.metadata("UPDATE ducklake_schema SET end_snapshot=$sRenameSchema WHERE schema_id=${s1.schemaId}")
+                val s3Id = st.tableId + 101
+                for ((snap, nextCat) in listOf(s2Rename to s2Id + 1, s3Rename to s3Id + 1, s3Drop to s3Id + 2)) {
+                    f.metadata(
+                        "INSERT INTO ducklake_snapshot(snapshot_id,snapshot_time,schema_version,next_catalog_id,next_file_id) " +
+                            "SELECT $snap,snapshot_time,schema_version+${snap - stCreate},$nextCat,next_file_id " +
+                            "FROM ducklake_snapshot WHERE snapshot_id=$stCreate",
+                    )
+                }
+                f.metadata("UPDATE ducklake_schema SET end_snapshot=$s2Rename WHERE schema_id=${s1.schemaId}")
                 f.metadata(
                     "INSERT INTO ducklake_schema(schema_id,schema_uuid,begin_snapshot,end_snapshot,schema_name,path,path_is_relative,parent_schema_id) " +
-                        "SELECT $s2Id,schema_uuid,$sRenameSchema,NULL,'s2',path,path_is_relative,parent_schema_id " +
+                        "SELECT $s2Id,schema_uuid,$s2Rename,$s3Rename,'s2',path,path_is_relative,parent_schema_id " +
                         "FROM ducklake_schema WHERE schema_id=${s1.schemaId}",
                 )
                 f.metadata(
-                    "UPDATE ducklake_table SET end_snapshot=$sRenameSchema WHERE table_id=${st.tableId} AND end_snapshot IS NULL",
+                    "INSERT INTO ducklake_schema(schema_id,schema_uuid,begin_snapshot,end_snapshot,schema_name,path,path_is_relative,parent_schema_id) " +
+                        "SELECT $s3Id,schema_uuid,$s3Rename,$s3Drop,'s3',path,path_is_relative,parent_schema_id " +
+                        "FROM ducklake_schema WHERE schema_id=${s1.schemaId}",
+                )
+                f.metadata(
+                    "UPDATE ducklake_table SET end_snapshot=$s2Rename WHERE table_id=${st.tableId} AND end_snapshot IS NULL",
                 )
                 f.metadata(
                     "INSERT INTO ducklake_table(table_id,table_uuid,begin_snapshot,end_snapshot,schema_id,table_name,path,path_is_relative) " +
-                        "SELECT table_id,table_uuid,$sRenameSchema,NULL,$s2Id,table_name,path,path_is_relative " +
+                        "SELECT table_id,table_uuid,$s2Rename,$s3Rename,$s2Id,table_name,path,path_is_relative " +
                         "FROM ducklake_table WHERE table_id=${st.tableId} AND begin_snapshot=$stCreate",
                 )
+                f.metadata(
+                    "INSERT INTO ducklake_table(table_id,table_uuid,begin_snapshot,end_snapshot,schema_id,table_name,path,path_is_relative) " +
+                        "SELECT table_id,table_uuid,$s3Rename,$s3Drop,$s3Id,table_name,path,path_is_relative " +
+                        "FROM ducklake_table WHERE table_id=${st.tableId} AND begin_snapshot=$stCreate",
+                )
+                // Recreate same-name "s1" with a fresh UUID (native CREATE SCHEMA allocates a new UUID).
+                f.native("CREATE SCHEMA lake.s1")
+                val recreatedSnap = f.reader().use { c -> c.readSession(Supplier { c.currentSnapshotId }) }
+                val recreatedS1 = f.reader().use { c ->
+                    c.readSession(Supplier { c.getSchema("s1", recreatedSnap)!! })
+                }
+                assertThat(recreatedS1.schemaUuid).isNotEqualTo(s1.schemaUuid)
 
                 f.reader().use { c ->
                     c.readSession(
@@ -143,28 +166,154 @@ internal class TestSpec11VersionHistoryPages {
                             )
                             assertThat(stVersions.map { Triple(it.schemaId, it.beginSnapshot, it.endSnapshot) })
                                 .containsExactly(
-                                    Triple(s1.schemaId, stCreate, sRenameSchema),
-                                    Triple(s2Id, sRenameSchema, null),
+                                    Triple(s1.schemaId, stCreate, s2Rename),
+                                    Triple(s2Id, s2Rename, s3Rename),
+                                    Triple(s3Id, s3Rename, s3Drop),
                                 )
-                            val s1Versions = drain<Long, DucklakeSchema>(
-                                { planning.listSchemaVersionsPage(s1.schemaId, 0, head, it, 1) },
+
+                            // Logical schema UUID resolution: any version ID (s1, s2, or s3) drains s1 -> s2 -> s3
+                            // with stored IDs at limit=1, and excludes the dropped/recreated same-name schema.
+                            val expectedSchemas = listOf(
+                                listOf(s1.schemaId, "s1", s1Create, s2Rename),
+                                listOf(s2Id, "s2", s2Rename, s3Rename),
+                                listOf(s3Id, "s3", s3Rename, s3Drop),
+                            )
+                            for (queryId in listOf(s1.schemaId, s2Id, s3Id)) {
+                                val viaPlanning = drain<Long, DucklakeSchema>(
+                                    { planning.listSchemaVersionsPage(queryId, 0, head, it, 1) },
+                                    { it.beginSnapshot },
+                                )
+                                val viaCatalog = drain<Long, DucklakeSchema>(
+                                    { c.listSchemaVersionsPage(queryId, 0, head, it, 1) },
+                                    { it.beginSnapshot },
+                                )
+                                assertThat(viaCatalog).containsExactlyElementsOf(viaPlanning)
+                                assertThat(
+                                    viaPlanning.map { listOf(it.schemaId, it.schemaName, it.beginSnapshot, it.endSnapshot) },
+                                ).containsExactlyElementsOf(expectedSchemas)
+                                assertThat(viaPlanning.map { it.schemaUuid }).containsOnly(s1.schemaUuid)
+                            }
+                            assertThat(planning.listSchemaVersionsPage(s3Id, s1Create, s1Create, null, 1).map { it.schemaName })
+                                .containsExactly("s1")
+                            assertThat(planning.listSchemaVersionsPage(s1.schemaId, s3Drop, head, null, 1)).isEmpty()
+
+                            val recreatedVersions = drain<Long, DucklakeSchema>(
+                                { planning.listSchemaVersionsPage(recreatedS1.schemaId, 0, head, it, 1) },
                                 { it.beginSnapshot },
                             )
-                            val s2Versions = drain<Long, DucklakeSchema>(
-                                { c.listSchemaVersionsPage(s2Id, 0, head, it, 1) },
-                                { it.beginSnapshot },
-                            )
-                            assertThat(s1Versions.map { Triple(it.schemaName, it.beginSnapshot, it.endSnapshot) })
-                                .containsExactly(Triple("s1", s1Create, sRenameSchema))
-                            assertThat(s2Versions.map { Triple(it.schemaName, it.beginSnapshot, it.endSnapshot) })
-                                .containsExactly(Triple("s2", sRenameSchema, null))
-                            assertThat(planning.listSchemaVersionsPage(s1.schemaId, sRenameSchema, head, null, 1))
-                                .isEmpty()
-                            assertThat(planning.listSchemaVersionsPage(s2Id, 0, stCreate, null, 1)).isEmpty()
+                            assertThat(recreatedVersions.map { Triple(it.schemaId, it.schemaName, it.beginSnapshot) })
+                                .containsExactly(Triple(recreatedS1.schemaId, "s1", recreatedSnap))
                         },
                     )
                 }
             }
+        }
+
+        @Test
+        fun expiredSnapshotGapBelowOwnedHeadIsReadableAndZeroWidthLifetimesNeverOverlap() {
+            fixture().use { f ->
+                // Advance to exact snapshots 10, 11, 12 so we expire snapshot 11 and query [10, 11] with head 12.
+                for (i in 1..9) f.native("CREATE SCHEMA lake.pad_$i")
+                f.native("CREATE TABLE lake.gap_a(i INTEGER)")
+                f.native("ALTER TABLE lake.gap_a RENAME TO gap_b")
+                f.native("ALTER TABLE lake.gap_b RENAME TO gap_c")
+                val (head, table) = f.reader().use { c ->
+                    c.readSession(
+                        Supplier {
+                            val h = c.currentSnapshotId
+                            h to c.getTable("main", "gap_c", h)!!
+                        },
+                    )
+                }
+                assertThat(head).isEqualTo(12L)
+
+                // Expire snapshot 11, leaving retained metadata across [10, 11] with owned session head 12.
+                expireSnapshot(f, 11L)
+
+                // Inject zero-width (begin = end) phantom rows at snapshot 11 into table, schema, and column
+                // after expiry so they are physically present when the overlap queries run.
+                f.metadata(
+                    "INSERT INTO ducklake_table(table_id,table_uuid,begin_snapshot,end_snapshot,schema_id,table_name,path,path_is_relative) " +
+                        "SELECT table_id,table_uuid,11,11,schema_id,'phantom_t',path,path_is_relative " +
+                        "FROM ducklake_table WHERE table_id=${table.tableId} AND begin_snapshot=10",
+                )
+                f.metadata(
+                    "INSERT INTO ducklake_schema(schema_id,schema_uuid,begin_snapshot,end_snapshot,schema_name,path,path_is_relative,parent_schema_id) " +
+                        "SELECT ${table.schemaId + 500},schema_uuid,11,11,'phantom_s',path,path_is_relative,parent_schema_id " +
+                        "FROM ducklake_schema WHERE schema_id=${table.schemaId}",
+                )
+                f.metadata(
+                    "INSERT INTO ducklake_column(column_id,begin_snapshot,end_snapshot,table_id,column_order,column_name,column_type,initial_default,default_value,nulls_allowed,parent_column,default_value_type) " +
+                        "SELECT column_id + 500,11,11,table_id,column_order + 500,'phantom_c',column_type,initial_default,default_value,nulls_allowed,parent_column,default_value_type " +
+                        "FROM ducklake_column WHERE table_id=${table.tableId}",
+                )
+
+                f.reader().use { c ->
+                    c.readSession(
+                        Supplier {
+                            assertThat(c.currentSnapshotId).isEqualTo(12L)
+                            assertThat(c.getSnapshot(11L)).isNull()
+                            val planning = c.readPlanningMetadata()
+
+                            // Both entry points accept [10, 11] (expired upper bound <= owned head 12) and exclude begin=end rows.
+                            val tablesPlanning = drain<Long, DucklakeTable>(
+                                { planning.listTableVersionsPage(table.tableId, 10L, 11L, it, 1) },
+                                { it.beginSnapshot },
+                            )
+                            val tablesCatalog = drain<Long, DucklakeTable>(
+                                { c.listTableVersionsPage(table.tableId, 10L, 11L, it, 1) },
+                                { it.beginSnapshot },
+                            )
+                            assertThat(tablesCatalog).containsExactlyElementsOf(tablesPlanning)
+                            assertThat(tablesPlanning.map { Triple(it.tableName, it.beginSnapshot, it.endSnapshot) })
+                                .containsExactly(
+                                    Triple("gap_a", 10L, 11L),
+                                    Triple("gap_b", 11L, 12L),
+                                )
+
+                            val schemasPlanning = drain<Long, DucklakeSchema>(
+                                { planning.listSchemaVersionsPage(table.schemaId, 10L, 11L, it, 1) },
+                                { it.beginSnapshot },
+                            )
+                            val schemasCatalog = drain<Long, DucklakeSchema>(
+                                { c.listSchemaVersionsPage(table.schemaId, 10L, 11L, it, 1) },
+                                { it.beginSnapshot },
+                            )
+                            assertThat(schemasCatalog).containsExactlyElementsOf(schemasPlanning)
+                            assertThat(schemasPlanning.map { it.schemaName }).containsExactly("main")
+
+                            val colsPlanning = drain<DucklakeColumnVersionCursor, DucklakeColumn>(
+                                { planning.listColumnVersionsPage(table.tableId, 10L, 11L, it, 1) },
+                                { DucklakeColumnVersionCursor(it.beginSnapshot, it.columnId) },
+                            )
+                            val colsCatalog = drain<DucklakeColumnVersionCursor, DucklakeColumn>(
+                                { c.listColumnVersionsPage(table.tableId, 10L, 11L, it, 1) },
+                                { DucklakeColumnVersionCursor(it.beginSnapshot, it.columnId) },
+                            )
+                            assertThat(colsCatalog).containsExactlyElementsOf(colsPlanning)
+                            assertThat(colsPlanning.map { it.columnName }).containsExactly("i")
+
+                            // Beyond owned session head (13 > 12) still rejects on BOTH entry points.
+                            assertThatThrownBy { planning.listTableVersionsPage(table.tableId, 10L, 13L, null, 1) }
+                                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            assertThatThrownBy { c.listTableVersionsPage(table.tableId, 10L, 13L, null, 1) }
+                                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            assertThatThrownBy { planning.listSchemaVersionsPage(table.schemaId, 10L, 13L, null, 1) }
+                                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            assertThatThrownBy { c.listSchemaVersionsPage(table.schemaId, 10L, 13L, null, 1) }
+                                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            assertThatThrownBy { planning.listColumnVersionsPage(table.tableId, 10L, 13L, null, 1) }
+                                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                            assertThatThrownBy { c.listColumnVersionsPage(table.tableId, 10L, 13L, null, 1) }
+                                .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                        },
+                    )
+                }
+            }
+        }
+
+        fun expireSnapshot(f: ReadAcceptanceFixture, snapshotId: Long) {
+            f.metadata("DELETE FROM ducklake_snapshot WHERE snapshot_id=$snapshotId")
         }
 
         @Test
@@ -266,6 +415,10 @@ internal class TestSpec11VersionHistoryPages {
     }
 
     interface NativeContract : Contract {
+        override fun expireSnapshot(f: ReadAcceptanceFixture, snapshotId: Long) {
+            f.native("CALL ducklake_expire_snapshots('lake', versions => [$snapshotId])")
+        }
+
         @Test
         fun nestedStructAddDropAndTypeEvolutionKeepParentUnchangedAcrossLimitOnePages() {
             fixture().use { f ->
@@ -365,6 +518,12 @@ internal class TestSpec11VersionHistoryPages {
                     "SELECT table_id,table_uuid,begin_snapshot,end_snapshot,schema_id,'t_dup',path,path_is_relative " +
                     "FROM ducklake_table WHERE table_id=${table.tableId}",
             )
+            // Duplicate (schema_uuid, begin_snapshot) row on ducklake_schema (distinct schema_id PK).
+            f.metadata(
+                "INSERT INTO ducklake_schema(schema_id,schema_uuid,begin_snapshot,end_snapshot,schema_name,path,path_is_relative,parent_schema_id) " +
+                    "SELECT ${table.schemaId + 700},schema_uuid,begin_snapshot,end_snapshot,'s_dup',path,path_is_relative,parent_schema_id " +
+                    "FROM ducklake_schema WHERE schema_id=${table.schemaId}",
+            )
             // Duplicate (table_id, begin_snapshot, column_id) row on ducklake_column.
             f.metadata(
                 "INSERT INTO ducklake_column(column_id,begin_snapshot,end_snapshot,table_id,column_order,column_name,column_type,initial_default,default_value,nulls_allowed,parent_column,default_value_type) " +
@@ -376,6 +535,9 @@ internal class TestSpec11VersionHistoryPages {
                     Supplier {
                         val planning = c.readPlanningMetadata()
                         assertThatThrownBy { planning.listTableVersionsPage(table.tableId, 0, head, null, 1) }
+                            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                            .hasMessageContaining("Duplicate")
+                        assertThatThrownBy { planning.listSchemaVersionsPage(table.schemaId, 0, head, null, 1) }
                             .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
                             .hasMessageContaining("Duplicate")
                         assertThatThrownBy { planning.listColumnVersionsPage(table.tableId, 0, head, null, 1) }

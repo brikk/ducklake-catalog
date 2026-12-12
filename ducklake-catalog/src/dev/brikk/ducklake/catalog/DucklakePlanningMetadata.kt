@@ -53,8 +53,10 @@ interface DucklakePlanningMetadata {
     ): List<DucklakeInlinedDataInfo>
 
     /**
-     * Table versions for [tableId] whose `[beginSnapshot, endSnapshot)` lifetime overlaps inclusive
-     * `[fromSnapshot, toSnapshot]`, ordered ascending by `beginSnapshot`.
+     * Table versions for [tableId] whose non-empty `[beginSnapshot, endSnapshot)` lifetime overlaps
+     * inclusive `[fromSnapshot, toSnapshot]`, ordered ascending by `beginSnapshot`.
+     * [toSnapshot] must not exceed the owned session's head snapshot, and may refer to an expired
+     * snapshot gap below head.
      */
     fun listTableVersionsPage(
         tableId: Long,
@@ -65,8 +67,12 @@ interface DucklakePlanningMetadata {
     ): List<DucklakeTable> = throw UnsupportedOperationException("listTableVersionsPage is not implemented")
 
     /**
-     * Schema versions for [schemaId] whose `[beginSnapshot, endSnapshot)` lifetime overlaps
-     * inclusive `[fromSnapshot, toSnapshot]`, ordered ascending by `beginSnapshot`.
+     * Schema versions for the logical schema identified by any version [schemaId] (resolved via its
+     * stable `schemaUuid`, returning each version's stored `schemaId`) whose non-empty
+     * `[beginSnapshot, endSnapshot)` lifetime overlaps inclusive `[fromSnapshot, toSnapshot]`,
+     * ordered ascending by `beginSnapshot`.
+     * [toSnapshot] must not exceed the owned session's head snapshot, and may refer to an expired
+     * snapshot gap below head.
      */
     fun listSchemaVersionsPage(
         schemaId: Long,
@@ -78,8 +84,10 @@ interface DucklakePlanningMetadata {
 
     /**
      * Column versions for [tableId] (including nested child rows, preserving `parentColumn` and
-     * stored `columnType`) whose `[beginSnapshot, endSnapshot)` lifetime overlaps inclusive
-     * `[fromSnapshot, toSnapshot]`, ordered ascending by `(beginSnapshot, columnId)`.
+     * stored `columnType`) whose non-empty `[beginSnapshot, endSnapshot)` lifetime overlaps
+     * inclusive `[fromSnapshot, toSnapshot]`, ordered ascending by `(beginSnapshot, columnId)`.
+     * [toSnapshot] must not exceed the owned session's head snapshot, and may refer to an expired
+     * snapshot gap below head.
      */
     fun listColumnVersionsPage(
         tableId: Long,

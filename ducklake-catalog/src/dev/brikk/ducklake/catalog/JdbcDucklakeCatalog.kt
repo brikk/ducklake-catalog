@@ -446,6 +446,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     /**
      * SQL-paged table versions for [tableId] overlapping inclusive `[fromSnapshot, toSnapshot]`,
      * ascending by `beginSnapshot`; admits legacy 1.0/0.4 and opt-in final-1.1 formats.
+     * Final-1.1 requires `toSnapshot <= head` of the owned `readSession` (expired gaps allowed).
      */
     fun listTableVersionsPage(
         tableId: Long,
@@ -456,14 +457,17 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     ): List<DucklakeTable> {
         JdbcDucklakeVersionHistoryQueries.requireRangeAndLimit(tableId, fromSnapshot, toSnapshot, limit)
         JdbcDucklakeVersionHistoryQueries.requireBeginCursor(afterBeginSnapshot)
-        val ctx = requireVersionHistoryPage(tableId, toSnapshot, limit)
+        val ctx = requireVersionHistoryPage(toSnapshot)
         return JdbcDucklakeVersionHistoryQueries(ctx)
             .tableVersionsPage(tableId, fromSnapshot, toSnapshot, afterBeginSnapshot, limit)
     }
 
     /**
-     * SQL-paged schema versions for [schemaId] overlapping inclusive `[fromSnapshot, toSnapshot]`,
-     * ascending by `beginSnapshot`; admits legacy 1.0/0.4 and opt-in final-1.1 formats.
+     * SQL-paged schema versions for the logical schema identified by any version [schemaId]
+     * (resolved via its stable `schemaUuid`, returning each version's stored `schemaId`)
+     * overlapping inclusive `[fromSnapshot, toSnapshot]`, ascending by `beginSnapshot`; admits
+     * legacy 1.0/0.4 and opt-in final-1.1 formats.
+     * Final-1.1 requires `toSnapshot <= head` of the owned `readSession` (expired gaps allowed).
      */
     fun listSchemaVersionsPage(
         schemaId: Long,
@@ -474,7 +478,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     ): List<DucklakeSchema> {
         JdbcDucklakeVersionHistoryQueries.requireRangeAndLimit(schemaId, fromSnapshot, toSnapshot, limit)
         JdbcDucklakeVersionHistoryQueries.requireBeginCursor(afterBeginSnapshot)
-        val ctx = requireVersionHistoryPage(schemaId, toSnapshot, limit)
+        val ctx = requireVersionHistoryPage(toSnapshot)
         return JdbcDucklakeVersionHistoryQueries(ctx)
             .schemaVersionsPage(schemaId, fromSnapshot, toSnapshot, afterBeginSnapshot, limit)
     }
@@ -483,6 +487,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
      * SQL-paged column versions for [tableId] (including nested child rows) overlapping inclusive
      * `[fromSnapshot, toSnapshot]`, ascending by `(beginSnapshot, columnId)`; admits legacy
      * 1.0/0.4 and opt-in final-1.1 formats.
+     * Final-1.1 requires `toSnapshot <= head` of the owned `readSession` (expired gaps allowed).
      */
     fun listColumnVersionsPage(
         tableId: Long,
@@ -493,15 +498,21 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     ): List<DucklakeColumn> {
         JdbcDucklakeVersionHistoryQueries.requireRangeAndLimit(tableId, fromSnapshot, toSnapshot, limit)
         JdbcDucklakeVersionHistoryQueries.requireColumnCursor(after)
-        val ctx = requireVersionHistoryPage(tableId, toSnapshot, limit)
+        val ctx = requireVersionHistoryPage(toSnapshot)
         return JdbcDucklakeVersionHistoryQueries(ctx)
             .columnVersionsPage(tableId, fromSnapshot, toSnapshot, after, limit)
     }
 
-    private fun requireVersionHistoryPage(scopeId: Long, toSnapshot: Long, limit: Int): DSLContext {
-        currentSnapshotId // Admission and initialization in the executing read view.
+    private fun requireVersionHistoryPage(toSnapshot: Long): DSLContext {
+        val head = currentSnapshotId // Admission, initialization and session head in the executing read view.
         val ctx = dsl
-        if (reads.readsSpec11Catalog(ctx)) reads.requireReadPage(scopeId, toSnapshot, limit)
+        if (reads.readsSpec11Catalog(ctx)) {
+            reads.requirePlanningLayout(ctx)
+            if (head < 0) throw DucklakeCatalogCorruptionException("Negative snapshot head identity")
+            if (toSnapshot > head) {
+                invalidRichMetadata("Version-history upper bound exceeds the owned session head snapshot")
+            }
+        }
         return ctx
     }
 

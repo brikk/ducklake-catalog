@@ -21,6 +21,7 @@ import org.jooq.DSLContext
 import org.jooq.Field
 import org.jooq.Record
 import org.jooq.impl.DSL
+import java.util.UUID
 
 /**
  * SQL-bounded keyset pages for table, schema and column version history overlapping an inclusive
@@ -79,6 +80,7 @@ internal class JdbcDucklakeVersionHistoryQueries(private val ctx: DSLContext) {
         afterBeginSnapshot: Long?,
         limit: Int,
     ): List<DucklakeSchema> {
+        val schemaUuid = resolveSchemaUuid(schemaId) ?: return emptyList()
         val s = DUCKLAKE_SCHEMA.`as`("sv")
         val selected = listOf<Field<*>>(
             s.SCHEMA_ID,
@@ -93,7 +95,7 @@ internal class JdbcDucklakeVersionHistoryQueries(private val ctx: DSLContext) {
         val seek = afterBeginSnapshot?.let { s.BEGIN_SNAPSHOT.gt(it) } ?: DSL.trueCondition()
         val rows = ctx.select(boundedFields(selected, textMaximum))
             .from(s)
-            .where(s.SCHEMA_ID.eq(schemaId))
+            .where(s.SCHEMA_UUID.eq(schemaUuid))
             .and(overlapping(s.BEGIN_SNAPSHOT, s.END_SNAPSHOT, fromSnapshot, toSnapshot))
             .and(seek)
             .orderBy(s.BEGIN_SNAPSHOT)
@@ -111,6 +113,19 @@ internal class JdbcDucklakeVersionHistoryQueries(private val ctx: DSLContext) {
                 r.get(s.PATH_IS_RELATIVE),
             )
         }
+    }
+
+    private fun resolveSchemaUuid(schemaId: Long): UUID? {
+        val s = DUCKLAKE_SCHEMA.`as`("su")
+        val uuids = ctx.selectDistinct(s.SCHEMA_UUID)
+            .from(s)
+            .where(s.SCHEMA_ID.eq(schemaId))
+            .limit(2)
+            .fetch(s.SCHEMA_UUID)
+        if (uuids.isEmpty()) return null
+        if (uuids.any { it == null }) corrupt("NULL required schema_uuid")
+        if (uuids.size > 1) corrupt("Ambiguous schema_uuid for schema_id $schemaId")
+        return uuids.single()
     }
 
     fun columnVersionsPage(
@@ -198,7 +213,7 @@ internal class JdbcDucklakeVersionHistoryQueries(private val ctx: DSLContext) {
 
     private fun optionalEnd(row: Record, field: Field<Long>, begin: Long): Long? {
         val end = optionalId(row, field) ?: return null
-        if (end < begin) corrupt("Version end_snapshot precedes begin_snapshot")
+        if (end <= begin) corrupt("Version end_snapshot does not follow begin_snapshot")
         return end
     }
 

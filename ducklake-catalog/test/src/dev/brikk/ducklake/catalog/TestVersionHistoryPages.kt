@@ -105,6 +105,20 @@ internal class TestVersionHistoryPages {
                         .containsExactly("d_b")
                     assertThat(c.listTableVersionsPage(dropTableId, dDrop, dDrop, null, 10)).isEmpty()
                     assertThat(c.listTableVersionsPage(999_999L, 0, dDrop, null, 10)).isEmpty()
+
+                    // Expire middle rename snapshot sRename1 while dDrop remains head:
+                    // retained history across the expired gap [sCreate, sRename1] still pages cleanly.
+                    c.expireSnapshots(setOf(sRename1))
+                    assertThat(c.getSnapshot(sRename1)).isNull()
+                    val acrossGap = c.readSession(
+                        Supplier {
+                            drain<Long, DucklakeTable>(
+                                { c.listTableVersionsPage(tableId, sCreate, sRename1, it, 1) },
+                                { it.beginSnapshot },
+                            )
+                        },
+                    )
+                    assertThat(acrossGap.map { it.tableName }).containsExactly("a", "b")
                 }
             }
         }
@@ -116,7 +130,8 @@ internal class TestVersionHistoryPages {
                 f.reader().use { c ->
                     c.createSchema("s1")
                     val s1Create = c.currentSnapshotId
-                    val schemaId1 = c.getSchema("s1", s1Create)!!.schemaId
+                    val schema1 = c.getSchema("s1", s1Create)!!
+                    val schemaId1 = schema1.schemaId
 
                     c.createTable("s1", "t", listOf(TableColumnSpec.leaf("id", "int32", false)), null, null)
                     val tCreate = c.currentSnapshotId
@@ -130,47 +145,70 @@ internal class TestVersionHistoryPages {
                     val s3Rename = c.currentSnapshotId
                     val schemaId3 = c.getSchema("s3", s3Rename)!!.schemaId
 
+                    // Drop s3 and recreate a brand-new schema with the same name "s1" (new schema_uuid).
+                    c.dropTable("s3", "t")
+                    c.dropSchema("s3")
+                    val s3Drop = c.currentSnapshotId
+                    c.createSchema("s1")
+                    val recreatedSnap = c.currentSnapshotId
+                    val recreatedSchema = c.getSchema("s1", recreatedSnap)!!
+                    assertThat(recreatedSchema.schemaUuid).isNotEqualTo(schema1.schemaUuid)
+
                     c.readSession(
                         Supplier {
                             val tableVersions = drain<Long, DucklakeTable>(
-                                { c.listTableVersionsPage(tableId, 0, s3Rename, it, 1) },
+                                { c.listTableVersionsPage(tableId, 0, recreatedSnap, it, 1) },
                                 { it.beginSnapshot },
                             )
                             assertThat(tableVersions.map { Triple(it.schemaId, it.beginSnapshot, it.endSnapshot) })
                                 .containsExactly(
                                     Triple(schemaId1, tCreate, s2Rename),
                                     Triple(schemaId2, s2Rename, s3Rename),
-                                    Triple(schemaId3, s3Rename, null),
+                                    Triple(schemaId3, s3Rename, s3Drop - 1),
                                 )
 
-                            val s1Versions = drain<Long, DucklakeSchema>(
-                                { c.listSchemaVersionsPage(schemaId1, 0, s3Rename, it, 1) },
-                                { it.beginSnapshot },
+                            // Querying by ANY version schemaId (s1, s2, or s3) resolves the logical
+                            // schema_uuid and pages all versions s1 -> s2 -> s3 with their stored IDs,
+                            // keeping the dropped/recreated same-name schema (new UUID) separate.
+                            val expectedLogical = listOf(
+                                listOf(schemaId1, "s1", s1Create, s2Rename),
+                                listOf(schemaId2, "s2", s2Rename, s3Rename),
+                                listOf(schemaId3, "s3", s3Rename, s3Drop),
                             )
-                            assertThat(s1Versions.map { Triple(it.schemaName, it.beginSnapshot, it.endSnapshot) })
-                                .containsExactly(Triple("s1", s1Create, s2Rename))
-                            assertThat(c.listSchemaVersionsPage(schemaId1, s2Rename, s3Rename, null, 1)).isEmpty()
+                            for (queryId in listOf(schemaId1, schemaId2, schemaId3)) {
+                                val versions = drain<Long, DucklakeSchema>(
+                                    { c.listSchemaVersionsPage(queryId, 0, recreatedSnap, it, 1) },
+                                    { it.beginSnapshot },
+                                )
+                                assertThat(
+                                    versions.map { listOf(it.schemaId, it.schemaName, it.beginSnapshot, it.endSnapshot) },
+                                ).containsExactlyElementsOf(expectedLogical)
+                                assertThat(versions.map { it.schemaUuid }).containsOnly(schema1.schemaUuid)
+                            }
+
+                            // Interval boundaries work across the logical UUID regardless of which version ID is passed.
+                            assertThat(c.listSchemaVersionsPage(schemaId3, s1Create, s1Create, null, 1).map { it.schemaName })
+                                .containsExactly("s1")
+                            assertThat(c.listSchemaVersionsPage(schemaId1, s2Rename, s2Rename, null, 1).map { it.schemaName })
+                                .containsExactly("s2")
                             assertThat(
-                                c.listSchemaVersionsPage(schemaId1, tCreate, s2Rename, null, 1)
-                                    .map { it.schemaName },
-                            ).containsExactly("s1")
+                                drain<Long, DucklakeSchema>(
+                                    { c.listSchemaVersionsPage(schemaId1, s2Rename, s3Rename, it, 1) },
+                                    { it.beginSnapshot },
+                                ).map { it.schemaName },
+                            ).containsExactly("s2", "s3")
+                            assertThat(c.listSchemaVersionsPage(schemaId1, s3Drop, recreatedSnap, null, 1)).isEmpty()
+                            assertThat(c.listSchemaVersionsPage(schemaId1, s3Rename, s3Drop, null, 1).map { it.schemaName })
+                                .containsExactly("s3")
 
-                            val s2Versions = drain<Long, DucklakeSchema>(
-                                { c.listSchemaVersionsPage(schemaId2, 0, s3Rename, it, 1) },
+                            // Recreated same-name schema has a distinct UUID and stays isolated.
+                            val recreatedVersions = drain<Long, DucklakeSchema>(
+                                { c.listSchemaVersionsPage(recreatedSchema.schemaId, 0, recreatedSnap, it, 1) },
                                 { it.beginSnapshot },
                             )
-                            assertThat(s2Versions.map { Triple(it.schemaName, it.beginSnapshot, it.endSnapshot) })
-                                .containsExactly(Triple("s2", s2Rename, s3Rename))
-                            assertThat(c.listSchemaVersionsPage(schemaId2, s3Rename, s3Rename, null, 1)).isEmpty()
-
-                            val s3Versions = drain<Long, DucklakeSchema>(
-                                { c.listSchemaVersionsPage(schemaId3, 0, s3Rename, it, 1) },
-                                { it.beginSnapshot },
-                            )
-                            assertThat(s3Versions.map { Triple(it.schemaName, it.beginSnapshot, it.endSnapshot) })
-                                .containsExactly(Triple("s3", s3Rename, null))
-                            assertThat(c.listSchemaVersionsPage(schemaId3, 0, s3Rename - 1, null, 1)).isEmpty()
-                            assertThat(c.listSchemaVersionsPage(999_999L, 0, s3Rename, null, 1)).isEmpty()
+                            assertThat(recreatedVersions.map { Triple(it.schemaId, it.schemaName, it.beginSnapshot) })
+                                .containsExactly(Triple(recreatedSchema.schemaId, "s1", recreatedSnap))
+                            assertThat(c.listSchemaVersionsPage(999_999L, 0, recreatedSnap, null, 1)).isEmpty()
                         },
                     )
                 }
@@ -336,17 +374,43 @@ internal class TestVersionHistoryPages {
                         c.listColumnVersionsPage(table.tableId, 0, snap, DucklakeColumnVersionCursor(0, -1), 1)
                     }.isInstanceOf(IllegalArgumentException::class.java)
 
+                    // Zero-width lifetimes (begin_snapshot = end_snapshot) are visible nowhere and never overlap.
+                    val phantomSnap = snap
+                    f.metadata(
+                        "INSERT INTO ducklake_table(table_id,table_uuid,begin_snapshot,end_snapshot,schema_id,table_name,path,path_is_relative) " +
+                            "SELECT table_id,table_uuid,$phantomSnap,$phantomSnap,schema_id,'phantom_t',path,path_is_relative " +
+                            "FROM ducklake_table WHERE table_id=${table.tableId}",
+                    )
+                    f.metadata(
+                        "INSERT INTO ducklake_schema(schema_id,schema_uuid,begin_snapshot,end_snapshot,schema_name,path,path_is_relative) " +
+                            "SELECT ${table.schemaId + 500},schema_uuid,$phantomSnap,$phantomSnap,'phantom_s',path,path_is_relative " +
+                            "FROM ducklake_schema WHERE schema_id=${table.schemaId}",
+                    )
+                    f.metadata(
+                        "INSERT INTO ducklake_column(column_id,begin_snapshot,end_snapshot,table_id,column_order,column_name,column_type,initial_default,default_value,nulls_allowed,parent_column,default_value_type) " +
+                            "SELECT column_id + 500,$phantomSnap,$phantomSnap,table_id,column_order + 500,'phantom_c',column_type,initial_default,default_value,nulls_allowed,parent_column,default_value_type " +
+                            "FROM ducklake_column WHERE table_id=${table.tableId}",
+                    )
+                    assertThat(c.listTableVersionsPage(table.tableId, 0, snap, null, 10).map { it.tableName })
+                        .containsExactly("t")
+                    assertThat(c.listSchemaVersionsPage(table.schemaId, 0, snap, null, 10).map { it.schemaName })
+                        .containsExactly("main")
+                    assertThat(c.listColumnVersionsPage(table.tableId, 0, snap, null, 10).map { it.columnName })
+                        .containsExactly("i")
+
                     // Corrupt lifetime (end_snapshot < begin_snapshot) must fail loudly.
                     f.metadata(
-                        "UPDATE ducklake_table SET end_snapshot=${snap - 1} WHERE table_id=${table.tableId}",
+                        "UPDATE ducklake_table SET end_snapshot=${snap - 1} WHERE table_id=${table.tableId} AND table_name='t'",
                     )
                     assertThatThrownBy { c.listTableVersionsPage(table.tableId, 0, snap, null, 1) }
                         .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
-                    f.metadata("UPDATE ducklake_table SET end_snapshot=NULL WHERE table_id=${table.tableId}")
+                    f.metadata(
+                        "UPDATE ducklake_table SET end_snapshot=NULL WHERE table_id=${table.tableId} AND table_name='t'",
+                    )
 
                     // Oversized text must fail instead of truncating.
                     f.metadata(
-                        "UPDATE ducklake_table SET table_name='${"x".repeat(16385)}' WHERE table_id=${table.tableId}",
+                        "UPDATE ducklake_table SET table_name='${"x".repeat(16385)}' WHERE table_id=${table.tableId} AND table_name='t'",
                     )
                     assertThatThrownBy { c.listTableVersionsPage(table.tableId, 0, snap, null, 1) }
                         .isInstanceOf(DucklakeInvalidOperationException::class.java)
