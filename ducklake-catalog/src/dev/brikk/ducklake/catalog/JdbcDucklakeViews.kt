@@ -233,9 +233,7 @@ internal class JdbcDucklakeViewChanges(
         val schemaId = tx.resolveSchemaId(schemaName)
         val view = resolveActiveViewRow(schemaId, viewName)
         verifyPrecondition(schemaName, viewName, view, precondition)
-        if (tagValue != null) {
-            requireMySqlTagColumnsRepresentable(mapOf(tagKey to tagValue))
-        }
+        requireMySqlTagColumnsRepresentable(mapOf(tagKey to tagValue))
 
         endSnapshotActiveViewTag(view.viewId, tagKey)
         if (tagValue != null) {
@@ -468,12 +466,14 @@ internal class JdbcDucklakeViewChanges(
         DSL.field("convert({0} using utf8mb4)", String::class.java, mySqlUtf8Bytes(text))
 
     private fun requireMySqlTagColumnsRepresentable(tags: Map<String, String?>) {
-        if (tx.dsl().dialect().family() != SQLDialect.MYSQL) return
-        val nonNull = tags.entries.filter { it.value != null }
-        if (nonNull.isEmpty()) return
+        if (tx.dsl().dialect().family() != SQLDialect.MYSQL || tags.isEmpty()) return
         val specs = loadMySqlTagColumnSpecs()
         val keySpec = specs["key"]
         val valueSpec = specs["value"]
+        requireNotMySqlFixedChar("key", keySpec)
+        val nonNull = tags.entries.filter { it.value != null }
+        if (nonNull.isEmpty()) return
+        requireNotMySqlFixedChar("value", valueSpec)
         for ((key, value) in nonNull) {
             if (keySpec != null) {
                 requireMySqlColumnCanStore("key", keySpec, key)
@@ -481,6 +481,15 @@ internal class JdbcDucklakeViewChanges(
             if (value != null && valueSpec != null) {
                 requireMySqlColumnCanStore("value", valueSpec, value)
             }
+        }
+    }
+
+    private fun requireNotMySqlFixedChar(column: String, spec: MySqlTagColumnSpec?) {
+        if (spec?.dataType == "char") {
+            throw DucklakeInvalidOperationException(
+                "MySQL fixed-width CHAR column ducklake_tag.$column is not supported for view tags " +
+                    "because trailing spaces are stripped on retrieval; use TEXT or VARCHAR",
+            )
         }
     }
 

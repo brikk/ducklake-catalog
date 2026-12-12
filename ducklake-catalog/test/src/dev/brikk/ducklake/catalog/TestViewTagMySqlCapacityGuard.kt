@@ -136,6 +136,77 @@ internal class TestViewTagMySqlCapacityGuard {
         }
     }
 
+    @Test
+    fun fixedWidthCharTagColumnIsRejectedBeforeMutationAndTrailingSpaceDoesNotDuplicateComment() {
+        Spec11MySqlFixture().use { f ->
+            f.native("SELECT 1", version = "1.0")
+            val config = nonStrictMySqlConfig(f)
+            assertNonStrictSessionMode(config)
+
+            JdbcDucklakeCatalog(config).use { c ->
+                c.createSchema("cap_char")
+                c.createView(
+                    "cap_char",
+                    "v",
+                    "SELECT 1 AS a",
+                    "trino",
+                    listOf("a"),
+                    mapOf(DucklakeView.COMMENT_TAG_KEY to "original"),
+                )
+                val sBefore = c.currentSnapshotId
+                val vBefore = c.getView("cap_char", "v", sBefore)!!
+
+                // Standard TEXT/VARCHAR retains exact trailing-space key without duplicating 'comment'.
+                c.setViewTag("cap_char", "v", "comment ", "spaced", ViewMetadataPrecondition.fromRead(vBefore, sBefore))
+                val sSpaced = c.currentSnapshotId
+                assertThat(c.getView("cap_char", "v", sSpaced)!!.tags).containsExactlyInAnyOrderEntriesOf(
+                    mapOf(DucklakeView.COMMENT_TAG_KEY to "original", "comment " to "spaced"),
+                )
+                c.setViewTag(
+                    "cap_char",
+                    "v",
+                    "comment ",
+                    null,
+                    ViewMetadataPrecondition.fromRead(c.getView("cap_char", "v", sSpaced)!!, sSpaced),
+                )
+                val s1 = c.currentSnapshotId
+                val v1 = c.getView("cap_char", "v", s1)!!
+                val pre1 = ViewMetadataPrecondition.fromRead(v1, s1)
+                assertThat(activeTagCount(f, v1.viewId)).isEqualTo(1L)
+
+                // Alter ducklake_tag.key to fixed-width CHAR(16): trailing-space key must reject before mutation.
+                f.metadata(
+                    "ALTER TABLE ducklake_tag MODIFY COLUMN `key` CHAR(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
+                )
+                assertThat(
+                    f.rows(
+                        "SELECT data_type FROM information_schema.columns " +
+                            "WHERE table_schema = database() AND table_name = 'ducklake_tag' AND column_name = 'key'",
+                    ),
+                ).containsExactly(listOf("char"))
+
+                assertThatThrownBy { c.setViewTag("cap_char", "v", "comment ", "dup", pre1) }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("CHAR")
+                assertThatThrownBy { c.setViewTag("cap_char", "v", "comment ", null, pre1) }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("CHAR")
+                assertThatThrownBy {
+                    c.replaceViewMetadata(
+                        "cap_char", "v", "SELECT 2", "trino", listOf("a"), mapOf("comment " to "dup"), pre1,
+                    )
+                }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("CHAR")
+
+                // Snapshot and active ducklake_tag rows are completely unchanged (no duplicate 'comment').
+                assertThat(c.currentSnapshotId).isEqualTo(s1)
+                assertThat(activeTagCount(f, v1.viewId)).isEqualTo(1L)
+                assertThat(c.getView("cap_char", "v", s1)!!.tags)
+                    .containsExactlyInAnyOrderEntriesOf(mapOf(DucklakeView.COMMENT_TAG_KEY to "original"))
+            }
+        }
+    }
+
     private fun nonStrictMySqlConfig(f: Spec11MySqlFixture): DucklakeCatalogConfig =
         f.readerConfig().apply {
             val base = catalogDatabaseUrl!!
