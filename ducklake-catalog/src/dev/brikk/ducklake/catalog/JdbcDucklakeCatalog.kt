@@ -443,6 +443,68 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         if (reads.readsSpec11Catalog(dsl)) reads.requireReadPage(0, head, limit)
     }
 
+    /**
+     * SQL-paged table versions for [tableId] overlapping inclusive `[fromSnapshot, toSnapshot]`,
+     * ascending by `beginSnapshot`; admits legacy 1.0/0.4 and opt-in final-1.1 formats.
+     */
+    fun listTableVersionsPage(
+        tableId: Long,
+        fromSnapshot: Long,
+        toSnapshot: Long,
+        afterBeginSnapshot: Long?,
+        limit: Int,
+    ): List<DucklakeTable> {
+        JdbcDucklakeVersionHistoryQueries.requireRangeAndLimit(tableId, fromSnapshot, toSnapshot, limit)
+        JdbcDucklakeVersionHistoryQueries.requireBeginCursor(afterBeginSnapshot)
+        val ctx = requireVersionHistoryPage(tableId, toSnapshot, limit)
+        return JdbcDucklakeVersionHistoryQueries(ctx)
+            .tableVersionsPage(tableId, fromSnapshot, toSnapshot, afterBeginSnapshot, limit)
+    }
+
+    /**
+     * SQL-paged schema versions for [schemaId] overlapping inclusive `[fromSnapshot, toSnapshot]`,
+     * ascending by `beginSnapshot`; admits legacy 1.0/0.4 and opt-in final-1.1 formats.
+     */
+    fun listSchemaVersionsPage(
+        schemaId: Long,
+        fromSnapshot: Long,
+        toSnapshot: Long,
+        afterBeginSnapshot: Long?,
+        limit: Int,
+    ): List<DucklakeSchema> {
+        JdbcDucklakeVersionHistoryQueries.requireRangeAndLimit(schemaId, fromSnapshot, toSnapshot, limit)
+        JdbcDucklakeVersionHistoryQueries.requireBeginCursor(afterBeginSnapshot)
+        val ctx = requireVersionHistoryPage(schemaId, toSnapshot, limit)
+        return JdbcDucklakeVersionHistoryQueries(ctx)
+            .schemaVersionsPage(schemaId, fromSnapshot, toSnapshot, afterBeginSnapshot, limit)
+    }
+
+    /**
+     * SQL-paged column versions for [tableId] (including nested child rows) overlapping inclusive
+     * `[fromSnapshot, toSnapshot]`, ascending by `(beginSnapshot, columnId)`; admits legacy
+     * 1.0/0.4 and opt-in final-1.1 formats.
+     */
+    fun listColumnVersionsPage(
+        tableId: Long,
+        fromSnapshot: Long,
+        toSnapshot: Long,
+        after: DucklakeColumnVersionCursor?,
+        limit: Int,
+    ): List<DucklakeColumn> {
+        JdbcDucklakeVersionHistoryQueries.requireRangeAndLimit(tableId, fromSnapshot, toSnapshot, limit)
+        JdbcDucklakeVersionHistoryQueries.requireColumnCursor(after)
+        val ctx = requireVersionHistoryPage(tableId, toSnapshot, limit)
+        return JdbcDucklakeVersionHistoryQueries(ctx)
+            .columnVersionsPage(tableId, fromSnapshot, toSnapshot, after, limit)
+    }
+
+    private fun requireVersionHistoryPage(scopeId: Long, toSnapshot: Long, limit: Int): DSLContext {
+        currentSnapshotId // Admission and initialization in the executing read view.
+        val ctx = dsl
+        if (reads.readsSpec11Catalog(ctx)) reads.requireReadPage(scopeId, toSnapshot, limit)
+        return ctx
+    }
+
     private fun requireHistoryDescriptor(values: List<Any?>) {
         if (values.any { it == null } || values.filterIsInstance<Long>().any { it < 0 }) {
             throw DucklakeCatalogCorruptionException("Missing/negative required snapshot-history metadata")

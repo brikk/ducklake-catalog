@@ -80,6 +80,9 @@ internal class TestCatalogFormatAdmission {
                 refused { c.currentSnapshotId }
                 refused { c.listSnapshotsPage(null, 1) }
                 refused { c.listSnapshotChangesPage(null, 1) }
+                refused { c.listTableVersionsPage(0, 0, 0, null, 1) }
+                refused { c.listSchemaVersionsPage(0, 0, 0, null, 1) }
+                refused { c.listColumnVersionsPage(0, 0, 0, null, 1) }
                 assertThatThrownBy { session(c) { c.currentSnapshotId } }
                     .hasMessageContaining("stored format 1.1").hasMessageContaining("enableFinal11Reads")
                 assertThat(c.getSpecVersion()).isEqualTo("1.1")
@@ -126,6 +129,9 @@ internal class TestCatalogFormatAdmission {
             reader(f).use { c ->
                 refused { c.listSnapshotsPage(null, 1) }
                 refused { c.listSnapshotChangesPage(null, 1) }
+                refused { c.listTableVersionsPage(0, 0, 0, null, 1) }
+                refused { c.listSchemaVersionsPage(0, 0, 0, null, 1) }
+                refused { c.listColumnVersionsPage(0, 0, 0, null, 1) }
                 assertThat(c.getSpecVersion()).isEqualTo("2.0-dev1")
             }
         }

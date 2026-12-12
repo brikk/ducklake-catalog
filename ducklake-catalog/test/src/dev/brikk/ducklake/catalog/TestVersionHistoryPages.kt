@@ -1,0 +1,374 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package dev.brikk.ducklake.catalog
+
+import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Test
+import java.util.function.Supplier
+
+internal class TestVersionHistoryPages {
+    @Nested inner class Local : Contract({ LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB) })
+    @Nested inner class NativeQuack : Contract({ LegacyWriteFixture.Duck(Spec11ReadRoute.NATIVE_QUACK) })
+    @Nested inner class JavaQuack : Contract({ LegacyWriteFixture.Duck(Spec11ReadRoute.JAVA_QUACK) })
+    @Nested inner class Postgres : Contract({ LegacyWriteFixture.Postgres() })
+    @Nested inner class MySql : Contract({ LegacyWriteFixture.MySql() })
+
+    abstract class Contract(private val fixture: () -> LegacyWriteFixture) {
+        @Test
+        fun tableRenameChainDropAndIntervalBoundariesDrainWithLimitOne() {
+            fixture().use { f ->
+                f.seed()
+                f.reader().use { c ->
+                    val cols = listOf(TableColumnSpec.leaf("id", "int32", false))
+                    c.createTable("main", "a", cols, null, null)
+                    val sCreate = c.currentSnapshotId
+                    val tableId = c.getTable("main", "a", sCreate)!!.tableId
+
+                    c.renameTable(tableId, "main", "b")
+                    val sRename1 = c.currentSnapshotId
+                    c.renameTable(tableId, "main", "c")
+                    val sRename2 = c.currentSnapshotId
+
+                    c.createTable("main", "d_a", cols, null, null)
+                    val dCreate = c.currentSnapshotId
+                    val dropTableId = c.getTable("main", "d_a", dCreate)!!.tableId
+                    c.renameTable(dropTableId, "main", "d_b")
+                    val dRename = c.currentSnapshotId
+                    c.dropTable("main", "d_b")
+                    val dDrop = c.currentSnapshotId
+
+                    val fullChain = c.readSession(
+                        Supplier {
+                            drain<Long, DucklakeTable>(
+                                { c.listTableVersionsPage(tableId, 0, dDrop, it, 1) },
+                                { it.beginSnapshot },
+                            )
+                        },
+                    )
+                    assertThat(fullChain.map { Triple(it.tableName, it.beginSnapshot, it.endSnapshot) })
+                        .containsExactly(
+                            Triple("a", sCreate, sRename1),
+                            Triple("b", sRename1, sRename2),
+                            Triple("c", sRename2, null),
+                        )
+
+                    // Legacy 1.0 callers may also read individual pages outside readSession.
+                    assertThat(
+                        drain<Long, DucklakeTable>(
+                            { c.listTableVersionsPage(tableId, 0, dDrop, it, 1) },
+                            { it.beginSnapshot },
+                        ),
+                    ).containsExactlyElementsOf(fullChain)
+
+                    // Exact inclusive [from, to] interval boundaries for a -> b -> c.
+                    assertThat(c.listTableVersionsPage(tableId, 0, sCreate - 1, null, 1)).isEmpty()
+                    assertThat(c.listTableVersionsPage(tableId, sCreate, sCreate, null, 10).map { it.tableName })
+                        .containsExactly("a")
+                    assertThat(c.listTableVersionsPage(tableId, sRename1, sRename1, null, 10).map { it.tableName })
+                        .containsExactly("b")
+                    assertThat(c.listTableVersionsPage(tableId, sCreate, sRename1, null, 10).map { it.tableName })
+                        .containsExactly("a", "b")
+                    assertThat(c.listTableVersionsPage(tableId, sRename1, sRename2, null, 10).map { it.tableName })
+                        .containsExactly("b", "c")
+                    assertThat(c.listTableVersionsPage(tableId, sRename2, sRename2, null, 10).map { it.tableName })
+                        .containsExactly("c")
+
+                    // a -> b -> drop: drop snapshot excludes ended versions when from == dDrop,
+                    // while [dCreate, dDrop] and [dRename, dDrop] expose endSnapshot == dDrop.
+                    val dropHistory = c.readSession(
+                        Supplier {
+                            drain<Long, DucklakeTable>(
+                                { c.listTableVersionsPage(dropTableId, dCreate, dDrop, it, 1) },
+                                { it.beginSnapshot },
+                            )
+                        },
+                    )
+                    assertThat(dropHistory.map { Triple(it.tableName, it.beginSnapshot, it.endSnapshot) })
+                        .containsExactly(
+                            Triple("d_a", dCreate, dRename),
+                            Triple("d_b", dRename, dDrop),
+                        )
+                    assertThat(c.listTableVersionsPage(dropTableId, dRename, dDrop, null, 10).map { it.tableName })
+                        .containsExactly("d_b")
+                    assertThat(c.listTableVersionsPage(dropTableId, dDrop, dDrop, null, 10)).isEmpty()
+                    assertThat(c.listTableVersionsPage(999_999L, 0, dDrop, null, 10)).isEmpty()
+                }
+            }
+        }
+
+        @Test
+        fun schemaRenameHistoryTracksRepointedTableAndPerSchemaVersions() {
+            fixture().use { f ->
+                f.seed()
+                f.reader().use { c ->
+                    c.createSchema("s1")
+                    val s1Create = c.currentSnapshotId
+                    val schemaId1 = c.getSchema("s1", s1Create)!!.schemaId
+
+                    c.createTable("s1", "t", listOf(TableColumnSpec.leaf("id", "int32", false)), null, null)
+                    val tCreate = c.currentSnapshotId
+                    val tableId = c.getTable("s1", "t", tCreate)!!.tableId
+
+                    c.renameSchema("s1", "s2")
+                    val s2Rename = c.currentSnapshotId
+                    val schemaId2 = c.getSchema("s2", s2Rename)!!.schemaId
+
+                    c.renameSchema("s2", "s3")
+                    val s3Rename = c.currentSnapshotId
+                    val schemaId3 = c.getSchema("s3", s3Rename)!!.schemaId
+
+                    c.readSession(
+                        Supplier {
+                            val tableVersions = drain<Long, DucklakeTable>(
+                                { c.listTableVersionsPage(tableId, 0, s3Rename, it, 1) },
+                                { it.beginSnapshot },
+                            )
+                            assertThat(tableVersions.map { Triple(it.schemaId, it.beginSnapshot, it.endSnapshot) })
+                                .containsExactly(
+                                    Triple(schemaId1, tCreate, s2Rename),
+                                    Triple(schemaId2, s2Rename, s3Rename),
+                                    Triple(schemaId3, s3Rename, null),
+                                )
+
+                            val s1Versions = drain<Long, DucklakeSchema>(
+                                { c.listSchemaVersionsPage(schemaId1, 0, s3Rename, it, 1) },
+                                { it.beginSnapshot },
+                            )
+                            assertThat(s1Versions.map { Triple(it.schemaName, it.beginSnapshot, it.endSnapshot) })
+                                .containsExactly(Triple("s1", s1Create, s2Rename))
+                            assertThat(c.listSchemaVersionsPage(schemaId1, s2Rename, s3Rename, null, 1)).isEmpty()
+                            assertThat(
+                                c.listSchemaVersionsPage(schemaId1, tCreate, s2Rename, null, 1)
+                                    .map { it.schemaName },
+                            ).containsExactly("s1")
+
+                            val s2Versions = drain<Long, DucklakeSchema>(
+                                { c.listSchemaVersionsPage(schemaId2, 0, s3Rename, it, 1) },
+                                { it.beginSnapshot },
+                            )
+                            assertThat(s2Versions.map { Triple(it.schemaName, it.beginSnapshot, it.endSnapshot) })
+                                .containsExactly(Triple("s2", s2Rename, s3Rename))
+                            assertThat(c.listSchemaVersionsPage(schemaId2, s3Rename, s3Rename, null, 1)).isEmpty()
+
+                            val s3Versions = drain<Long, DucklakeSchema>(
+                                { c.listSchemaVersionsPage(schemaId3, 0, s3Rename, it, 1) },
+                                { it.beginSnapshot },
+                            )
+                            assertThat(s3Versions.map { Triple(it.schemaName, it.beginSnapshot, it.endSnapshot) })
+                                .containsExactly(Triple("s3", s3Rename, null))
+                            assertThat(c.listSchemaVersionsPage(schemaId3, 0, s3Rename - 1, null, 1)).isEmpty()
+                            assertThat(c.listSchemaVersionsPage(999_999L, 0, s3Rename, null, 1)).isEmpty()
+                        },
+                    )
+                }
+            }
+        }
+
+        @Test
+        fun nestedColumnAddDropAndTypeChangesKeepParentUnchangedAndHonorCompositeCursor() {
+            fixture().use { f ->
+                f.seed()
+                f.reader().use { c ->
+                    val structSpec = TableColumnSpec(
+                        "s",
+                        "struct",
+                        true,
+                        listOf(
+                            TableColumnSpec.leaf("a", "int32", true),
+                            TableColumnSpec.leaf("b", "varchar", true),
+                        ),
+                    )
+                    c.createTable("main", "nested_t", listOf(TableColumnSpec.leaf("id", "int32", false), structSpec), null, null)
+                    val s0 = c.currentSnapshotId
+                    val tableId = c.getTable("main", "nested_t", s0)!!.tableId
+
+                    c.addField(tableId, listOf("s"), TableColumnSpec.leaf("c", "int32", true), false)
+                    val sAdd = c.currentSnapshotId
+
+                    c.setFieldType(tableId, listOf("s", "a"), "int64")
+                    val sType = c.currentSnapshotId
+
+                    c.dropField(tableId, listOf("s", "c"))
+                    val sDrop = c.currentSnapshotId
+
+                    c.readSession(
+                        Supplier {
+                            val all = drain<DucklakeColumnVersionCursor, DucklakeColumn>(
+                                { c.listColumnVersionsPage(tableId, 0, sDrop, it, 1) },
+                                { DucklakeColumnVersionCursor(it.beginSnapshot, it.columnId) },
+                            )
+
+                            val parentRows = all.filter { it.columnName == "s" }
+                            assertThat(parentRows).hasSize(1)
+                            val parent = parentRows.single()
+                            assertThat(parent.parentColumn).isNull()
+                            assertThat(parent.columnType).isEqualTo("struct")
+                            assertThat(parent.beginSnapshot).isEqualTo(s0)
+                            assertThat(parent.endSnapshot).isNull()
+
+                            val childA = all.filter { it.columnName == "a" }
+                            assertThat(childA.map { Triple(it.columnType, it.beginSnapshot, it.endSnapshot) })
+                                .containsExactly(
+                                    Triple("int32", s0, sType),
+                                    Triple("int64", sType, null),
+                                )
+                            assertThat(childA.map { it.parentColumn }).containsOnly(parent.columnId)
+                            assertThat(childA[0].columnId).isEqualTo(childA[1].columnId)
+
+                            val childB = all.filter { it.columnName == "b" }
+                            assertThat(childB).hasSize(1)
+                            assertThat(childB.single().parentColumn).isEqualTo(parent.columnId)
+                            assertThat(childB.single().beginSnapshot).isEqualTo(s0)
+                            assertThat(childB.single().endSnapshot).isNull()
+
+                            val childC = all.filter { it.columnName == "c" }
+                            assertThat(childC).hasSize(1)
+                            assertThat(childC.single().parentColumn).isEqualTo(parent.columnId)
+                            assertThat(childC.single().beginSnapshot).isEqualTo(sAdd)
+                            assertThat(childC.single().endSnapshot).isEqualTo(sDrop)
+
+                            // Composite (beginSnapshot, columnId) ordering is strictly ascending.
+                            assertThat(all.map { it.beginSnapshot to it.columnId })
+                                .isEqualTo(
+                                    all.map { it.beginSnapshot to it.columnId }
+                                        .sortedWith(compareBy({ it.first }, { it.second })),
+                                )
+
+                            // Interval boundaries: exact start/end snapshots.
+                            val atS0 = drain<DucklakeColumnVersionCursor, DucklakeColumn>(
+                                { c.listColumnVersionsPage(tableId, s0, s0, it, 1) },
+                                { DucklakeColumnVersionCursor(it.beginSnapshot, it.columnId) },
+                            )
+                            assertThat(atS0.map { it.columnName to it.columnType })
+                                .containsExactlyInAnyOrder(
+                                    "id" to "int32",
+                                    "s" to "struct",
+                                    "a" to "int32",
+                                    "b" to "varchar",
+                                )
+
+                            val atType = drain<DucklakeColumnVersionCursor, DucklakeColumn>(
+                                { c.listColumnVersionsPage(tableId, sType, sType, it, 1) },
+                                { DucklakeColumnVersionCursor(it.beginSnapshot, it.columnId) },
+                            )
+                            assertThat(atType.map { it.columnName to it.columnType })
+                                .containsExactlyInAnyOrder(
+                                    "id" to "int32",
+                                    "s" to "struct",
+                                    "a" to "int64",
+                                    "b" to "varchar",
+                                    "c" to "int32",
+                                )
+
+                            val atDrop = drain<DucklakeColumnVersionCursor, DucklakeColumn>(
+                                { c.listColumnVersionsPage(tableId, sDrop, sDrop, it, 1) },
+                                { DucklakeColumnVersionCursor(it.beginSnapshot, it.columnId) },
+                            )
+                            assertThat(atDrop.map { it.columnName to it.columnType })
+                                .containsExactlyInAnyOrder(
+                                    "id" to "int32",
+                                    "s" to "struct",
+                                    "a" to "int64",
+                                    "b" to "varchar",
+                                )
+
+                            val acrossDrop = drain<DucklakeColumnVersionCursor, DucklakeColumn>(
+                                { c.listColumnVersionsPage(tableId, sType, sDrop, it, 1) },
+                                { DucklakeColumnVersionCursor(it.beginSnapshot, it.columnId) },
+                            )
+                            assertThat(acrossDrop.filter { it.columnName == "c" }.map { it.endSnapshot })
+                                .containsExactly(sDrop)
+                        },
+                    )
+                }
+            }
+        }
+
+        @Test
+        fun guardsRejectInvalidArgumentsOversizedTextAndCorruptLifetimes() {
+            fixture().use { f ->
+                f.seed()
+                f.reader().use { c ->
+                    c.createSchema("extra")
+                    c.createTable("main", "t", listOf(TableColumnSpec.leaf("i", "int32", false)), null, null)
+                    val snap = c.currentSnapshotId
+                    val table = c.getTable("main", "t", snap)!!
+
+                    for (badLimit in listOf(0, -1, 1025)) {
+                        assertThatThrownBy { c.listTableVersionsPage(table.tableId, 0, snap, null, badLimit) }
+                            .isInstanceOf(IllegalArgumentException::class.java)
+                        assertThatThrownBy { c.listSchemaVersionsPage(table.schemaId, 0, snap, null, badLimit) }
+                            .isInstanceOf(IllegalArgumentException::class.java)
+                        assertThatThrownBy { c.listColumnVersionsPage(table.tableId, 0, snap, null, badLimit) }
+                            .isInstanceOf(IllegalArgumentException::class.java)
+                    }
+                    assertThatThrownBy { c.listTableVersionsPage(-1, 0, snap, null, 1) }
+                        .isInstanceOf(IllegalArgumentException::class.java)
+                    assertThatThrownBy { c.listSchemaVersionsPage(-1, 0, snap, null, 1) }
+                        .isInstanceOf(IllegalArgumentException::class.java)
+                    assertThatThrownBy { c.listColumnVersionsPage(-1, 0, snap, null, 1) }
+                        .isInstanceOf(IllegalArgumentException::class.java)
+                    assertThatThrownBy { c.listTableVersionsPage(table.tableId, snap + 1, snap, null, 1) }
+                        .isInstanceOf(IllegalArgumentException::class.java)
+                    assertThatThrownBy { c.listTableVersionsPage(table.tableId, -1, snap, null, 1) }
+                        .isInstanceOf(IllegalArgumentException::class.java)
+                    assertThatThrownBy { c.listTableVersionsPage(table.tableId, 0, snap, -1, 1) }
+                        .isInstanceOf(IllegalArgumentException::class.java)
+                    assertThatThrownBy { c.listSchemaVersionsPage(table.schemaId, 0, snap, -1, 1) }
+                        .isInstanceOf(IllegalArgumentException::class.java)
+                    assertThatThrownBy {
+                        c.listColumnVersionsPage(table.tableId, 0, snap, DucklakeColumnVersionCursor(-1, 0), 1)
+                    }.isInstanceOf(IllegalArgumentException::class.java)
+                    assertThatThrownBy {
+                        c.listColumnVersionsPage(table.tableId, 0, snap, DucklakeColumnVersionCursor(0, -1), 1)
+                    }.isInstanceOf(IllegalArgumentException::class.java)
+
+                    // Corrupt lifetime (end_snapshot < begin_snapshot) must fail loudly.
+                    f.metadata(
+                        "UPDATE ducklake_table SET end_snapshot=${snap - 1} WHERE table_id=${table.tableId}",
+                    )
+                    assertThatThrownBy { c.listTableVersionsPage(table.tableId, 0, snap, null, 1) }
+                        .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                    f.metadata("UPDATE ducklake_table SET end_snapshot=NULL WHERE table_id=${table.tableId}")
+
+                    // Oversized text must fail instead of truncating.
+                    f.metadata(
+                        "UPDATE ducklake_table SET table_name='${"x".repeat(16385)}' WHERE table_id=${table.tableId}",
+                    )
+                    assertThatThrownBy { c.listTableVersionsPage(table.tableId, 0, snap, null, 1) }
+                        .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                        .hasMessageContaining("text")
+                }
+            }
+        }
+    }
+
+    companion object {
+        private fun <C, T> drain(fetch: (C?) -> List<T>, cursor: (T) -> C): List<T> = buildList {
+            var after: C? = null
+            repeat(64) {
+                val page = fetch(after)
+                assertThat(page.size).isLessThanOrEqualTo(1)
+                if (page.isEmpty()) return@buildList
+                val next = cursor(page.single())
+                assertThat(next).isNotEqualTo(after)
+                addAll(page)
+                after = next
+            }
+            error("Version-history page did not terminate")
+        }
+    }
+}
