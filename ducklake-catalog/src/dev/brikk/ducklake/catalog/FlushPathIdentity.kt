@@ -142,6 +142,100 @@ internal object FlushPathIdentity {
         return cond
     }
 
+    data class CandidateDirTargets(
+        val leaves: List<String>,
+        val hasLocalRoot: Boolean,
+        val hasEmptyRelRoot: Boolean,
+        val fileRootHosts: Set<String>,
+        val otherRootPrefixes: Set<String>,
+    )
+
+    fun extractCandidateDirTargets(
+        absDirs: Set<String>,
+        relDirs: Set<String>,
+    ): CandidateDirTargets {
+        val leaves = LinkedHashSet<String>()
+        var hasLocalRoot = false
+        val fileRootHosts = LinkedHashSet<String>()
+        val otherRootPrefixes = LinkedHashSet<String>()
+        for (dir in absDirs) {
+            val (prefix, body) = splitAbsolutePrefix(dir)
+            val trimmedBody = body.trimEnd('/')
+            if (trimmedBody.isNotEmpty()) {
+                leaves.add(trimmedBody.substringAfterLast('/'))
+            } else {
+                val lower = prefix.lowercase()
+                when {
+                    lower == "/" || lower == "file:/" || lower == "file:///" ||
+                        lower == "file://localhost" || lower == "file://localhost/" -> hasLocalRoot = true
+                    lower.startsWith("file://") -> fileRootHosts.add(lower.trimEnd('/'))
+                    prefix.isNotEmpty() -> otherRootPrefixes.add(prefix.trimEnd('/'))
+                }
+            }
+        }
+        var hasEmptyRelRoot = false
+        for (dir in relDirs) {
+            val trimmed = dir.trimEnd('/')
+            if (trimmed.isEmpty()) hasEmptyRelRoot = true
+            else leaves.add(trimmed.substringAfterLast('/'))
+        }
+        return CandidateDirTargets(leaves.toList(), hasLocalRoot, hasEmptyRelRoot, fileRootHosts, otherRootPrefixes)
+    }
+
+    /**
+     * Narrows a directory path column to rows whose final non-empty segment (ignoring trailing `/`)
+     * could normalize to one of [targets] (ending in `.` or `..`, matching a candidate root, or
+     * matching a case-sensitive candidate leaf segment in [leafChunk]).
+     */
+    fun dirTargetSuffixCondition(
+        pathField: Field<String?>,
+        targets: CandidateDirTargets,
+        leafChunk: List<String>,
+        includeRootsAndDotSegments: Boolean,
+        budget: FlushPathWorkBudget,
+    ): Condition? {
+        val stripped = DSL.field("TRIM(TRAILING '/' FROM {0})", String::class.java, pathField)
+        var cond: Condition? = null
+        fun addOr(c: Condition) {
+            cond = cond?.or(c) ?: c
+        }
+        if (includeRootsAndDotSegments) {
+            budget.consumeWork(2)
+            addOr(
+                stripped.eq(".").or(stripped.like("%/.", '!'))
+                    .or(stripped.eq("..")).or(stripped.like("%/..", '!')),
+            )
+            if (targets.hasLocalRoot) {
+                budget.consumeWork(1)
+                addOr(
+                    pathField.like("/%").and(stripped.eq(""))
+                        .or(DSL.lower(stripped).eq("file:"))
+                        .or(DSL.lower(stripped).eq("file://localhost")),
+                )
+            }
+            if (targets.hasEmptyRelRoot) {
+                budget.consumeWork(1)
+                addOr(pathField.like("/%").and(stripped.eq("")))
+            }
+            if (targets.fileRootHosts.isNotEmpty()) {
+                budget.consumeWork(targets.fileRootHosts.size)
+                addOr(DSL.lower(stripped).`in`(targets.fileRootHosts))
+            }
+            if (targets.otherRootPrefixes.isNotEmpty()) {
+                budget.consumeWork(targets.otherRootPrefixes.size)
+                addOr(stripped.`in`(targets.otherRootPrefixes))
+            }
+        }
+        if (leafChunk.isNotEmpty()) {
+            budget.consumeWork(leafChunk.size)
+            addOr(stripped.`in`(leafChunk))
+            for (leaf in leafChunk) {
+                addOr(stripped.like("%/${escapeLike(leaf, '!')}", '!'))
+            }
+        }
+        return cond
+    }
+
     fun nonCanonicalPathCondition(pathField: Field<String?>): Condition {
         val schemeStripped = DSL.replace(pathField, DSL.inline("://"), DSL.inline("_"))
         return pathField.like("%/../%")

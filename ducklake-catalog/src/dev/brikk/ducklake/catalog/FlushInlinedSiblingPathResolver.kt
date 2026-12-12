@@ -15,6 +15,7 @@ package dev.brikk.ducklake.catalog
 
 import dev.brikk.ducklake.catalog.FlushInlinedDataValidator.PAGE_SIZE
 import dev.brikk.ducklake.catalog.FlushInlinedDataValidator.invalid
+import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.LEAF_ALIAS_CHUNK_SIZE
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.OutputPath
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.PREVIEW_LENGTH
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.TablePathContext
@@ -22,11 +23,14 @@ import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.hasRowMatching
 import dev.brikk.ducklake.catalog.FlushInlinedPathValidator.rejectFirstChunkMatch
 import dev.brikk.ducklake.catalog.FlushPathIdentity.canonicalDir
 import dev.brikk.ducklake.catalog.FlushPathIdentity.computeRelativeToRoot
+import dev.brikk.ducklake.catalog.FlushPathIdentity.dirTargetSuffixCondition
+import dev.brikk.ducklake.catalog.FlushPathIdentity.extractCandidateDirTargets
 import dev.brikk.ducklake.catalog.FlushPathIdentity.joinNormalized
 import dev.brikk.ducklake.catalog.FlushPathIdentity.localComparisonIdentity
 import dev.brikk.ducklake.catalog.FlushPathIdentity.mixedCaseFileUriExactCondition
 import dev.brikk.ducklake.catalog.FlushPathIdentity.nonCanonicalPathCondition
 import dev.brikk.ducklake.catalog.FlushPathIdentity.normalizePath
+import dev.brikk.ducklake.catalog.FlushPathIdentity.parentTraversalCondition
 import dev.brikk.ducklake.catalog.FlushPathIdentity.resolveScoped
 import dev.brikk.ducklake.catalog.FlushPathIdentity.splitAbsolutePrefix
 import dev.brikk.ducklake.catalog.FlushPathIdentity.stripDirectoryPrefix
@@ -347,6 +351,11 @@ internal object FlushInlinedSiblingPathResolver {
         return rows
     }
 
+    /**
+     * Narrowed non-canonical sibling lookup: filters `ducklake_table.path` and `ducklake_schema.path`
+     * to candidate directory/ancestor leaf suffixes BEFORE the bounded [SIBLING_LOOKUP_LIMIT] so
+     * unrelated non-canonical tables (e.g. `./archive/`) never block valid flushes.
+     */
     private fun rejectNonCanonicalSiblingTableCollisions(
         ctx: DSLContext,
         reads: JdbcDucklakeReadContext,
@@ -358,21 +367,66 @@ internal object FlushInlinedSiblingPathResolver {
         fileRelsByRelDir: Map<String, Set<String>>,
         budget: FlushPathWorkBudget,
     ) {
-        val nonCanonical = nonCanonicalPathCondition(tab.PATH).or(nonCanonicalPathCondition(sch.PATH))
-        val rows = fetchSiblingTableRows(ctx, reads, tab, sch, tableId, nonCanonical, "non-canonical table/schema paths", budget)
-        if (rows.isEmpty()) return
+        val targets = extractCandidateDirTargets(fileRelsByAbsDir.keys, fileRelsByRelDir.keys)
+        val nonCanonTab = nonCanonicalPathCondition(tab.PATH)
+        val nonCanonSch = nonCanonicalPathCondition(sch.PATH)
+        val leafChunks = targets.leaves.chunked(LEAF_ALIAS_CHUNK_SIZE).ifEmpty { listOf(emptyList()) }
+        if (leafChunks.size > 1 &&
+            !hasRowMatching(ctx, reads, tab, tab.TABLE_ID.ne(tableId).and(nonCanonTab), budget) &&
+            !hasRowMatching(ctx, reads, sch, nonCanonSch, budget)
+        ) {
+            return
+        }
+        val blankTab = tab.PATH.isNull.or(tab.PATH.eq(""))
+        val blankSch = sch.PATH.isNull.or(sch.PATH.eq(""))
+        val absTab = tab.PATH_IS_RELATIVE.eq(false).or(tab.PATH_IS_RELATIVE.isNull)
+        val relTab = tab.PATH_IS_RELATIVE.eq(true)
+        val tabHasParent = parentTraversalCondition(tab.PATH)
         val matchedByDir = LinkedHashMap<Pair<Boolean, String>, MutableSet<Long>>()
-        for (row in rows) {
-            val tid = row.tableId ?: continue
-            validateBoundedSiblingRow(row)
-            val absDir = resolveTableCanonicalDir(row, pathCtx.rawDataRoot)
-            if (absDir != null && absDir in fileRelsByAbsDir) {
-                matchedByDir.getOrPut(true to absDir) { LinkedHashSet() }.add(tid)
+
+        fun collectMatches(rows: List<SiblingTablePathRow>) {
+            for (row in rows) {
+                val tid = row.tableId ?: continue
+                validateBoundedSiblingRow(row)
+                val absDir = resolveTableCanonicalDir(row, pathCtx.rawDataRoot)
+                if (absDir != null && absDir in fileRelsByAbsDir) {
+                    matchedByDir.getOrPut(true to absDir) { LinkedHashSet() }.add(tid)
+                }
+                if (fileRelsByRelDir.isNotEmpty()) {
+                    val relDir = resolveTableCanonicalRelDir(row)
+                    if (relDir != null && relDir in fileRelsByRelDir) {
+                        matchedByDir.getOrPut(false to relDir) { LinkedHashSet() }.add(tid)
+                    }
+                }
             }
-            if (fileRelsByRelDir.isNotEmpty()) {
-                val relDir = resolveTableCanonicalRelDir(row)
-                if (relDir != null && relDir in fileRelsByRelDir) {
-                    matchedByDir.getOrPut(false to relDir) { LinkedHashSet() }.add(tid)
+        }
+
+        for ((tabIdx, tabLeaves) in leafChunks.withIndex()) {
+            val tabTarget = dirTargetSuffixCondition(tab.PATH, targets, tabLeaves, tabIdx == 0, budget)
+            val singleSideParts = mutableListOf<Condition>()
+            if (tabTarget != null) {
+                singleSideParts.add(absTab.and(nonCanonTab).and(tabTarget))
+                singleSideParts.add(relTab.and(tabHasParent).and(tabTarget))
+            }
+            val schSelfTarget = dirTargetSuffixCondition(sch.PATH, targets, tabLeaves, tabIdx == 0, budget)
+            if (schSelfTarget != null) singleSideParts.add(blankTab.and(nonCanonSch).and(schSelfTarget))
+            if (leafChunks.size == 1 && tabTarget != null) {
+                val schMatch = if (schSelfTarget != null) blankSch.or(schSelfTarget) else blankSch
+                singleSideParts.add(relTab.and(nonCanonTab.or(nonCanonSch)).and(tabTarget).and(schMatch))
+            }
+            singleSideParts.reduceOrNull(Condition::or)?.let { cond ->
+                collectMatches(fetchSiblingTableRows(ctx, reads, tab, sch, tableId, cond, "non-canonical table/schema paths", budget))
+            }
+            if (leafChunks.size > 1 && tabTarget != null) {
+                for ((schIdx, schLeaves) in leafChunks.withIndex()) {
+                    val schTarget = dirTargetSuffixCondition(sch.PATH, targets, schLeaves, schIdx == 0, budget)
+                    val schMatch = when {
+                        schIdx == 0 && schTarget != null -> blankSch.or(schTarget)
+                        schIdx == 0 -> blankSch
+                        else -> schTarget
+                    } ?: continue
+                    val relCond = relTab.and(nonCanonTab.or(nonCanonSch)).and(tabTarget).and(schMatch)
+                    collectMatches(fetchSiblingTableRows(ctx, reads, tab, sch, tableId, relCond, "non-canonical table/schema paths", budget))
                 }
             }
         }

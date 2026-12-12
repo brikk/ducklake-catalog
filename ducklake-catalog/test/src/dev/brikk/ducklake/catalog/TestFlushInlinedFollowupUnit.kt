@@ -645,4 +645,64 @@ internal class TestFlushInlinedFollowupUnit {
                 .hasMessageContaining(expectedMsg)
         }
     }
+
+    @Test
+    fun unrelatedNonCanonicalSiblingTablesDoNotBlockValidFlushWhileRealAliasesReject() = database { ctx, reads, recording ->
+        ctx.execute("UPDATE ducklake_metadata SET value = '/lake' WHERE key = 'data_path'")
+        ctx.execute("INSERT INTO ducklake_inlined_data_tables VALUES (1, 'ducklake_inlined_data_1_0', 0)")
+        ctx.execute("CREATE TABLE ducklake_inlined_data_1_0 (row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT)")
+        ctx.execute("INSERT INTO ducklake_inlined_data_1_0 VALUES (0, 1, 2)")
+
+        // 65 unrelated './archive/' tables with no files, plus 65 unrelated tables under './archive_sch/' and '/lake/archive//old_i/'.
+        ctx.execute("INSERT INTO ducklake_table SELECT 100 + i, 1, 0, './archive/', true FROM range(65) t(i)")
+        ctx.execute("INSERT INTO ducklake_schema VALUES (7, 0, './archive_sch/', true)")
+        ctx.execute("INSERT INTO ducklake_table SELECT 200 + i, 7, 0, 't/', true FROM range(65) t(i)")
+        ctx.execute("INSERT INTO ducklake_table SELECT 300 + i, 1, 0, '/lake/archive//old_' || i || '/', false FROM range(65) t(i)")
+
+        // Real colliding non-canonical siblings + case-distinct './T/' sibling.
+        ctx.execute("INSERT INTO ducklake_table VALUES (400, 1, 0, './t/', true)")
+        ctx.execute("INSERT INTO ducklake_data_file VALUES (400, 400, 1, NULL, 1, 'DotSlashData.parquet', true)")
+        ctx.execute("INSERT INTO ducklake_delete_file VALUES (401, 400, 1, NULL, 400, 1, 1, 'DotSlashDel.parquet', true)")
+        ctx.execute("INSERT INTO ducklake_table VALUES (401, 1, 0, '/lake/main//t/', false)")
+        ctx.execute("INSERT INTO ducklake_data_file VALUES (402, 401, 1, NULL, 1, 'DoubleSlashData.parquet', true)")
+        ctx.execute("INSERT INTO ducklake_schema VALUES (8, 0, './main/', true)")
+        ctx.execute("INSERT INTO ducklake_table VALUES (402, 8, 0, 't/', true)")
+        ctx.execute("INSERT INTO ducklake_data_file VALUES (403, 402, 1, NULL, 1, 'NonCanonSchData.parquet', true)")
+        ctx.execute("INSERT INTO ducklake_schema VALUES (9, 0, 'other/', true)")
+        ctx.execute("INSERT INTO ducklake_table VALUES (403, 9, 0, '../main/t/', true)")
+        ctx.execute("INSERT INTO ducklake_data_file VALUES (404, 403, 1, NULL, 1, 'ParentTabData.parquet', true)")
+        ctx.execute("INSERT INTO ducklake_table VALUES (404, 1, 0, './T/', true)")
+        ctx.execute("INSERT INTO ducklake_data_file VALUES (405, 404, 1, NULL, 1, 'CaseDistinct.parquet', true)")
+
+        val freshDel = DucklakeDeleteFragment(0L, "fresh-del.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)
+        val freshData = DucklakeWriteFragment("fresh.parquet", 100L, 0L, 1L, emptyList())
+
+        for (validName in listOf("fresh.parquet", "CaseDistinct.parquet")) {
+            recording.reset()
+            assertThat(
+                FlushInlinedDataValidator.validateInTransaction(
+                    ctx, reads, tableId = 1L,
+                    files = listOf(FlushedInlinedFile(DucklakeWriteFragment(validName, 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel)),
+                    existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                ).inlineTablesToDrain,
+            ).hasSize(1)
+            assertThat(recording.maxRowsReturned).isLessThanOrEqualTo(65)
+        }
+
+        for ((badFile, expectedMsg) in listOf(
+            FlushedInlinedFile(DucklakeWriteFragment("DotSlashData.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+            FlushedInlinedFile(freshData, 1L, 1L, 0L, DucklakeDeleteFragment(0L, "DotSlashDel.parquet", 1L, 50L, 0L, 1L, "parquet", 2L, 2L)) to "ducklake_delete_file",
+            FlushedInlinedFile(DucklakeWriteFragment("DoubleSlashData.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+            FlushedInlinedFile(DucklakeWriteFragment("NonCanonSchData.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+            FlushedInlinedFile(DucklakeWriteFragment("ParentTabData.parquet", 100L, 0L, 1L, emptyList()), 1L, 1L, 0L, freshDel) to "ducklake_data_file",
+        )) {
+            assertThatThrownBy {
+                FlushInlinedDataValidator.validateInTransaction(
+                    ctx, reads, tableId = 1L, files = listOf(badFile),
+                    existingFileDeletes = emptyList(), readSnapshotId = 2L, currentSnapshotId = 2L,
+                )
+            }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining(expectedMsg)
+        }
+    }
 }
