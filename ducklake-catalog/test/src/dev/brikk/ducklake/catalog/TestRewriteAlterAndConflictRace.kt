@@ -233,7 +233,9 @@ internal class TestRewriteAlterAndConflictRace {
                 .hasMessageContaining("id=${target.tableId}")
                 .hasMessageContaining("altered it")
             assertThat((result.loserException as TransactionConflictException).retryable()).isFalse()
-            assertThat(result.loserAttemptCount).isEqualTo(2)
+            assertThat(result.loserAttemptCount)
+                .`as`("schema-history guard catches committed alter immediately under READ COMMITTED without mutating")
+                .isEqualTo(1)
 
             val latest = ctx.catalog.currentSnapshotId
             assertThat(ctx.catalog.getTableColumns(target.tableId, latest).single().columnType).isEqualTo("float64")
