@@ -144,4 +144,30 @@ internal class TestFlushInlinedNonCanonicalFollowupUnit {
                 .hasMessageContaining(expectedMsg)
         }
     }
+
+    @Test
+    fun rejectQueuedOutputsAllowsOver4096ReplacementPathsWhileStillRejectingQueuedCollisions() =
+        database { ctx, reads, recording ->
+            ctx.execute("UPDATE ducklake_metadata SET value = '/lake' WHERE key = 'data_path'")
+            // One unrelated absolute queue entry ensures multi-chunk absolute probes actually run.
+            ctx.execute("INSERT INTO ducklake_files_scheduled_for_deletion VALUES (1, '/unrelated/old.parquet', false)")
+
+            val candidates = (0 until 4_097).mapTo(LinkedHashSet(4_097)) { "/lake/main/t/rep_$it.parquet" }
+            recording.reset()
+            FlushInlinedPathValidator.rejectQueuedOutputs(ctx, reads, candidates)
+            assertThat(recording.maxRowsReturned).isLessThanOrEqualTo(1)
+            assertThat(recording.sql.filter { it.contains("ducklake_files_scheduled_for_deletion") })
+                .isNotEmpty
+                .allSatisfy { sql -> assertThat(sql).contains("limit ") }
+
+            // Real mixed-case queued collision on the 4097th replacement path still rejects.
+            ctx.execute(
+                "INSERT INTO ducklake_files_scheduled_for_deletion VALUES " +
+                    "(2, 'FILE://LOCALHOST/lake/main/t/rep_4096.parquet', false)",
+            )
+            assertThatThrownBy {
+                FlushInlinedPathValidator.rejectQueuedOutputs(ctx, reads, candidates)
+            }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                .hasMessageContaining("ducklake_files_scheduled_for_deletion")
+        }
 }

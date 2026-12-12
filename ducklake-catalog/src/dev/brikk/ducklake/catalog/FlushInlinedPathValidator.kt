@@ -50,11 +50,13 @@ import org.jooq.impl.DSL
 internal class FlushPathWorkBudget(
     private val maxQueries: Int = MAX_PATH_QUERIES,
     private val maxWorkUnits: Int = MAX_PATH_WORK_UNITS,
+    private val enforceCaps: Boolean = true,
 ) {
     private var queriesUsed: Int = 0
     private var workUnitsUsed: Int = 0
 
     fun consumeQuery() {
+        if (!enforceCaps) return
         queriesUsed++
         if (queriesUsed > maxQueries) {
             invalid(
@@ -65,7 +67,7 @@ internal class FlushPathWorkBudget(
     }
 
     fun consumeWork(units: Int) {
-        if (units <= 0) return
+        if (!enforceCaps || units <= 0) return
         workUnitsUsed += units
         if (workUnitsUsed > maxWorkUnits) {
             invalid(
@@ -79,6 +81,9 @@ internal class FlushPathWorkBudget(
         internal const val MAX_PATH_QUERIES = 512
         internal const val MAX_PATH_WORK_UNITS = 4_096
         internal const val MAX_SPLITS_PER_DIR = 64
+
+        /** Unbounded budget for ordinary DELETE/rewrite queue probes that stay chunked by `PAGE_SIZE`. */
+        internal fun unbounded(): FlushPathWorkBudget = FlushPathWorkBudget(enforceCaps = false)
     }
 }
 
@@ -307,7 +312,7 @@ internal object FlushInlinedPathValidator {
             stripDirectoryPrefix(localComparisonIdentity(normalized), rootId)?.let(relative::add)
             if (root == null) relative.add(normalized)
         }
-        rejectScheduledDeletionPaths(ctx, reads, absolute, relative, root, FlushPathWorkBudget())
+        rejectScheduledDeletionPaths(ctx, reads, absolute, relative, root, FlushPathWorkBudget.unbounded())
     }
 
     private fun rejectScheduledDeletionPaths(
