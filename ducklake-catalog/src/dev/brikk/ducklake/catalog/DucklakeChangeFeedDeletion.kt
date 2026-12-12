@@ -13,6 +13,8 @@
  */
 package dev.brikk.ducklake.catalog
 
+import com.fasterxml.jackson.annotation.JsonInclude
+
 /**
  * One deletion event in the change feed: the rows of a single data file that were retired at
  * [snapshotId], expressed as the difference between the delete state *at* [snapshotId] and the
@@ -68,6 +70,10 @@ package dev.brikk.ducklake.catalog
  * pairing updates. Compare the per-row origin and deletion snapshot (including embedded tags),
  * not merely file begin snapshots. Later deletions must remain visible. Do not drop an entire
  * candidate file because only some positions are transient.
+ *
+ * [dataFileId] is the backing `ducklake_data_file.data_file_id` populated by catalog reads
+ * (`getDeletionsBetween` and `getDeletionsBetweenPage`); it is nullable only for compatibility
+ * with legacy 20-argument constructors and wire payloads that predate the field.
  */
 @JvmRecord
 data class DucklakeChangeFeedDeletion(
@@ -91,4 +97,52 @@ data class DucklakeChangeFeedDeletion(
     val previousDeleteFormat: String?,
     val previousDeleteFooterSize: Long?,
     val previousDeletePartialMax: Long?,
-)
+    @get:JsonInclude(JsonInclude.Include.NON_NULL)
+    val dataFileId: Long? = null,
+) {
+    /** Backwards-compatible constructor for call sites that do not carry a backing data-file ID. */
+    constructor(
+        snapshotId: Long,
+        dataFileBeginSnapshot: Long,
+        dataFilePath: String,
+        dataFilePathIsRelative: Boolean,
+        dataFileFormat: String,
+        dataFileFooterSize: Long,
+        dataFileSizeBytes: Long,
+        rowIdStart: Long?,
+        recordCount: Long,
+        fullFileDelete: Boolean,
+        currentDeletePath: String?,
+        currentDeletePathIsRelative: Boolean?,
+        currentDeleteFormat: String?,
+        currentDeleteFooterSize: Long?,
+        currentDeletePartialMax: Long?,
+        previousDeletePath: String?,
+        previousDeletePathIsRelative: Boolean?,
+        previousDeleteFormat: String?,
+        previousDeleteFooterSize: Long?,
+        previousDeletePartialMax: Long?,
+    ) : this(
+        snapshotId,
+        dataFileBeginSnapshot,
+        dataFilePath,
+        dataFilePathIsRelative,
+        dataFileFormat,
+        dataFileFooterSize,
+        dataFileSizeBytes,
+        rowIdStart,
+        recordCount,
+        fullFileDelete,
+        currentDeletePath,
+        currentDeletePathIsRelative,
+        currentDeleteFormat,
+        currentDeleteFooterSize,
+        currentDeletePartialMax,
+        previousDeletePath,
+        previousDeletePathIsRelative,
+        previousDeleteFormat,
+        previousDeleteFooterSize,
+        previousDeletePartialMax,
+        null,
+    )
+}

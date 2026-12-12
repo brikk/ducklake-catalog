@@ -47,6 +47,8 @@ internal class TestSpec11DeletionPages {
                             val row = rows.single()
                             assertThat(row.cursor)
                                 .isEqualTo(DucklakeDeletionCursor(false, s.snapshot, s.fileId, s.deleteId))
+                            assertThat(row.deletion.dataFileId).isEqualTo(s.fileId)
+                            assertThat(row.deletion.dataFileId).isEqualTo(row.cursor.dataFileId)
                             assertThat(row.deletion.recordCount).isEqualTo(100)
                             assertThat(row.deletion.rowIdStart).isEqualTo(0)
                             assertThat(row.deletion.currentDeleteFormat).isEqualTo("puffin")
@@ -524,6 +526,8 @@ internal class TestSpec11DeletionPages {
                         Supplier {
                             val rows = candidates(c, first.tableId, first.snapshot, retired)
                             assertThat(rows.map { it.cursor.fullFileDelete }).containsExactly(false, true)
+                            assertThat(rows.map { it.deletion.dataFileId }).containsExactly(first.fileId, first.fileId)
+                            assertThat(rows.all { it.deletion.dataFileId == it.cursor.dataFileId }).isTrue()
                             assertThat(rows.map { it.deletion })
                                 .containsExactlyInAnyOrderElementsOf(
                                     c.getDeletionsBetween(first.tableId, first.snapshot, retired)
@@ -533,6 +537,7 @@ internal class TestSpec11DeletionPages {
                                 .isEqualTo(rows[0].deletion.currentDeletePath)
                             assertThat(rows[1].deletion.currentDeletePath).isNull()
                             val later = candidates(c, first.tableId, second, second).single().deletion
+                            assertThat(later.dataFileId).isEqualTo(first.fileId)
                             assertThat(later.snapshotId).isEqualTo(first.snapshot)
                             assertThat(later.previousDeletePath).isEqualTo(later.currentDeletePath)
                             assertThat(c.getDataFilesByIdsBatch(first.tableId, listOf(first.fileId)))
@@ -629,6 +634,8 @@ internal class TestSpec11DeletionPages {
                             assertThat(rows).hasSize(3)
                             assertThat(rows.map { it.cursor.snapshotId }).containsOnly(snapshot)
                             assertThat(rows.map { it.cursor.dataFileId }).doesNotHaveDuplicates()
+                            assertThat(rows.all { it.deletion.dataFileId == it.cursor.dataFileId }).isTrue()
+                            assertThat(rows.map { it.deletion.dataFileId }).doesNotHaveDuplicates()
                             assertThat(rows.map { it.deletion })
                                 .containsExactlyInAnyOrderElementsOf(
                                     c.getDeletionsBetween(table.tableId, snapshot, snapshot)
