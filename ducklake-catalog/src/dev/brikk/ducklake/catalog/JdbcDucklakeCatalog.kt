@@ -18,6 +18,7 @@ import com.fasterxml.uuid.impl.TimeBasedEpochGenerator
 import com.zaxxer.hikari.HikariConfig
 import com.zaxxer.hikari.HikariDataSource
 import dev.brikk.ducklake.catalog.SnapshotRange.activeAt
+import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_COLUMN
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_COLUMN_TAG
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DATA_FILE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DELETE_FILE
@@ -26,6 +27,7 @@ import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILE_PARTITION_
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILE_VARIANT_STATS
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_INLINED_DATA_TABLES
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_METADATA
+import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_PARTITION_INFO
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SCHEMA
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SCHEMA_VERSIONS
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SNAPSHOT
@@ -2543,6 +2545,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             return
         }
         executeWriteTransaction("rewrite data files for table $tableId", registersFiles = true) { tx ->
+            val ctx = tx.dsl()
+            val currentSnapshotId = tx.getCurrentSnapshotId()
             assertValidReadSnapshot(tx, readSnapshotId, "rewrite data files for table $tableId")
             assertActiveDataFilesVisibleAtRead(
                 tx,
@@ -2552,10 +2556,18 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                 "rewrite data files for table $tableId",
                 checkPartialMax = true,
             )
+            val rewriteChange = WriteChange.RewriteDelete(tableId, sourceDataFileIds)
+            if (currentSnapshotId > readSnapshotId) {
+                // Rewritten files and stats describe readSnapshotId. Run the conflict matrix across
+                // the caller's read→commit gap on every attempt, not merely from
+                // transactionStartSnapshotId (captured after materialization).
+                runConflictMatrix(ctx, listOf(rewriteChange), readSnapshotId, currentSnapshotId)
+            }
+            assertNoSchemaChangeAfterRead(tx, tableId, readSnapshotId)
             assertNoNewerDeleteOnRewriteSources(tx, sourceDataFileIds, readSnapshotId)
             val inlined = "ducklake_inlined_delete_$tableId"
-            if (reads.dynamicTableExists(tx.dsl(), inlined)) {
-                RewriteInlinedDeleteGuard.check(tx.dsl(), metadata, inlined, sourceDataFileIds, readSnapshotId)
+            if (reads.dynamicTableExists(ctx, inlined)) {
+                RewriteInlinedDeleteGuard.check(ctx, metadata, inlined, sourceDataFileIds, readSnapshotId)
             }
             val retired = sumActiveSourceStats(tx, tableId, sourceDataFileIds)
 
@@ -2570,8 +2582,8 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
 
             // Upstream's `rewrite_delete` compaction kind: LogicalConflictCheck verifies the sources
             // are still active at commit (stale-read aborts non-retryably); ConflictMatrix aborts on a
-            // concurrent drop / delete / compaction of the table, exactly as upstream does.
-            tx.recordChange(WriteChange.RewriteDelete(tableId, sourceDataFileIds))
+            // concurrent drop / alter / delete / compaction of the table.
+            tx.recordChange(rewriteChange)
         }
     }
 
@@ -2588,8 +2600,17 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         val file = DUCKLAKE_DATA_FILE.`as`("file")
         executeWriteTransaction("partial-rewrite data files for table $tableId", registersFiles = true) { tx ->
             val ctx = tx.dsl()
+            val currentSnapshotId = tx.getCurrentSnapshotId()
             assertValidReadSnapshot(tx, readSnapshotId, "partial-rewrite data files for table $tableId")
             validatePartialMergedFiles(tableId, mergedFiles, readSnapshotId)
+            val mergeChange = WriteChange.MergeAdjacent(tableId, sourceDataFileIds)
+            if (currentSnapshotId > readSnapshotId) {
+                // Rewritten files and stats describe readSnapshotId. Run the conflict matrix across
+                // the caller's read→commit gap on every attempt, not merely from
+                // transactionStartSnapshotId (captured after materialization).
+                runConflictMatrix(ctx, listOf(mergeChange), readSnapshotId, currentSnapshotId)
+            }
+            assertNoSchemaChangeAfterRead(tx, tableId, readSnapshotId)
             // Recheck eligibility on every attempt before registering output or deleting history.
             // Applying deletes requires the ordinary, end-snapshotting rewrite instead.
             assertNoNewerDeleteOnRewriteSources(tx, sourceDataFileIds, readSnapshotId)
@@ -2616,7 +2637,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             scheduleAndDeleteRewriteSources(tx, sourceDataFileIds)
             netRewriteStats(tx, tableId, retired)
             // Upstream's `merge_adjacent` compaction kind (see rewriteDataFiles for the conflict surface).
-            tx.recordChange(WriteChange.MergeAdjacent(tableId, sourceDataFileIds))
+            tx.recordChange(mergeChange)
         }
     }
 
@@ -2919,6 +2940,57 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
                     "operation read them (read snapshot $readSnapshotId). Committing would supersede " +
                     "those deletions with a delete file that does not contain them; re-plan from the " +
                     "current snapshot. This conflict is not retried.",
+            )
+        }
+    }
+
+    /**
+     * Independent schema-history guard for compaction ([rewriteDataFiles] /
+     * [rewriteDataFilesPartial]): native DuckDB's `ducklake_expire_snapshots` deletes
+     * `ducklake_snapshot_changes` rows for expired snapshots, so an expired `ALTER TABLE` marker in
+     * `(readSnapshotId, currentSnapshotId]` would otherwise slip past [ConflictMatrix]. Bounded
+     * `LIMIT 1` probes on `ducklake_column`, `ducklake_partition_info`, and
+     * `ducklake_schema_versions` catch any schema or partition evolution for [tableId] after
+     * [readSnapshotId] regardless of change-log retention.
+     */
+    private fun assertNoSchemaChangeAfterRead(tx: DucklakeWriteTransaction, tableId: Long, readSnapshotId: Long) {
+        val ctx = tx.dsl()
+        val col = DUCKLAKE_COLUMN.`as`("col")
+        val part = DUCKLAKE_PARTITION_INFO.`as`("part")
+        val schver = DUCKLAKE_SCHEMA_VERSIONS.`as`("schver")
+        val changedTable = when {
+            metadata.fetchOne(
+                ctx,
+                ctx.selectOne()
+                    .from(col)
+                    .where(col.TABLE_ID.eq(tableId))
+                    .and(col.BEGIN_SNAPSHOT.gt(readSnapshotId).or(col.END_SNAPSHOT.gt(readSnapshotId)))
+                    .limit(1),
+            ) != null -> "ducklake_column"
+            metadata.fetchOne(
+                ctx,
+                ctx.selectOne()
+                    .from(part)
+                    .where(part.TABLE_ID.eq(tableId))
+                    .and(part.BEGIN_SNAPSHOT.gt(readSnapshotId).or(part.END_SNAPSHOT.gt(readSnapshotId)))
+                    .limit(1),
+            ) != null -> "ducklake_partition_info"
+            metadata.fetchOne(
+                ctx,
+                ctx.selectOne()
+                    .from(schver)
+                    .where(schver.TABLE_ID.eq(tableId))
+                    .and(schver.BEGIN_SNAPSHOT.gt(readSnapshotId))
+                    .limit(1),
+            ) != null -> "ducklake_schema_versions"
+            else -> null
+        }
+        if (changedTable != null) {
+            throw LogicalConflictException(
+                "Transaction conflict - attempting to compact table (id=$tableId) - but another " +
+                    "transaction altered its schema/partition metadata ($changedTable) after read " +
+                    "snapshot $readSnapshotId. This conflict is not retried (re-running with the " +
+                    "same payload would fail identically).",
             )
         }
     }

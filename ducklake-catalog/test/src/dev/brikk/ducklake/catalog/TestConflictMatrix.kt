@@ -79,10 +79,22 @@ class TestConflictMatrix {
     fun compactionRows() {
         for (mine in listOf(rewrite, merge)) {
             conflicts(mine, "dropped_table:7")
+            // Stricter than upstream (documented on ConflictMatrix.checkCompaction).
+            conflicts(mine, "altered_table:7")
             conflicts(mine, "deleted_from_table:7")
             conflicts(mine, "merge_adjacent:7")
             conflicts(mine, "rewrite_delete:7")
-            noConflict(mine, "inserted_into_table:7", "altered_table:7", "inlined_insert:7", "inline_flush:7")
+            noConflict(
+                mine,
+                "inserted_into_table:7",
+                "inlined_insert:7",
+                "inline_flush:7",
+                "altered_table:8",
+                "deleted_from_table:8",
+                "dropped_table:8",
+                "merge_adjacent:8",
+                "rewrite_delete:8",
+            )
         }
     }
 

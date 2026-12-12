@@ -198,8 +198,9 @@ internal class TestPartialRewriteInvariants {
                     assertThat(after.getValue("split-b.parquet").beginSnapshot).isEqualTo(sB)
                     assertThat(after.getValue("split-b.parquet").partialMax).isEqualTo(sB)
 
-                    // 10. Ordinary rewrite of partial source [sA, sC] planned at sB (< partial_max sC) is rejected;
-                    // planning at sC (or later) succeeds.
+                    // 10. Ordinary rewrite of partial source [sA, sC] planned at sB (< partial_max sC) is rejected
+                    // on partial_max; planning at sC predates the merge_adjacent commit at beforePartialOrd and
+                    // conflicts; planning at beforePartialOrd succeeds.
                     val beforePartialOrd = c.currentSnapshotId
                     assertThatThrownBy {
                         c.rewriteDataFiles(
@@ -213,11 +214,23 @@ internal class TestPartialRewriteInvariants {
                         .hasMessageContaining("partial_max")
                     assertThat(c.currentSnapshotId).isEqualTo(beforePartialOrd)
 
+                    assertThatThrownBy {
+                        c.rewriteDataFiles(
+                            tid,
+                            setOf(partialAc.dataFileId),
+                            listOf(frag("ord-pre-merge.parquet", cid, 4L)),
+                            sC,
+                        )
+                    }
+                        .isInstanceOf(LogicalConflictException::class.java)
+                        .hasMessageContaining("compacted it")
+                    assertThat(c.currentSnapshotId).isEqualTo(beforePartialOrd)
+
                     c.rewriteDataFiles(
                         tid,
                         setOf(partialAc.dataFileId),
                         listOf(frag("ord-full-partial.parquet", cid, 4L)),
-                        sC,
+                        beforePartialOrd,
                     )
                     assertThat(c.currentSnapshotId).isEqualTo(beforePartialOrd + 1)
 

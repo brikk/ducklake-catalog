@@ -20,9 +20,10 @@ package dev.brikk.ducklake.catalog
  *
  * Port of upstream `DuckLakeTransactionState::CheckForConflicts` (ducklake v1.5,
  * `src/storage/ducklake_transaction_state.cpp`, the loops following the created-table name
- * check). Keep the upstream entries in sync; the deliberately stricter flush checks are
- * documented on [checkFlushedInlinedData]. Flush payloads are materialized before the metadata
- * transaction, and this library records TRUNCATE's inlined deletions as `deleted_from_table`.
+ * check). Keep the upstream entries in sync; the deliberately stricter flush and compaction
+ * checks are documented on [checkFlushedInlinedData] and [checkCompaction]. Both flush and
+ * compaction payloads are materialized before the metadata transaction, and this library records
+ * TRUNCATE's inlined deletions as `deleted_from_table`.
  *
  * Complements [LogicalConflictCheck] (which is state-based, per-call args):
  * this check catches dueling-name commits (two concurrent
@@ -205,9 +206,13 @@ internal object ConflictMatrix {
     // upstream: `for (table_id : changes.tables_merge_adjacent)` and `tables_rewrite_delete` — the
     // two compaction kinds share one row: conflicts with drop, with any DELETE on the table (a
     // delete file added to a source after the compaction read it would be lost), and with another
-    // compaction. NOT with inserts or alters — files carry field ids and a new file is unaffected.
+    // compaction. Stricter than upstream: also conflicts with `altered_table`, because rewritten
+    // Parquet files and column stats are materialized at `readSnapshotId` before the metadata
+    // transaction; an intervening ALTER (e.g., FLOAT -> DOUBLE) would otherwise register stale
+    // physical/schema metadata.
     private fun checkCompaction(tableId: Long, other: InterveningChanges) {
         conflictIfMember(tableId, other.droppedTables, "compact table", "dropped it")
+        conflictIfMember(tableId, other.alteredTables, "compact table", "altered it")
         conflictIfMember(tableId, other.tablesDeletedFrom, "compact table", "deleted from it")
         conflictIfMember(tableId, other.tablesMergeAdjacent, "compact table", "compacted it")
         conflictIfMember(tableId, other.tablesRewriteDelete, "compact table", "compacted it")
