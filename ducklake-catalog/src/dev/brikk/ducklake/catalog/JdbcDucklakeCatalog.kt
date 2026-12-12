@@ -936,6 +936,13 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         predicate: ColumnRangePredicate,
     ): List<Long> = rangePruning.findDataFileIdsInRange(tableId, snapshotId, predicate)
 
+    internal fun findDataFileIdsInRange(
+        tableId: Long,
+        snapshotId: Long,
+        predicate: ColumnRangePredicate,
+        pageSize: Int,
+    ): List<Long> = rangePruning.findDataFileIdsInRange(tableId, snapshotId, predicate, pageSize)
+
     override fun getTableStats(tableId: Long): DucklakeTableStats? = statistics.getTableStats(tableId)
 
     override fun getColumnStats(tableId: Long, snapshotId: Long): List<DucklakeColumnStats> =
