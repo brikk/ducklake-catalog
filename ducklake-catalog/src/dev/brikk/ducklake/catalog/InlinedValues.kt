@@ -133,59 +133,81 @@ object InlinedValues {
         budget: StrictBudget? = null,
     ): Any {
         val t = type.type
-        if (strict) requireStrictStorage(raw, t)
+        if (strict && t == "null") throw DucklakeCatalogCorruptionException("Non-NULL value in logical NULL storage")
         return when {
-            t == "boolean" -> toBoolean(raw)
-            t in INTEGER_RANGES -> integer(raw, t)
+            t == "boolean" -> toBoolean(raw, strict)
+            t in INTEGER_RANGES -> integer(raw, t, strict)
             t == "float32" -> toFloat32(raw, strict)
             t == "float64" -> toFloat64(raw, strict)
-            t.startsWith("decimal") -> toBigDecimal(raw)
+            t.startsWith("decimal") -> toBigDecimal(raw, strict)
             t in TEXT_TYPES -> toText(raw, strict)
-            t == "blob" -> toBytes(raw)
-            t == "uuid" -> toUuid(raw)
-            isTemporal(t) -> decodeTemporal(raw, t)
+            t == "blob" -> toBytes(raw, strict)
+            t == "uuid" -> toUuid(raw, strict)
+            isTemporal(t) -> decodeTemporal(raw, t, strict)
             DucklakeTypeNames.isNested(t) -> decodeNested(raw, type, strict, budget)
             else -> raw // unknown / unsupported type: pass through untouched
         }
     }
 
-    private fun requireStrictStorage(raw: Any, t: String) {
-        if (t == "null") throw DucklakeCatalogCorruptionException("Non-NULL value in logical NULL storage")
-        if (raw is String && t in DucklakeTypeNames.ZONED_TYPES) {
-            val nonfinite = raw.trim().lowercase(Locale.ROOT) in INFINITIES
-            require(nonfinite || InlinedTemporalValues.hasExplicitOffset(raw)) { "missing explicit temporal offset" }
-        }
+    private fun requireStrictOffset(text: String, strict: Boolean) {
+        if (!strict) return
+        val nonfinite = text.trim().lowercase(Locale.ROOT) in INFINITIES
+        require(nonfinite || InlinedTemporalValues.hasExplicitOffset(text)) { "missing explicit temporal offset" }
     }
 
     private fun isTemporal(t: String): Boolean =
         t in DucklakeTypeNames.TEMPORAL_TYPES || t == "interval" || t.startsWith("timestamp")
 
-    private fun decodeTemporal(raw: Any, t: String): Any =
+    private fun decodeTemporal(raw: Any, t: String, strict: Boolean): Any =
         when {
-            t == "date" -> toLocalDate(raw)
-            t == "time" || t == "time_ns" -> toLocalTime(raw)
-            t == "timetz" -> toOffsetTime(raw)
-            t in DucklakeTypeNames.ZONED_TIMESTAMP_UNITS -> toOffsetDateTime(raw)
-            t == "interval" -> toInterval(raw)
-            else -> toLocalDateTime(raw)
+            t == "date" -> toLocalDate(raw, strict)
+            t == "time" || t == "time_ns" -> toLocalTime(raw, strict)
+            t == "timetz" -> toOffsetTime(raw, strict)
+            t in DucklakeTypeNames.ZONED_TIMESTAMP_UNITS -> toOffsetDateTime(raw, strict)
+            t == "interval" -> toInterval(raw, strict)
+            else -> toLocalDateTime(raw, strict)
         }
 
     private val TEXT_TYPES = setOf("varchar", "json")
 
     private fun toFloat32(raw: Any, strict: Boolean): Float =
-        toDouble(raw).toFloat().also { requireFloatTextInRange(raw, it.isInfinite(), strict) }
+        if (raw is Number) {
+            raw.toDouble().toFloat()
+        }
+        else {
+            val s = toText(raw, strict)
+            parseDoubleText(s).toFloat().also { requireFloatTextInRange(s, it.isInfinite(), strict) }
+        }
 
     private fun toFloat64(raw: Any, strict: Boolean): Double =
-        toDouble(raw).also { requireFloatTextInRange(raw, it.isInfinite(), strict) }
+        if (raw is Number) {
+            raw.toDouble()
+        }
+        else {
+            val s = toText(raw, strict)
+            parseDoubleText(s).also { requireFloatTextInRange(s, it.isInfinite(), strict) }
+        }
 
-    private fun toBigDecimal(raw: Any): BigDecimal = raw as? BigDecimal ?: BigDecimal(text(raw))
+    private fun toBigDecimal(raw: Any, strict: Boolean): BigDecimal =
+        raw as? BigDecimal ?: BigDecimal(toText(raw, strict))
 
-    private fun toUuid(raw: Any): UUID = raw as? UUID ?: UUID.fromString(text(raw))
+    private fun toUuid(raw: Any, strict: Boolean): UUID =
+        raw as? UUID ?: UUID.fromString(toText(raw, strict))
 
     private fun toText(raw: Any, strict: Boolean): String = when {
         strict && raw is ByteArray -> strictUtf8(raw)
-        strict && raw is java.sql.Blob -> strictUtf8(raw.getBytes(1, raw.length().toInt()))
+        strict && raw is java.sql.Blob -> strictUtf8(blobBytes(raw, strict = true))
         else -> text(raw)
+    }
+
+    private fun blobBytes(raw: java.sql.Blob, strict: Boolean): ByteArray {
+        val length = raw.length()
+        if (strict && length > Spec11InlineValues.MAX_BYTES) {
+            throw DucklakeInvalidOperationException(
+                "Inline value exceeds the ${Spec11InlineValues.MAX_BYTES}-character/byte budget",
+            )
+        }
+        return raw.getBytes(1, length.toInt())
     }
 
     private fun strictUtf8(raw: ByteArray): String = try {
@@ -196,9 +218,9 @@ object InlinedValues {
 
     private val INFINITIES = setOf("infinity", "+infinity", "-infinity")
 
-    private fun requireFloatTextInRange(raw: Any, infinite: Boolean, strict: Boolean) {
-        if (strict && infinite && raw is String) {
-            require(raw.trim().lowercase(Locale.ROOT) in INFINITIES + setOf("inf", "+inf", "-inf")) {
+    private fun requireFloatTextInRange(text: String, infinite: Boolean, strict: Boolean) {
+        if (strict && infinite) {
+            require(text.trim().lowercase(Locale.ROOT) in INFINITIES + setOf("inf", "+inf", "-inf")) {
                 "finite floating-point text overflows its declared type"
             }
         }
@@ -212,11 +234,11 @@ object InlinedValues {
             else -> raw.toString()
         }
 
-    private fun toBoolean(raw: Any): Boolean =
+    private fun toBoolean(raw: Any, strict: Boolean): Boolean =
         when (raw) {
             is Boolean -> raw
             is Number -> raw.toLong() != 0L
-            else -> when (text(raw).trim().lowercase(Locale.ROOT)) {
+            else -> when (toText(raw, strict).trim().lowercase(Locale.ROOT)) {
                 "true", "t", "1" -> true
                 "false", "f", "0" -> false
                 else -> throw IllegalArgumentException("not a boolean")
@@ -231,8 +253,8 @@ object InlinedValues {
         }
 
     /** `Int` up to 32 signed bits, `Long` up to 64 signed or 32 unsigned bits, `BigInteger` beyond. */
-    private fun integer(raw: Any, type: String): Any {
-        val value = checkedInteger(raw, type)
+    private fun integer(raw: Any, type: String, strict: Boolean): Any {
+        val value = checkedInteger(raw, type, strict)
         return when (type) {
             "int8", "int16", "int32" -> value.intValueExact()
             "int64", "uint8", "uint16", "uint32" -> value.longValueExact()
@@ -241,36 +263,33 @@ object InlinedValues {
     }
 
     /** The integer value of [raw], verified to lie within the declared DuckLake integer type's range. */
-    private fun checkedInteger(raw: Any, type: String): BigInteger {
-        val v = toBigInteger(raw)
+    private fun checkedInteger(raw: Any, type: String, strict: Boolean): BigInteger {
+        val v = toBigInteger(raw, strict)
         val (lo, hi) = INTEGER_RANGES.getValue(type)
         require(v >= lo && v <= hi) { "$v is out of range for $type [$lo, $hi]" }
         return v
     }
 
-    private fun toBigInteger(raw: Any): BigInteger =
+    private fun toBigInteger(raw: Any, strict: Boolean): BigInteger =
         when (raw) {
             is BigInteger -> raw
             is BigDecimal -> raw.toBigIntegerExact()
             is Int, is Long, is Short, is Byte -> BigInteger.valueOf((raw as Number).toLong())
-            else -> BigInteger(text(raw).trim())
+            else -> BigInteger(toText(raw, strict).trim())
         }
 
-    private fun toDouble(raw: Any): Double =
-        when (raw) {
-            is Number -> raw.toDouble()
-            else -> when (val s = text(raw).trim().lowercase(Locale.ROOT)) {
-                "nan" -> Double.NaN
-                "inf", "infinity", "+inf", "+infinity" -> Double.POSITIVE_INFINITY
-                "-inf", "-infinity" -> Double.NEGATIVE_INFINITY
-                else -> s.toDouble()
-            }
+    private fun parseDoubleText(text: String): Double =
+        when (val s = text.trim().lowercase(Locale.ROOT)) {
+            "nan" -> Double.NaN
+            "inf", "infinity", "+inf", "+infinity" -> Double.POSITIVE_INFINITY
+            "-inf", "-infinity" -> Double.NEGATIVE_INFINITY
+            else -> s.toDouble()
         }
 
-    private fun toBytes(raw: Any): ByteArray =
+    private fun toBytes(raw: Any, strict: Boolean): ByteArray =
         when (raw) {
             is ByteArray -> raw
-            is java.sql.Blob -> raw.getBytes(1, raw.length().toInt())
+            is java.sql.Blob -> blobBytes(raw, strict)
             else -> decodeBlobText(raw.toString())
         }
 
@@ -306,45 +325,53 @@ object InlinedValues {
         }
     }
 
-    private fun toLocalDate(raw: Any): LocalDate =
+    private fun toLocalDate(raw: Any, strict: Boolean): LocalDate =
         when (raw) {
             is java.sql.Date -> raw.toLocalDate()
             is LocalDate -> raw
-            else -> InlinedTemporalValues.date(text(raw))
+            else -> InlinedTemporalValues.date(toText(raw, strict))
         }
 
-    private fun toLocalTime(raw: Any): LocalTime =
+    private fun toLocalTime(raw: Any, strict: Boolean): LocalTime =
         when (raw) {
             is LocalTime -> raw
             is java.sql.Time -> raw.toLocalTime()
-            else -> InlinedTemporalValues.time(text(raw))
+            else -> InlinedTemporalValues.time(toText(raw, strict))
         }
 
-    private fun toOffsetTime(raw: Any): OffsetTime =
+    private fun toOffsetTime(raw: Any, strict: Boolean): OffsetTime =
         when (raw) {
             is OffsetTime -> raw
             is java.sql.Time -> raw.toLocalTime().atOffset(ZoneOffset.UTC)
-            else -> InlinedTemporalValues.offsetTime(text(raw))
+            else -> {
+                val s = toText(raw, strict)
+                requireStrictOffset(s, strict)
+                InlinedTemporalValues.offsetTime(s)
+            }
         }
 
-    private fun toLocalDateTime(raw: Any): LocalDateTime =
+    private fun toLocalDateTime(raw: Any, strict: Boolean): LocalDateTime =
         when (raw) {
             is LocalDateTime -> raw
             is java.sql.Timestamp -> raw.toLocalDateTime()
             is OffsetDateTime -> raw.toLocalDateTime()
-            else -> InlinedTemporalValues.localTimestampText(text(raw))
+            else -> InlinedTemporalValues.localTimestampText(toText(raw, strict))
         }
 
-    private fun toOffsetDateTime(raw: Any): OffsetDateTime =
+    private fun toOffsetDateTime(raw: Any, strict: Boolean): OffsetDateTime =
         when (raw) {
             is OffsetDateTime -> raw.withOffsetSameInstant(ZoneOffset.UTC)
             is java.time.Instant -> raw.atOffset(ZoneOffset.UTC)
             is java.sql.Timestamp -> raw.toInstant().atOffset(ZoneOffset.UTC)
             is LocalDateTime -> raw.atOffset(ZoneOffset.UTC)
-            else -> InlinedTemporalValues.offsetTimestamp(text(raw))
+            else -> {
+                val s = toText(raw, strict)
+                requireStrictOffset(s, strict)
+                InlinedTemporalValues.offsetTimestamp(s)
+            }
         }
 
-    private fun toInterval(raw: Any): DucklakeInterval {
+    private fun toInterval(raw: Any, strict: Boolean): DucklakeInterval {
         if (raw is DucklakeInterval) return raw
         if (raw.javaClass.name == "com.gizmodata.quack.jdbc.message.IntervalValue") {
             try {
@@ -355,12 +382,12 @@ object InlinedValues {
                 throw DucklakeCatalogCorruptionException("Cannot read months/days/micros of a Quack IntervalValue", e)
             }
         }
-        return InlinedTemporalValues.interval(text(raw))
+        return InlinedTemporalValues.interval(toText(raw, strict))
     }
 
     private fun decodeNested(raw: Any, type: InlinedTypeNode, strict: Boolean, budget: StrictBudget?): Any {
         // Native driver objects (DuckDB backend) first; everything else is DuckDB's text form.
-        nativeNested(raw, type)?.let { native ->
+        nativeNested(raw, type, budget)?.let { native ->
             return decodeNativeNested(native, raw, type, strict, budget)
         }
         val parser = NestedTextParser(toText(raw, strict), strict, budget)
@@ -397,6 +424,8 @@ object InlinedValues {
         budget: StrictBudget?,
     ): List<Any?> {
         require(type.children.size == 1) { "LIST type requires one element child" }
+        require(native.size >= 0) { "Negative LIST size" }
+        budget?.requireRemaining(native.size.toLong())
         val element = type.children[0]
         return native.map { decodeValue(it, element, strict, budget) }
     }
@@ -412,6 +441,7 @@ object InlinedValues {
                 it.name to decodeValue(native[it.name], it, false, null)
             }
         }
+        budget?.requireRemaining(type.children.size.toLong())
         val declared = HashMap<String, InlinedTypeNode>(type.children.size)
         for (child in type.children) {
             val folded = Spec11InlineTypes.identifierKey(child.name)
@@ -442,6 +472,8 @@ object InlinedValues {
         budget: StrictBudget?,
     ): LinkedHashMap<Any?, Any?> {
         require(type.children.size == 2) { "MAP type requires key and value children" }
+        require(native.size >= 0) { "Negative MAP size" }
+        budget?.requireRemaining(native.size.toLong() * 2L)
         val out = LinkedHashMap<Any?, Any?>(native.size)
         val identities = if (strict) HashSet<Any>(native.size) else null
         for ((rawKey, rawValue) in native) {
@@ -450,7 +482,7 @@ object InlinedValues {
             if (strict) {
                 val nonNullKey = requireNotNull(key) { "NULL MAP key" }
                 require(!out.containsKey(nonNullKey)) { "duplicate MAP key" }
-                require(identities!!.add(Spec11InlineValues.keyIdentity(nonNullKey))) { "duplicate MAP key" }
+                require(identities!!.add(Spec11InlineValues.keyIdentity(nonNullKey))) { "duplicate normalized MAP key" }
             }
             out[key] = decodeValue(rawValue, type.children[1], strict, budget)
         }
@@ -462,9 +494,13 @@ object InlinedValues {
      * standard `java.sql.Struct`, `java.util.Map`, `List`, and DuckDB's `DuckDBStruct` (`getMap()`) /
      * `DuckDBMap` — reached by reflection so the catalog does not depend on the DuckDB driver at compile time.
      */
-    private fun nativeNested(raw: Any, type: InlinedTypeNode): Any? =
+    private fun nativeNested(raw: Any, type: InlinedTypeNode, budget: StrictBudget?): Any? =
         when {
-            raw is java.sql.Array -> (raw.array as Array<*>).toList()
+            raw is java.sql.Array -> {
+                val array = raw.array as Array<*>
+                budget?.requireRemaining(array.size.toLong())
+                array.asList()
+            }
             raw is Map<*, *> -> raw
             raw is List<*> -> raw
             raw.javaClass.simpleName == "DuckDBStruct" -> {
@@ -474,7 +510,10 @@ object InlinedValues {
                 }
             }
             raw.javaClass.simpleName == "DuckDBArray" ->
-                (raw.javaClass.getMethod("getArray").invoke(raw) as? Array<*>)?.toList()
+                (raw.javaClass.getMethod("getArray").invoke(raw) as? Array<*>)?.let { array ->
+                    budget?.requireRemaining(array.size.toLong())
+                    array.asList()
+                }
             raw is java.sql.Struct -> standardStructFields(raw, type)
             else -> null
         }
@@ -505,6 +544,12 @@ object InlinedValues {
 
         fun spend() {
             if (++nodes > MAX_STRICT_NODES) {
+                throw DucklakeInvalidOperationException("Inline value node budget exceeded")
+            }
+        }
+
+        fun requireRemaining(count: Long) {
+            if (count > (MAX_STRICT_NODES - nodes).toLong()) {
                 throw DucklakeInvalidOperationException("Inline value node budget exceeded")
             }
         }
@@ -609,6 +654,7 @@ object InlinedValues {
         private fun parseMap(type: InlinedTypeNode): LinkedHashMap<Any?, Any?> {
             expect('{')
             val out = LinkedHashMap<Any?, Any?>()
+            val identities = if (strict) HashSet<Any>() else null
             skipWs()
             if (peek() == '}') {
                 pos++
@@ -618,9 +664,17 @@ object InlinedValues {
                 skipWs()
                 val nullKey = peekBareNull() || text.startsWith("NULL=", pos)
                 if (strict && nullKey) throw IllegalArgumentException("NULL MAP key")
-                val key = if (DucklakeTypeNames.isNested(type.children[0].type)) parseValue(type.children[0])
-                else readLeaf(type.children[0], key = true)
-                if (strict && out.containsKey(key)) throw IllegalArgumentException("duplicate MAP key")
+                val key = if (DucklakeTypeNames.isNested(type.children[0].type)) {
+                    parseValue(type.children[0])
+                } else {
+                    budget?.spend()
+                    readLeaf(type.children[0], key = true)
+                }
+                if (strict) {
+                    val nonNullKey = requireNotNull(key) { "NULL MAP key" }
+                    require(!out.containsKey(nonNullKey)) { "duplicate MAP key" }
+                    require(identities!!.add(Spec11InlineValues.keyIdentity(nonNullKey))) { "duplicate normalized MAP key" }
+                }
                 skipWs()
                 expect('=')
                 out[key] = parseValue(type.children[1])

@@ -93,11 +93,12 @@ internal object Spec11InlineValues {
         }
     }
 
-    /** Native scalar equality: binary content, NaN/signed-zero and normalized INTERVAL comparisons. */
+    /** Native scalar equality: binary content, NaN/signed-zero, numeric DECIMAL and normalized INTERVAL comparisons. */
     fun keyIdentity(key: Any): Any = when (key) {
         is ByteArray -> ByteBuffer.wrap(key).asReadOnlyBuffer()
         is Float -> if (key == 0.0f) 0.0f else key
         is Double -> if (key == 0.0) 0.0 else key
+        is BigDecimal -> if (key.compareTo(BigDecimal.ZERO) == 0) BigDecimal.ZERO else key.stripTrailingZeros()
         is DucklakeInterval -> intervalMicros(key)
         else -> key
     }

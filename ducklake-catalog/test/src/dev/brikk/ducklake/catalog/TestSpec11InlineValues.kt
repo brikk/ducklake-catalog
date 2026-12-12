@@ -21,6 +21,7 @@ import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.time.OffsetTime
 import java.time.ZoneOffset
+import javax.sql.rowset.serial.SerialBlob
 
 class TestSpec11InlineValues {
     class DuckDBStruct(private val fields: Map<Any?, Any?>) {
@@ -373,6 +374,168 @@ class TestSpec11InlineValues {
             assertThatThrownBy { Spec11InlineValues.decode(dupMapText, mapInt) }
                 .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
         }
+    }
+
+    @Test
+    fun strictBudgetRejectsOversizedCollectionsBeforeAllocationAndCountsTextMapScalarKeys() {
+        val listInt = InlinedTypeNode("list", "l", listOf(leaf("int32")))
+        val mapInt = InlinedTypeNode("map", "m", listOf(leaf("int32"), leaf("int32")))
+
+        // Huge virtual list/map whose size would OOM if preallocated before checking the 65536-node budget.
+        val impossibleList = object : AbstractList<Any?>() {
+            override val size: Int = Int.MAX_VALUE
+            override fun get(index: Int): Any? = throw AssertionError("must reject before reading elements")
+        }
+        val impossibleMap = object : AbstractMap<Any?, Any?>() {
+            override val size: Int = Int.MAX_VALUE
+            override val entries: MutableSet<MutableMap.MutableEntry<Any?, Any?>>
+                get() = throw AssertionError("must reject before iterating entries")
+        }
+        assertThatThrownBy { Spec11InlineValues.decode(impossibleList, listInt) }
+            .isInstanceOf(DucklakeInvalidOperationException::class.java)
+            .hasMessageContaining("budget")
+        assertThatThrownBy { Spec11InlineValues.decode(impossibleMap, mapInt) }
+            .isInstanceOf(DucklakeInvalidOperationException::class.java)
+            .hasMessageContaining("budget")
+
+        // JDBC java.sql.Array exceeding budget must fail without copying.
+        val oversizedJdbcArray = object : java.sql.Array {
+            private val backing = arrayOfNulls<Any?>(65537)
+            override fun getBaseTypeName(): String = "INTEGER"
+            override fun getBaseType(): Int = java.sql.Types.INTEGER
+            override fun getArray(): Any = backing
+            override fun getArray(map: MutableMap<String, Class<*>>?): Any = backing
+            override fun getArray(index: Long, count: Int): Any = throw UnsupportedOperationException()
+            override fun getArray(index: Long, count: Int, map: MutableMap<String, Class<*>>?): Any =
+                throw UnsupportedOperationException()
+            override fun getResultSet(): java.sql.ResultSet = throw UnsupportedOperationException()
+            override fun getResultSet(map: MutableMap<String, Class<*>>?): java.sql.ResultSet =
+                throw UnsupportedOperationException()
+            override fun getResultSet(index: Long, count: Int): java.sql.ResultSet =
+                throw UnsupportedOperationException()
+            override fun getResultSet(index: Long, count: Int, map: MutableMap<String, Class<*>>?): java.sql.ResultSet =
+                throw UnsupportedOperationException()
+            override fun free() {
+                // No resources held by the in-memory test array.
+            }
+        }
+        assertThatThrownBy { InlinedValues.decodeStrict(oversizedJdbcArray, listInt) }
+            .isInstanceOf(DucklakeInvalidOperationException::class.java)
+            .hasMessageContaining("budget")
+
+        // Invalid UTF-8 ByteArray/Blob rejected on non-blob textual leaves too.
+        val invalidUtf8 = byteArrayOf(0xff.toByte())
+        for (raw in listOf<Any>(invalidUtf8, SerialBlob(invalidUtf8))) {
+            assertThatThrownBy { decode(raw, "timetz") }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            assertThatThrownBy { decode(raw, "float32") }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        }
+
+        // Scalar map keys must be counted in NestedTextParser.parseMap just like native maps:
+        // 32768 entries = 1 root + 32768 keys + 32768 values = 65537 > 65536.
+        val overBudgetMapText = (0 until 32768).joinToString(",", "{", "}") { "$it=0" }
+        assertThatThrownBy { InlinedValues.decodeStrict(overBudgetMapText, mapInt) }
+            .isInstanceOf(DucklakeInvalidOperationException::class.java)
+            .hasMessageContaining("budget")
+
+        val atBudgetMapText = (0 until 32767).joinToString(",", "{", "}") { "$it=0" }
+        assertThat((InlinedValues.decodeStrict(atBudgetMapText, mapInt) as Map<*, *>).size).isEqualTo(32767)
+    }
+
+    @Test
+    fun strictByteArrayAndBlobTextualLeavesEnforceDomainChecksWhilePreservingActualBlobs() {
+        fun blob(text: String): java.sql.Blob = SerialBlob(text.toByteArray(Charsets.UTF_8))
+
+        // Zoned temporals without explicit offset must fail for ByteArray and Blob (top-level and nested).
+        val listTimeTz = InlinedTypeNode("list", "l", listOf(leaf("timetz")))
+        val structTsTz = InlinedTypeNode("struct", "s", listOf(InlinedTypeNode("timestamptz_ns", "ts")))
+        for (raw in listOf<Any>("12:34:56".toByteArray(), blob("12:34:56"))) {
+            assertThatThrownBy { decode(raw, "timetz") }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            assertThatThrownBy { Spec11InlineValues.decode(listOf(raw), listTimeTz) }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        }
+        for (raw in listOf<Any>("2020-01-01 00:00:00".toByteArray(), blob("2020-01-01 00:00:00"))) {
+            assertThatThrownBy { decode(raw, "timestamptz") }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            assertThatThrownBy { decode(raw, "timestamptz_ns") }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            assertThatThrownBy { Spec11InlineValues.decode(mapOf("ts" to raw), structTsTz) }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        }
+
+        // Valid explicit offsets and unsupported infinities keep their exact behavior for ByteArray/Blob.
+        for (raw in listOf<Any>("12:34:56+02".toByteArray(), blob("12:34:56+02"))) {
+            assertThat(decode(raw, "timetz")).isEqualTo(OffsetTime.of(12, 34, 56, 0, ZoneOffset.ofHours(2)))
+        }
+        assertThatThrownBy { decode("infinity".toByteArray(), "timestamptz") }
+            .isInstanceOf(DucklakeInvalidOperationException::class.java)
+
+        // Finite float text overflow must fail for ByteArray and Blob (top-level and nested).
+        val listFloat = InlinedTypeNode("list", "l", listOf(leaf("float32")))
+        for (raw in listOf<Any>("1e100".toByteArray(), blob("1e100"))) {
+            assertThatThrownBy { decode(raw, "float32") }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            assertThatThrownBy { Spec11InlineValues.decode(listOf(raw), listFloat) }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        }
+        for (raw in listOf<Any>("1e1000".toByteArray(), blob("1e1000"))) {
+            assertThatThrownBy { decode(raw, "float64") }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        }
+        for (raw in listOf<Any>("inf".toByteArray(), blob("inf"))) {
+            assertThat(decode(raw, "float32")).isEqualTo(Float.POSITIVE_INFINITY)
+        }
+
+        // Actual BLOB leaves (top-level and nested) preserve arbitrary non-UTF-8 bytes untouched.
+        val rawBinary = byteArrayOf(0x00, 0xff.toByte(), 0x7f)
+        assertThat(decode(rawBinary, "blob") as ByteArray).containsExactly(0x00, 0xff.toByte(), 0x7f)
+        assertThat(decode(SerialBlob(rawBinary), "blob") as ByteArray).containsExactly(0x00, 0xff.toByte(), 0x7f)
+        val listBlob = InlinedTypeNode("list", "l", listOf(leaf("blob")))
+        val decodedBlobs = Spec11InlineValues.decode(listOf(rawBinary, SerialBlob(rawBinary)), listBlob) as List<*>
+        assertThat(decodedBlobs[0] as ByteArray).containsExactly(0x00, 0xff.toByte(), 0x7f)
+        assertThat(decodedBlobs[1] as ByteArray).containsExactly(0x00, 0xff.toByte(), 0x7f)
+    }
+
+    @Test
+    fun directStrictDecodeRejectsDecimalAndNormalizedDuplicateMapKeysAcrossNativeAndTextPaths() {
+        val mapDecimal = InlinedTypeNode("map", "m", listOf(leaf("decimal(4,2)"), leaf("int32")))
+        assertThatThrownBy { InlinedValues.decodeStrict("{1.0=1,1.00=2}", mapDecimal) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy { InlinedValues.decodeStrict(linkedMapOf("1.0" to 1, "1.00" to 2), mapDecimal) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy {
+            InlinedValues.decodeStrict(linkedMapOf(BigDecimal("1.0") to 1, BigDecimal("1.00") to 2), mapDecimal)
+        }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy {
+            InlinedValues.decodeStrict(linkedMapOf(BigDecimal("0.0") to 1, BigDecimal("-0.00") to 2), mapDecimal)
+        }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThat(
+            InlinedValues.decodeStrict(linkedMapOf(BigDecimal("1.00") to 1, BigDecimal("1.10") to 2), mapDecimal)
+        ).isEqualTo(linkedMapOf(BigDecimal("1.00") to 1, BigDecimal("1.10") to 2))
+
+        // Direct strict projection path (InlinedReadProjections) also rejects decimal duplicates.
+        val projection = InlinedReadProjections.Projection(
+            fields = emptyList(),
+            types = listOf(mapDecimal),
+            transforms = listOf(null),
+            strict = true,
+        )
+        assertThatThrownBy {
+            projection.value(0, linkedMapOf(BigDecimal("1.0") to 1, BigDecimal("1.00") to 2), decode = true)
+        }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+
+        // Text maps also enforce keyIdentity normalization directly in decodeStrict.
+        val mapDouble = InlinedTypeNode("map", "m", listOf(leaf("float64"), leaf("int32")))
+        assertThatThrownBy { InlinedValues.decodeStrict("{-0.0=1,0.0=2}", mapDouble) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        val mapBlob = InlinedTypeNode("map", "m", listOf(leaf("blob"), leaf("int32")))
+        assertThatThrownBy { InlinedValues.decodeStrict("{\\x01=1,\\x01=2}", mapBlob) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
     }
 
     @Test
