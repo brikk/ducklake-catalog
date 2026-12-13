@@ -19,6 +19,11 @@ import org.jooq.Configuration
 import org.jooq.DSLContext
 import org.jooq.ExecuteContext
 import org.jooq.ExecuteListener
+import org.jooq.Record
+import org.jooq.RecordMapper
+import org.jooq.ResultQuery
+import org.jooq.SQLDialect
+import org.jooq.impl.DSL
 import org.jooq.impl.DefaultExecuteListenerProvider
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
@@ -570,6 +575,222 @@ internal class TestBoundedViewAndCommentReads {
                     },
                 )
             }
+        }
+    }
+
+    @Test
+    fun mysqlLongSharedPrefixTagsPageWithoutSkipsPastMaxSortLength() {
+        Spec11MySqlFixture().use { f ->
+            f.native("SELECT 1", version = "1.0")
+            val sortLength = f.rows("SELECT @@max_sort_length").single().single()!!.toInt()
+            // Build 25 distinct keys whose shared prefix strictly exceeds MySQL's max_sort_length.
+            val sharedPrefix = "p".repeat(maxOf(sortLength + 512, 2_048))
+            val expectedTags = LinkedHashMap<String, String>()
+            for (i in 25 downTo 1) {
+                expectedTags[sharedPrefix + "_%02d".format(Locale.ROOT, i)] = "val_$i"
+            }
+
+            val config = f.readerConfig().apply { enableFinal11Reads = false }
+            JdbcDucklakeCatalog(config).use { c ->
+                c.createSchema("long_prefix")
+                val schemaId = c.getSchema("long_prefix", c.currentSnapshotId)!!.schemaId
+                c.createView("long_prefix", "v", "SELECT 1", "trino", listOf("a"), expectedTags)
+                val snap = c.currentSnapshotId
+
+                c.viewReadLimits = ViewReadLimits(tagPageSize = 2)
+                assertThat(c.getView("long_prefix", "v", snap)!!.tags)
+                    .containsExactlyInAnyOrderEntriesOf(expectedTags)
+                assertThat(c.listViews(schemaId, snap).single().tags)
+                    .containsExactlyInAnyOrderEntriesOf(expectedTags)
+
+                c.viewReadLimits = ViewReadLimits(tagPageSize = 1)
+                assertThat(c.getView("long_prefix", "v", snap)!!.tags)
+                    .containsExactlyInAnyOrderEntriesOf(expectedTags)
+            }
+        }
+    }
+
+    @Test
+    fun mysqlLossyResultCharsetDecodesBoundedUtf8BytesLosslesslyAcrossPages() {
+        Spec11MySqlFixture().use { f ->
+            f.native("SELECT 1", version = "1.0")
+            val utf8Config = f.readerConfig().apply { enableFinal11Reads = false }
+            val sep = if ('?' in utf8Config.catalogDatabaseUrl!!) "&" else "?"
+            val win1252Url =
+                utf8Config.catalogDatabaseUrl +
+                    "${sep}characterEncoding=windows-1252&characterSetResults=latin1&connectionCollation=latin1_swedish_ci"
+            DriverManager.getConnection(
+                win1252Url,
+                utf8Config.catalogDatabaseUser,
+                utf8Config.catalogDatabasePassword,
+            ).use { conn ->
+                conn.createStatement().use { st ->
+                    st.executeQuery("SELECT @@character_set_results, convert(unhex('e99baa') using utf8mb4)").use { rs ->
+                        check(rs.next())
+                        assertThat(rs.getString(1)).isEqualTo("latin1")
+                        // Proves text results over this connection genuinely mangle non-Latin1 Unicode to '?'.
+                        assertThat(rs.getString(2)).isEqualTo("?")
+                    }
+                }
+            }
+            val lossyConfig = f.readerConfig().apply {
+                catalogDatabaseUrl = win1252Url
+                enableFinal11Reads = false
+            }
+
+            val unicodeTags = mapOf(
+                "?" to "question-keep",
+                "雪" to "snow-❄️",
+                "雪_2" to "snow-😀",
+                "α" to "alpha-α",
+                "β" to "beta-β",
+                "😀" to "smile-😀",
+            )
+            val unicodeSql = "SELECT '雪-❄️-😀' AS u"
+            val schemaId: Long
+            val tableId: Long
+            val colId: Long
+            val snap: Long
+            JdbcDucklakeCatalog(utf8Config).use { utf8 ->
+                utf8.createSchema("lossy_read")
+                schemaId = utf8.getSchema("lossy_read", utf8.currentSnapshotId)!!.schemaId
+                utf8.createView("lossy_read", "v_uni", unicodeSql, "trino", listOf("雪_col"), unicodeTags)
+                utf8.createTable(
+                    "lossy_read",
+                    "t_uni",
+                    listOf(TableColumnSpec.leaf("c1", "int32", true)),
+                    null,
+                    null,
+                )
+                tableId = utf8.getTable("lossy_read", "t_uni", utf8.currentSnapshotId)!!.tableId
+                colId = utf8.getTableColumns(tableId, utf8.currentSnapshotId).single().columnId
+                utf8.setTableComment(tableId, "table-雪-❄️")
+                utf8.setColumnComment(tableId, colId, "col-雪-😀")
+                snap = utf8.currentSnapshotId
+            }
+
+            JdbcDucklakeCatalog(lossyConfig).use { lossy ->
+                lossy.viewReadLimits = ViewReadLimits(viewPageSize = 1, tagPageSize = 2)
+                lossy.commentReadLimits = CommentReadLimits(pageSize = 1)
+                val got = lossy.getView("lossy_read", "v_uni", snap)!!
+                assertThat(got.sql).isEqualTo(unicodeSql)
+                assertThat(got.columnAliases).containsExactly("雪_col")
+                assertThat(got.tags).containsExactlyInAnyOrderEntriesOf(unicodeTags)
+                assertThat(lossy.listViews(schemaId, snap)).containsExactly(got)
+                assertThat(lossy.getTableComment(tableId, snap)).isEqualTo("table-雪-❄️")
+                assertThat(lossy.getColumnComments(tableId, snap)).containsExactlyEntriesOf(mapOf(colId to "col-雪-😀"))
+            }
+
+            assertThatThrownBy { CatalogTagKeys.decodeStrictUtf8("test", byteArrayOf(0xFF.toByte(), 0xFE.toByte())) }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                .hasMessageContaining("malformed UTF-8")
+        }
+    }
+
+    @Test
+    fun nonAdvancingOrOutOfOrderBackendPagesFailClosedWithCorruption() {
+        val ctx = DSL.using(SQLDialect.MYSQL)
+        var tagCalls = 0
+        val regressingTagMetadata = object : MetadataQuery by DirectMetadataQuery() {
+            override fun <T> fetch(dsl: DSLContext, query: ResultQuery<*>, mapper: RecordMapper<in Record, T>): List<T> {
+                val sql = dsl.renderInlined(query).lowercase(Locale.ENGLISH)
+                if (sql.contains("ducklake_view")) {
+                    val rec = ctx.newRecord(*query.fields())
+                    rec.fromArray(
+                        1L,
+                        java.util.UUID(0L, 1L),
+                        0L,
+                        "v".toByteArray(),
+                        "trino".toByteArray(),
+                        "SELECT 1".toByteArray(),
+                        "".toByteArray(),
+                        1L,
+                        null,
+                    )
+                    return listOf(mapper.map(rec)!!)
+                }
+                tagCalls++
+                val fields = query.fields()
+                fun tagRec(key: String): T {
+                    val rec = ctx.newRecord(*fields)
+                    rec.fromArray(1L, key.toByteArray(), "v".toByteArray())
+                    return mapper.map(rec)!!
+                }
+                // Pick two keys in ascending sha256 order for page 1, then repeat the first key on page 2.
+                val sorted = listOf("alpha", "beta").sortedBy { CatalogTagKeys.sha256Hex(it.toByteArray()) }
+                return if (tagCalls == 1) {
+                    listOf(tagRec(sorted[0]), tagRec(sorted[1]))
+                } else {
+                    listOf(tagRec(sorted[0]))
+                }
+            }
+        }
+        val reads = JdbcDucklakeViewReads(ctx, regressingTagMetadata, ViewReadLimits(tagPageSize = 1))
+        assertThatThrownBy { reads.getView(0L, "main", "v", 1L) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            .hasMessageContaining("cursor did not advance")
+    }
+
+    @Test
+    fun writePathsEnforcePerCellLimitsBeforeCreatingSnapshots(@TempDir directory: Path) {
+        val db = directory.resolve("write-limits.db")
+        NativeDucklake("ducklake:$db", directory.resolve("data"), version = "1.0").withConnection { }
+        JdbcDucklakeCatalog(DucklakeCatalogConfig().apply { catalogDatabaseUrl = "jdbc:duckdb:$db" }).use { c ->
+            c.createSchema("wl")
+            c.createView("wl", "base", "SELECT 1", "trino", listOf("a"), mapOf("k" to "v"))
+            c.createTable("wl", "t", listOf(TableColumnSpec.leaf("c1", "int32", true)), null, null)
+            val snapBefore = c.currentSnapshotId
+            val baseView = c.getView("wl", "base", snapBefore)!!
+            val pre = ViewMetadataPrecondition.fromRead(baseView, snapBefore)
+            val tableId = c.getTable("wl", "t", snapBefore)!!.tableId
+            val colId = c.getTableColumns(tableId, snapBefore).single().columnId
+
+            val tooLongName = "n".repeat(ViewReadLimits.DEFAULT_MAX_VIEW_NAME_CHARS + 1)
+            val tooLongDialect = "d".repeat(ViewReadLimits.DEFAULT_MAX_DIALECT_CHARS + 1)
+            val tooLongSql = "s".repeat(ViewReadLimits.DEFAULT_MAX_VIEW_SQL_CHARS + 1)
+            val tooLongAliases = listOf("a".repeat(ViewReadLimits.DEFAULT_MAX_COLUMN_ALIASES_CHARS))
+            val tooLongTagKey = "k".repeat(ViewReadLimits.DEFAULT_MAX_TAG_KEY_CHARS + 1)
+            val tooLongTagVal = "v".repeat(ViewReadLimits.DEFAULT_MAX_TAG_VALUE_CHARS + 1)
+            val tooLongComment = "c".repeat(CommentReadLimits.DEFAULT_MAX_COMMENT_CHARS + 1)
+
+            val rejectedWrites: List<() -> Unit> = listOf(
+                { c.createView("wl", tooLongName, "SELECT 1", "trino", emptyList(), emptyMap()) },
+                { c.createView("wl", "v", "SELECT 1", tooLongDialect, emptyList(), emptyMap()) },
+                { c.createView("wl", "v", tooLongSql, "trino", emptyList(), emptyMap()) },
+                { c.createView("wl", "v", "SELECT 1", "trino", tooLongAliases, emptyMap()) },
+                { c.createView("wl", "v", "SELECT 1", "trino", emptyList(), mapOf(tooLongTagKey to "v")) },
+                { c.createView("wl", "v", "SELECT 1", "trino", emptyList(), mapOf("k" to tooLongTagVal)) },
+                { c.renameView("wl", "base", "wl", tooLongName) },
+                { c.replaceViewMetadata("wl", "base", tooLongSql, "trino", emptyList(), emptyMap()) },
+                { c.replaceViewMetadata("wl", "base", "SELECT 1", tooLongDialect, emptyList(), emptyMap(), pre) },
+                { c.replaceViewMetadata("wl", "base", "SELECT 1", "trino", tooLongAliases, emptyMap(), pre) },
+                { c.replaceViewMetadata("wl", "base", "SELECT 1", "trino", emptyList(), mapOf("k" to tooLongTagVal), pre) },
+                { c.setViewTag("wl", "base", tooLongTagKey, "v", pre) },
+                { c.setViewTag("wl", "base", "k", tooLongTagVal, pre) },
+                { c.setTableComment(tableId, tooLongComment) },
+                { c.setColumnComment(tableId, colId, tooLongComment) },
+            )
+            for (write in rejectedWrites) {
+                assertThatThrownBy { write() }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("character limit")
+            }
+            assertThat(c.currentSnapshotId).isEqualTo(snapBefore)
+
+            // Exact maximum per-cell values are accepted and read back losslessly.
+            val exactSql = "s".repeat(ViewReadLimits.DEFAULT_MAX_VIEW_SQL_CHARS)
+            val exactTagKey = "k".repeat(ViewReadLimits.DEFAULT_MAX_TAG_KEY_CHARS)
+            val exactTagVal = "v".repeat(ViewReadLimits.DEFAULT_MAX_TAG_VALUE_CHARS)
+            val exactComment = "c".repeat(CommentReadLimits.DEFAULT_MAX_COMMENT_CHARS)
+            c.createView("wl", "exact", exactSql, "trino", listOf("a"), mapOf(exactTagKey to exactTagVal))
+            c.setTableComment(tableId, exactComment)
+            c.setColumnComment(tableId, colId, exactComment)
+            val snapAfter = c.currentSnapshotId
+            val exactRead = c.getView("wl", "exact", snapAfter)!!
+            assertThat(exactRead.sql).isEqualTo(exactSql)
+            assertThat(exactRead.tags).containsExactlyEntriesOf(mapOf(exactTagKey to exactTagVal))
+            assertThat(c.getTableComment(tableId, snapAfter)).isEqualTo(exactComment)
+            assertThat(c.getColumnComments(tableId, snapAfter)).containsExactlyEntriesOf(mapOf(colId to exactComment))
         }
     }
 

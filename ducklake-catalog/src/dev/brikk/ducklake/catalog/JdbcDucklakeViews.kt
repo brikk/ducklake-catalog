@@ -24,19 +24,23 @@ import org.jooq.Record
 import org.jooq.SQLDialect
 import org.jooq.impl.DSL
 import org.jooq.impl.SQLDataType
+import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Arrays
 import java.util.HexFormat
 import java.util.Locale
 import java.util.UUID
 
 /**
- * Exact, collation- and client-charset-independent UTF-8 byte helpers for `ducklake_tag.key` and
- * `ducklake_column_tag.key`. Ensures case-sensitive and trailing-space-sensitive equality and
- * strict total bytewise ordering across DuckDB, PostgreSQL, and MySQL (including `latin1`,
- * `*_ci`, PAD SPACE collations, and lossy client encodings).
+ * Exact, collation- and client-charset-independent UTF-8 byte helpers for `ducklake_tag.key`,
+ * `ducklake_column_tag.key`, and bounded text columns. Ensures case-sensitive and
+ * trailing-space-sensitive equality, deterministic total ordering immune to MySQL
+ * `max_sort_length` truncation on `TEXT`/`BLOB`, and lossless UTF-8 retrieval even under lossy
+ * MySQL client encodings (`characterEncoding=windows-1252`).
  */
 internal object CatalogTagKeys {
     private val HEX_FORMAT: HexFormat = HexFormat.of()
@@ -58,15 +62,74 @@ internal object CatalogTagKeys {
     fun equalsExact(ctx: DSLContext, keyField: Field<String>, tagKey: String): Condition =
         keyBytes(ctx, keyField).eq(literalBytes(ctx, tagKey))
 
-    fun mySqlUtf8Bytes(text: String): Field<ByteArray> =
-        if (text.isEmpty()) {
+    fun mySqlKeyHash(keyBytesField: Field<ByteArray>): Field<ByteArray> =
+        DSL.field("cast(sha2({0}, 256) as binary(64))", SQLDataType.BINARY, keyBytesField)
+
+    fun mySqlLiteralKeyHash(sha256Hex: String): Field<ByteArray> =
+        DSL.field("cast({0} as binary(64))", SQLDataType.BINARY, DSL.`val`(sha256Hex))
+
+    fun mySqlRawBytes(bytes: ByteArray): Field<ByteArray> =
+        if (bytes.isEmpty()) {
             DSL.field("unhex('')", SQLDataType.VARBINARY)
         } else {
-            DSL.field("unhex({0})", SQLDataType.VARBINARY, DSL.`val`(utf8Hex(text)))
+            DSL.field("unhex({0})", SQLDataType.VARBINARY, DSL.`val`(HEX_FORMAT.formatHex(bytes)))
         }
+
+    fun mySqlUtf8Bytes(text: String): Field<ByteArray> =
+        mySqlRawBytes(JdbcDucklakeViewChanges.encodeStrictUtf8("text", text))
 
     fun utf8Hex(text: String): String =
         HEX_FORMAT.formatHex(JdbcDucklakeViewChanges.encodeStrictUtf8("text", text))
+
+    fun sha256Hex(bytes: ByteArray): String =
+        HEX_FORMAT.formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
+
+    fun boundedTextField(ctx: DSLContext, field: Field<String>, cap: Int, alias: String): Field<*> =
+        if (ctx.dialect().family() == SQLDialect.MYSQL) {
+            DSL.field(
+                "cast(convert({0} using utf8mb4) as binary)",
+                SQLDataType.VARBINARY,
+                DSL.substring(field, 1, cap + 1),
+            ).`as`(alias)
+        } else {
+            DSL.substring(field, 1, cap + 1).`as`(alias)
+        }
+
+    fun readBoundedText(record: Record, field: Field<*>, label: String): String? {
+        val value = record.get(field) ?: return null
+        return when (value) {
+            is String -> value
+            is ByteArray -> decodeStrictUtf8(label, value)
+            else -> throw DucklakeCatalogCorruptionException(
+                "Catalog corruption: unexpected value type for $label (${value.javaClass.name})",
+            )
+        }
+    }
+
+    fun readBoundedTextWithBytes(record: Record, field: Field<*>, label: String): Pair<String, ByteArray>? {
+        val value = record.get(field) ?: return null
+        return when (value) {
+            is ByteArray -> decodeStrictUtf8(label, value) to value
+            is String -> value to value.toByteArray(StandardCharsets.UTF_8)
+            else -> throw DucklakeCatalogCorruptionException(
+                "Catalog corruption: unexpected value type for $label (${value.javaClass.name})",
+            )
+        }
+    }
+
+    fun decodeStrictUtf8(label: String, bytes: ByteArray): String {
+        val decoder = StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        try {
+            return decoder.decode(ByteBuffer.wrap(bytes)).toString()
+        } catch (e: CharacterCodingException) {
+            throw DucklakeCatalogCorruptionException(
+                "Catalog corruption: $label contains malformed UTF-8 bytes",
+                e,
+            )
+        }
+    }
 }
 
 /** Internal SQL paging and cumulative resource limits for bounded view and view-tag reads. */
@@ -129,6 +192,8 @@ internal class JdbcDucklakeViewReads(
     private val limits: ViewReadLimits = ViewReadLimits.DEFAULT,
     private val checkActive: () -> Unit = {},
 ) {
+    private val isMySql: Boolean = ctx.dialect().family() == SQLDialect.MYSQL
+
     private data class RawViewRow(
         val viewId: Long?,
         val viewUuid: UUID?,
@@ -141,16 +206,26 @@ internal class JdbcDucklakeViewReads(
         val endSnapshot: Long?,
     )
 
-    private data class RawTagRow(
-        val objectId: Long,
-        val key: String,
-        val value: String?,
-    )
+    private interface TagKeyPosition {
+        val objectId: Long
+        val keyBytes: ByteArray
+        val keyHash: String?
+    }
 
-    private data class TagCursor(
-        val objectId: Long,
+    private class RawTagRow(
+        override val objectId: Long,
         val key: String,
-    )
+        override val keyBytes: ByteArray,
+        override val keyHash: String?,
+        val value: String?,
+    ) : TagKeyPosition
+
+    private class TagCursor(
+        override val objectId: Long,
+        val key: String,
+        override val keyBytes: ByteArray,
+        override val keyHash: String?,
+    ) : TagKeyPosition
 
     fun listViews(schemaId: Long, snapshotId: Long): List<DucklakeView> {
         val views = ArrayList<DucklakeView>()
@@ -167,7 +242,7 @@ internal class JdbcDucklakeViewReads(
                 hasMore = false
             } else {
                 val validatedIds = rows.map { requireViewId(it.viewId, snapshotId) }
-                checkDuplicateViewIds(validatedIds, snapshotId)
+                checkViewIdOrderAndProgress(validatedIds, afterViewId, snapshotId)
                 if (remainingViews == 0 || rows.size > remainingViews) {
                     budgetExceeded("View listing for schema $schemaId exceeds the ${limits.maxViews} view budget")
                 }
@@ -266,10 +341,10 @@ internal class JdbcDucklakeViewReads(
     }
 
     private data class BoundedViewFields(
-        val viewName: Field<String>,
-        val dialect: Field<String>,
-        val sql: Field<String>,
-        val columnAliases: Field<String>,
+        val viewName: Field<*>,
+        val dialect: Field<*>,
+        val sql: Field<*>,
+        val columnAliases: Field<*>,
     )
 
     private fun boundedViewFields(view: DucklakeViewTable, remainingChars: Long): BoundedViewFields {
@@ -278,10 +353,10 @@ internal class JdbcDucklakeViewReads(
         val sqlCap = sqlCap(limits.maxViewSqlChars, remainingChars)
         val aliasesCap = sqlCap(limits.maxColumnAliasesChars, remainingChars)
         return BoundedViewFields(
-            viewName = DSL.substring(view.VIEW_NAME, 1, nameCap + 1).`as`("view_name"),
-            dialect = DSL.substring(view.DIALECT, 1, dialectCap + 1).`as`("view_dialect"),
-            sql = DSL.substring(view.SQL, 1, sqlCap + 1).`as`("view_sql"),
-            columnAliases = DSL.substring(view.COLUMN_ALIASES, 1, aliasesCap + 1).`as`("view_column_aliases"),
+            viewName = CatalogTagKeys.boundedTextField(ctx, view.VIEW_NAME, nameCap, "view_name"),
+            dialect = CatalogTagKeys.boundedTextField(ctx, view.DIALECT, dialectCap, "view_dialect"),
+            sql = CatalogTagKeys.boundedTextField(ctx, view.SQL, sqlCap, "view_sql"),
+            columnAliases = CatalogTagKeys.boundedTextField(ctx, view.COLUMN_ALIASES, aliasesCap, "view_column_aliases"),
         )
     }
 
@@ -290,10 +365,10 @@ internal class JdbcDucklakeViewReads(
             viewId = r.get(view.VIEW_ID),
             viewUuid = r.get(view.VIEW_UUID),
             schemaId = r.get(view.SCHEMA_ID),
-            viewName = r.get(fields.viewName),
-            dialect = r.get(fields.dialect),
-            sql = r.get(fields.sql),
-            columnAliases = r.get(fields.columnAliases),
+            viewName = CatalogTagKeys.readBoundedText(r, fields.viewName, "ducklake_view.view_name"),
+            dialect = CatalogTagKeys.readBoundedText(r, fields.dialect, "ducklake_view.dialect"),
+            sql = CatalogTagKeys.readBoundedText(r, fields.sql, "ducklake_view.sql"),
+            columnAliases = CatalogTagKeys.readBoundedText(r, fields.columnAliases, "ducklake_view.column_aliases"),
             beginSnapshot = r.get(view.BEGIN_SNAPSHOT),
             endSnapshot = r.get(view.END_SNAPSHOT),
         )
@@ -380,7 +455,7 @@ internal class JdbcDucklakeViewReads(
             if (rows.isEmpty()) {
                 hasMore = false
             } else {
-                checkDuplicateTagKeys(rows, sqlKeyCap, snapshotId)
+                checkTagPageOrderAndProgress(rows, after, sqlKeyCap, snapshotId)
                 if (remainingTags == 0 || rows.size > remainingTags) {
                     budgetExceeded("View tags exceed the ${limits.maxViewTags} tag budget")
                 }
@@ -389,7 +464,7 @@ internal class JdbcDucklakeViewReads(
                 consumeTagPage(page, acc)
                 if (hasMore) {
                     val last = page.last()
-                    after = TagCursor(last.objectId, last.key)
+                    after = TagCursor(last.objectId, last.key, last.keyBytes, last.keyHash)
                 }
             }
         }
@@ -416,28 +491,57 @@ internal class JdbcDucklakeViewReads(
         val keyBytes = CatalogTagKeys.keyBytes(ctx, tag.KEY)
         val sqlKeyCap = sqlCap(limits.maxTagKeyChars, remainingChars)
         val sqlValueCap = sqlCap(limits.maxTagValueChars, remainingChars)
-        val tagKey = DSL.substring(tag.KEY, 1, sqlKeyCap + 1).`as`("tag_key")
-        val tagValue = DSL.substring(tag.VALUE, 1, sqlValueCap + 1).`as`("tag_value")
+        val tagKey = CatalogTagKeys.boundedTextField(ctx, tag.KEY, sqlKeyCap, "tag_key")
+        val tagValue = CatalogTagKeys.boundedTextField(ctx, tag.VALUE, sqlValueCap, "tag_value")
         val objectFilter = if (viewIdBatch.size == 1) tag.OBJECT_ID.eq(viewIdBatch[0]) else tag.OBJECT_ID.`in`(viewIdBatch)
-        val seek = after?.let { cursor ->
-            tag.OBJECT_ID.gt(cursor.objectId)
-                .or(tag.OBJECT_ID.eq(cursor.objectId).and(keyBytes.gt(CatalogTagKeys.literalBytes(ctx, cursor.key))))
-        } ?: DSL.trueCondition()
+        val keyHash = if (isMySql) CatalogTagKeys.mySqlKeyHash(keyBytes) else null
+        val seek = buildTagSeekCondition(tag.OBJECT_ID, keyBytes, keyHash, after)
+        val orderBy = if (keyHash != null) {
+            listOf(tag.OBJECT_ID.asc(), keyHash.asc(), keyBytes.asc())
+        } else {
+            listOf(tag.OBJECT_ID.asc(), keyBytes.asc())
+        }
         val query = ctx.select(tag.OBJECT_ID, tagKey, tagValue)
             .from(tag)
             .where(objectFilter)
             .and(activeAt(tag, snapshotId))
             .and(tag.KEY.isNotNull)
             .and(seek)
-            .orderBy(tag.OBJECT_ID.asc(), keyBytes.asc())
+            .orderBy(orderBy)
             .limit(pageLimit + 1)
         return metadata.fetch(ctx, query) { r ->
             val objectId = r.get(tag.OBJECT_ID)
                 ?: corrupt("Catalog corruption: NULL object_id in ducklake_tag at snapshot $snapshotId")
-            val key = r.get(tagKey)
+            val (key, decodedKeyBytes) = CatalogTagKeys.readBoundedTextWithBytes(r, tagKey, "ducklake_tag.key")
                 ?: corrupt("Catalog corruption: NULL key in ducklake_tag for object_id=$objectId at snapshot $snapshotId")
-            RawTagRow(objectId, key, r.get(tagValue))
+            val value = CatalogTagKeys.readBoundedText(r, tagValue, "ducklake_tag.value")
+            val computedHash = if (isMySql && key.length <= sqlKeyCap) CatalogTagKeys.sha256Hex(decodedKeyBytes) else null
+            RawTagRow(objectId, key, decodedKeyBytes, computedHash, value)
         }
+    }
+
+    private fun buildTagSeekCondition(
+        objectIdField: Field<Long>,
+        keyBytesField: Field<ByteArray>,
+        keyHashField: Field<ByteArray>?,
+        after: TagCursor?,
+    ): Condition {
+        if (after == null) {
+            return DSL.trueCondition()
+        }
+        if (keyHashField != null) {
+            val hashLiteral = CatalogTagKeys.mySqlLiteralKeyHash(
+                after.keyHash ?: corrupt("Missing MySQL tag cursor hash"),
+            )
+            val bytesLiteral = CatalogTagKeys.mySqlRawBytes(after.keyBytes)
+            val sameObjectSeek = keyHashField.gt(hashLiteral)
+                .or(keyHashField.eq(hashLiteral).and(keyBytesField.gt(bytesLiteral)))
+            return objectIdField.gt(after.objectId)
+                .or(objectIdField.eq(after.objectId).and(sameObjectSeek))
+        }
+        val bytesLiteral = CatalogTagKeys.literalBytes(ctx, after.key)
+        return objectIdField.gt(after.objectId)
+            .or(objectIdField.eq(after.objectId).and(keyBytesField.gt(bytesLiteral)))
     }
 
     private fun chargeTagText(row: RawTagRow, currentTextChars: Long): Long {
@@ -449,7 +553,13 @@ internal class JdbcDucklakeViewReads(
         return chargeCumulativeText(currentTextChars, rowChars, "View metadata")
     }
 
-    private fun checkDuplicateViewIds(ids: List<Long>, snapshotId: Long) {
+    private fun checkViewIdOrderAndProgress(ids: List<Long>, afterViewId: Long?, snapshotId: Long) {
+        if (afterViewId != null && ids[0] <= afterViewId) {
+            corrupt(
+                "Catalog corruption: view page cursor did not advance past view_id=$afterViewId " +
+                    "(got ${ids[0]}) at snapshot $snapshotId",
+            )
+        }
         val dup = ids.zipWithNext().firstOrNull { (left, right) -> left >= right }
         if (dup != null) {
             corrupt(
@@ -459,22 +569,67 @@ internal class JdbcDucklakeViewReads(
         }
     }
 
-    private fun checkDuplicateTagKeys(rows: List<RawTagRow>, sqlKeyCap: Int, snapshotId: Long) {
-        for (i in 0 until rows.size - 1) {
-            val left = rows[i]
-            val right = rows[i + 1]
-            if (left.objectId > right.objectId) {
-                corrupt("Catalog corruption: unordered active ducklake_tag rows at snapshot $snapshotId")
+    private fun checkTagPageOrderAndProgress(
+        rows: List<RawTagRow>,
+        after: TagCursor?,
+        sqlKeyCap: Int,
+        snapshotId: Long,
+    ) {
+        if (after != null) {
+            val first = rows[0]
+            if (first.objectId < after.objectId) {
+                corrupt("Catalog corruption: tag page cursor regressed at snapshot $snapshotId")
             }
-            val sameObject = left.objectId == right.objectId
-            val untruncated = left.key.length <= sqlKeyCap && right.key.length <= sqlKeyCap
-            if (sameObject && untruncated && left.key == right.key) {
+            val firstUntruncated = first.key.length <= sqlKeyCap
+            if (firstUntruncated && compareTagOrder(first, after) <= 0) {
                 corrupt(
-                    "Catalog corruption: duplicate active ducklake_tag row for " +
-                        "object_id=${left.objectId}, key='${left.key}' at snapshot $snapshotId",
+                    "Catalog corruption: tag page cursor did not advance for " +
+                        "object_id=${first.objectId} at snapshot $snapshotId",
                 )
             }
         }
+        for (i in 0 until rows.size - 1) {
+            checkAdjacentTagPair(rows[i], rows[i + 1], sqlKeyCap, snapshotId)
+        }
+    }
+
+    private fun checkAdjacentTagPair(left: RawTagRow, right: RawTagRow, sqlKeyCap: Int, snapshotId: Long) {
+        if (left.objectId > right.objectId) {
+            corrupt("Catalog corruption: unordered active ducklake_tag rows at snapshot $snapshotId")
+        }
+        val sameObject = left.objectId == right.objectId
+        val untruncated = left.key.length <= sqlKeyCap && right.key.length <= sqlKeyCap
+        if (!sameObject || !untruncated) {
+            return
+        }
+        if (left.keyBytes.contentEquals(right.keyBytes)) {
+            corrupt(
+                "Catalog corruption: duplicate active ducklake_tag row for " +
+                    "object_id=${left.objectId}, key='${left.key}' at snapshot $snapshotId",
+            )
+        }
+        if (compareTagOrder(left, right) >= 0) {
+            corrupt(
+                "Catalog corruption: unordered active ducklake_tag rows for " +
+                    "object_id=${left.objectId} at snapshot $snapshotId",
+            )
+        }
+    }
+
+    private fun compareTagOrder(left: TagKeyPosition, right: TagKeyPosition): Int {
+        val objectCmp = left.objectId.compareTo(right.objectId)
+        if (objectCmp != 0) {
+            return objectCmp
+        }
+        val leftHash = left.keyHash
+        val rightHash = right.keyHash
+        if (isMySql && leftHash != null && rightHash != null) {
+            val hashCmp = leftHash.compareTo(rightHash)
+            if (hashCmp != 0) {
+                return hashCmp
+            }
+        }
+        return Arrays.compareUnsigned(left.keyBytes, right.keyBytes)
     }
 
     private fun requireViewId(viewId: Long?, snapshotId: Long): Long {
@@ -987,12 +1142,42 @@ internal class JdbcDucklakeViewChanges(
             }
         }
 
+        internal fun validateViewName(viewName: String) {
+            if (viewName.length > ViewReadLimits.DEFAULT_MAX_VIEW_NAME_CHARS) {
+                throw DucklakeInvalidOperationException(
+                    "View name length (${viewName.length} chars) exceeds the " +
+                        "${ViewReadLimits.DEFAULT_MAX_VIEW_NAME_CHARS} character limit",
+                )
+            }
+        }
+
+        internal fun validateViewDefinition(definition: ViewDefinition) {
+            checkWriteLength("dialect", definition.dialect.length, ViewReadLimits.DEFAULT_MAX_DIALECT_CHARS)
+            checkWriteLength("sql", definition.sql.length, ViewReadLimits.DEFAULT_MAX_VIEW_SQL_CHARS)
+            val encodedAliasesLength = DucklakeQuotedList.encode(definition.columnAliases).length
+            checkWriteLength("column_aliases", encodedAliasesLength, ViewReadLimits.DEFAULT_MAX_COLUMN_ALIASES_CHARS)
+        }
+
+        internal fun validateViewTag(key: String, value: String?) {
+            checkWriteLength("tag key", key.length, ViewReadLimits.DEFAULT_MAX_TAG_KEY_CHARS)
+            encodeStrictUtf8("key", key)
+            if (value != null) {
+                checkWriteLength("tag value", value.length, ViewReadLimits.DEFAULT_MAX_TAG_VALUE_CHARS)
+                encodeStrictUtf8("value", value)
+            }
+        }
+
         internal fun validateViewTags(tags: Map<String, String?>) {
             for ((key, value) in tags) {
-                encodeStrictUtf8("key", key)
-                if (value != null) {
-                    encodeStrictUtf8("value", value)
-                }
+                validateViewTag(key, value)
+            }
+        }
+
+        private fun checkWriteLength(label: String, length: Int, maxChars: Int) {
+            if (length > maxChars) {
+                throw DucklakeInvalidOperationException(
+                    "View $label length ($length chars) exceeds the $maxChars character limit",
+                )
             }
         }
     }

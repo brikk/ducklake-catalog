@@ -36,14 +36,16 @@ internal class JdbcDucklakeCommentReads(
         checkActive()
         val maxChars = minOf(limits.maxCommentChars, limits.maxTotalTextChars)
         val tag = DUCKLAKE_TAG.`as`("tag")
-        val commentValue = DSL.substring(tag.VALUE, 1, maxChars + 1).`as`("comment_value")
+        val commentValue = CatalogTagKeys.boundedTextField(ctx, tag.VALUE, maxChars, "comment_value")
         val query = ctx.select(commentValue)
             .from(tag)
             .where(tag.OBJECT_ID.eq(tableId))
             .and(CatalogTagKeys.equalsExact(ctx, tag.KEY, JdbcDucklakeTableDdl.COMMENT_TAG_KEY))
             .and(activeAt(tag, snapshotId))
             .limit(2)
-        val rows = metadata.fetch(ctx, query) { r -> r.get(commentValue) }
+        val rows = metadata.fetch(ctx, query) { r ->
+            CatalogTagKeys.readBoundedText(r, commentValue, "ducklake_tag.value")
+        }
         if (rows.size > 1) {
             corrupt(
                 "Catalog corruption: multiple active table comment rows for " +
@@ -73,7 +75,7 @@ internal class JdbcDucklakeCommentReads(
             if (rows.isEmpty()) {
                 hasMore = false
             } else {
-                checkDuplicateColumnIds(rows, tableId, snapshotId)
+                checkColumnCommentOrderAndProgress(rows, afterColumnId, tableId, snapshotId)
                 if (remainingRows == 0 || rows.size > remainingRows) {
                     budgetExceeded(
                         "Column comments for table $tableId exceed the ${limits.maxColumnComments} row budget",
@@ -104,7 +106,7 @@ internal class JdbcDucklakeCommentReads(
         sqlCellCap: Int,
     ): List<Pair<Long, String?>> {
         val ctag = DUCKLAKE_COLUMN_TAG.`as`("ctag")
-        val commentValue = DSL.substring(ctag.VALUE, 1, sqlCellCap + 1).`as`("comment_value")
+        val commentValue = CatalogTagKeys.boundedTextField(ctx, ctag.VALUE, sqlCellCap, "comment_value")
         val seek = afterColumnId?.let { ctag.COLUMN_ID.gt(it) } ?: DSL.trueCondition()
         val query = ctx.select(ctag.COLUMN_ID, commentValue)
             .from(ctag)
@@ -122,11 +124,22 @@ internal class JdbcDucklakeCommentReads(
                         "table_id=$tableId at snapshot $snapshotId",
                 )
             }
-            columnId to r.get(commentValue)
+            columnId to CatalogTagKeys.readBoundedText(r, commentValue, "ducklake_column_tag.value")
         }
     }
 
-    private fun checkDuplicateColumnIds(rows: List<Pair<Long, String?>>, tableId: Long, snapshotId: Long) {
+    private fun checkColumnCommentOrderAndProgress(
+        rows: List<Pair<Long, String?>>,
+        afterColumnId: Long?,
+        tableId: Long,
+        snapshotId: Long,
+    ) {
+        if (afterColumnId != null && rows[0].first <= afterColumnId) {
+            corrupt(
+                "Catalog corruption: column comment page cursor did not advance past column_id=$afterColumnId " +
+                    "(got ${rows[0].first}) for table_id=$tableId at snapshot $snapshotId",
+            )
+        }
         val dup = rows.zipWithNext().firstOrNull { (left, right) -> left.first >= right.first }
         if (dup != null) {
             corrupt(
@@ -183,5 +196,13 @@ internal data class CommentReadLimits(
         const val DEFAULT_MAX_COMMENT_CHARS = 65_536
         const val DEFAULT_MAX_TOTAL_TEXT_CHARS = 16_777_216
         val DEFAULT = CommentReadLimits()
+
+        internal fun validateComment(label: String, comment: String?) {
+            if (comment != null && comment.length > DEFAULT_MAX_COMMENT_CHARS) {
+                throw DucklakeInvalidOperationException(
+                    "$label length (${comment.length} chars) exceeds the $DEFAULT_MAX_COMMENT_CHARS character limit",
+                )
+            }
+        }
     }
 }

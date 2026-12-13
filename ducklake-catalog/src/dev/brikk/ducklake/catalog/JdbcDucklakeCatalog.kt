@@ -1782,8 +1782,10 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         columnAliases: List<String>,
         tags: Map<String, String?>,
     ) {
-        JdbcDucklakeViewChanges.validateViewTags(tags)
+        JdbcDucklakeViewChanges.validateViewName(viewName)
         val definition = ViewDefinition(sql, dialect, columnAliases)
+        JdbcDucklakeViewChanges.validateViewDefinition(definition)
+        JdbcDucklakeViewChanges.validateViewTags(tags)
         executeWriteTransaction("create view $schemaName.$viewName") { tx ->
             JdbcDucklakeViewChanges(tx, metadata).createView(schemaName, viewName, definition, tags)
         }
@@ -1801,6 +1803,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         targetSchemaName: String,
         targetViewName: String,
     ) {
+        JdbcDucklakeViewChanges.validateViewName(targetViewName)
         executeWriteTransaction(
             "rename view $sourceSchemaName.$sourceViewName to $targetSchemaName.$targetViewName",
         ) { tx ->
@@ -1817,8 +1820,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         columnAliases: List<String>,
         tags: Map<String, String?>,
     ) {
-        JdbcDucklakeViewChanges.validateViewTags(tags)
         val definition = ViewDefinition(sql, dialect, columnAliases)
+        JdbcDucklakeViewChanges.validateViewDefinition(definition)
+        JdbcDucklakeViewChanges.validateViewTags(tags)
         executeWriteTransaction("alter view $schemaName.$viewName") { tx ->
             JdbcDucklakeViewChanges(tx, metadata).replaceViewMetadata(schemaName, viewName, definition, tags)
         }
@@ -1833,8 +1837,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         tags: Map<String, String?>,
         precondition: ViewMetadataPrecondition,
     ) {
-        JdbcDucklakeViewChanges.validateViewTags(tags)
         val definition = ViewDefinition(sql, dialect, columnAliases)
+        JdbcDucklakeViewChanges.validateViewDefinition(definition)
+        JdbcDucklakeViewChanges.validateViewTags(tags)
         executeWriteTransaction("alter view $schemaName.$viewName") { tx ->
             JdbcDucklakeViewChanges(tx, metadata)
                 .replaceViewMetadata(schemaName, viewName, definition, tags, precondition)
@@ -1849,10 +1854,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         precondition: ViewMetadataPrecondition,
     ) {
         require(tagKey.isNotEmpty()) { "View tag key must not be empty" }
-        JdbcDucklakeViewChanges.encodeStrictUtf8("key", tagKey)
-        if (tagValue != null) {
-            JdbcDucklakeViewChanges.encodeStrictUtf8("value", tagValue)
-        }
+        JdbcDucklakeViewChanges.validateViewTag(tagKey, tagValue)
         executeWriteTransaction("alter view $schemaName.$viewName") { tx ->
             JdbcDucklakeViewChanges(tx, metadata)
                 .setViewTag(schemaName, viewName, tagKey, tagValue, precondition)
@@ -2037,6 +2039,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     }
 
     override fun setTableComment(tableId: Long, comment: String?) {
+        CommentReadLimits.validateComment("Table comment", comment)
         executeWriteTransaction("set comment on table $tableId") { tx ->
             JdbcDucklakeTableDdl(tx, reads).setTableComment(tableId, comment)
         }
@@ -2050,6 +2053,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     }
 
     override fun setColumnComment(tableId: Long, columnId: Long, comment: String?) {
+        CommentReadLimits.validateComment("Column comment", comment)
         executeWriteTransaction("set comment on column $columnId of table $tableId") { tx ->
             JdbcDucklakeTableDdl(tx, reads).setColumnComment(tableId, columnId, comment)
         }
