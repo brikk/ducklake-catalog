@@ -154,8 +154,9 @@ interface DucklakeCatalog : AutoCloseable {
      * so callers cannot safely resolve this list against a common base. Raw results are retained
      * for compatibility only. See docs/FILE-REFERENCE-NAMESPACES.md.
      *
-     * Bounded maintenance uses [listRetainedFileReferencePage] and [listScheduledFileBatch]. The
-     * latter lists age-eligible cleanup candidates, not all scheduled ownership for orphan sweeps.
+     * Bounded maintenance uses [listRetainedFileReferencePage], [listScheduledFileReferencePage],
+     * and [listScheduledFileBatch]. The latter lists age-eligible cleanup candidates, while
+     * [listScheduledFileReferencePage] paginates all queued ownership including young/undated rows.
      */
     @Deprecated(
         "Mixed path namespaces; unsafe for orphan detection. " +
@@ -283,9 +284,25 @@ interface DucklakeCatalog : AutoCloseable {
     fun getCleanupDataPath(): String?
 
     /**
+     * Keyset page of all queued file ownership in `ducklake_files_scheduled_for_deletion`,
+     * including young/future and undated (`schedule_start IS NULL`) rows. Distinct exact
+     * `(dataFileId, path, pathIsRelative)` identities are returned in a deterministic,
+     * byte-sensitive order (preserving case, Unicode form, and trailing spaces) strictly after
+     * [after] when supplied. Relative paths resolve against the catalog `data_path` root, never a
+     * table directory. Fails closed on null, invalid, or oversized ownership metadata.
+     * [limit] must be in 1..[DucklakeCleanupLimits.MAX_BATCH_SIZE]. Use [readSession] for a pinned view.
+     */
+    fun listScheduledFileReferencePage(
+        after: DucklakeScheduledFileReference?,
+        limit: Int,
+    ): List<DucklakeScheduledFileReference> =
+        throw UnsupportedOperationException("listScheduledFileReferencePage is not implemented")
+
+    /**
      * Keyset page of all remaining data or delete references, including historical/dropped owners,
      * but never the deletion queue. Ordered by file ID, strictly after [afterFileId] if supplied.
      * Resolves only this page's latest table/schema hierarchy; does not normalize paths.
+     * Fails closed on null, negative, or duplicate file IDs.
      * [limit] must be in 1..[DucklakeCleanupLimits.MAX_BATCH_SIZE]. Use [readSession] for a pinned view.
      */
     fun listRetainedFileReferencePage(

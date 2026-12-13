@@ -30,6 +30,16 @@ data class DucklakeScheduledFileEntry(
     val scheduleStart: OffsetDateTime,
 )
 
+/**
+ * Raw queued-ownership identity independent of `schedule_start`, including young and undated rows.
+ * Relative paths resolve against the catalog `data_path` root, never against a table directory.
+ */
+data class DucklakeScheduledFileReference(
+    val dataFileId: Long,
+    val path: String,
+    val pathIsRelative: Boolean,
+)
+
 /** A retained data/delete row, including retired files and files of dropped objects. */
 data class DucklakeRetainedFileReference(
     val fileId: Long,

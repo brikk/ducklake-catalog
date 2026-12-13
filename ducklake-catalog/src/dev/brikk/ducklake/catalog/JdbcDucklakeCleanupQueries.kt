@@ -25,9 +25,13 @@ import org.jooq.ResultQuery
 import org.jooq.SQLDialect
 import org.jooq.impl.DSL
 import org.jooq.impl.SQLDataType
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.security.MessageDigest
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
+import java.util.HexFormat
 
 /**
  * File references and the file-deletion queue (`ducklake_files_scheduled_for_deletion`). Constructed
@@ -73,6 +77,59 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
         }
     }
 
+    fun listScheduledFileReferencePage(
+        after: DucklakeScheduledFileReference?,
+        limit: Int,
+    ): List<DucklakeScheduledFileReference> {
+        validateLimit(limit)
+        after?.let(::validateScheduledReferenceCursor)
+        val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION
+        val invalidRow = sched.DATA_FILE_ID.isNull
+            .or(sched.DATA_FILE_ID.lt(DSL.inline(0L)))
+            .or(sched.PATH.isNull)
+            .or(DSL.charLength(sched.PATH).eq(DSL.inline(0)))
+            .or(DSL.charLength(sched.PATH).gt(DSL.inline(DucklakeCleanupLimits.MAX_PATH_LENGTH)))
+            .or(sched.PATH_IS_RELATIVE.isNull)
+        val invalidQuery = dsl.selectOne().from(sched).where(invalidRow).limit(1)
+        if (metadata.fetch(dsl, invalidQuery) { it.get(0, Int::class.java) }.isNotEmpty()) {
+            throw DucklakeCatalogCorruptionException(
+                "Invalid or oversized scheduled file reference in cleanup metadata",
+            )
+        }
+        val bounded = DSL.substring(sched.PATH, 1, DucklakeCleanupLimits.MAX_PATH_LENGTH + 1)
+        val encodedPath = exactPathBytes(bounded)
+        val selectedPath = encodedPath.`as`("encoded_path")
+        val pathHash = exactPathHash(encodedPath)
+        val selectedHash = pathHash.`as`("path_hash")
+        val afterCondition = if (after == null) {
+            DSL.noCondition()
+        } else {
+            val afterPath = exactPathLiteralBytes(after.path)
+            val afterHash = exactPathHashLiteral(after.path)
+            val sameId = sched.DATA_FILE_ID.eq(after.dataFileId)
+            val sameHash = sameId.and(pathHash.eq(afterHash))
+            sched.DATA_FILE_ID.gt(after.dataFileId)
+                .or(sameId.and(pathHash.gt(afterHash)))
+                .or(sameHash.and(encodedPath.gt(afterPath)))
+                .or(sameHash.and(encodedPath.eq(afterPath)).and(sched.PATH_IS_RELATIVE.gt(after.pathIsRelative)))
+        }
+        // Selecting/ordering by 32-byte SHA-256 digest + raw UTF-8 bytes avoids collation conflation
+        // (case, accents, Unicode normalization, PAD SPACE trailing spaces) and MySQL's max_sort_length
+        // BLOB/TEXT sort-prefix truncation for long shared prefixes.
+        val query = dsl.selectDistinct(sched.DATA_FILE_ID, selectedHash, selectedPath, sched.PATH_IS_RELATIVE)
+            .from(sched)
+            .where(afterCondition)
+            .orderBy(sched.DATA_FILE_ID, selectedHash, selectedPath, sched.PATH_IS_RELATIVE)
+            .limit(limit)
+        return metadata.fetch(dsl, query) { row ->
+            DucklakeScheduledFileReference(
+                validId(row.get(sched.DATA_FILE_ID), "scheduled data_file_id"),
+                filePath(decodePathBytes(required(row.get(selectedPath), "scheduled path"))),
+                required(row.get(sched.PATH_IS_RELATIVE), "scheduled path_is_relative"),
+            )
+        }
+    }
+
     fun listRetainedFileReferencePage(
         kind: DucklakeFileKind,
         afterFileId: Long?,
@@ -88,18 +145,47 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
             DucklakeFileKind.DATA -> DUCKLAKE_DATA_FILE.DATA_FILE_ID
             DucklakeFileKind.DELETE -> DUCKLAKE_DELETE_FILE.DELETE_FILE_ID
         }
+        val invalidIdQuery = dsl.selectOne().from(fileTable)
+            .where(id.isNull.or(id.lt(DSL.inline(0L))))
+            .limit(1)
+        if (metadata.fetch(dsl, invalidIdQuery) { it.get(0, Int::class.java) }.isNotEmpty()) {
+            throw DucklakeCatalogCorruptionException("NULL or negative file_id in cleanup metadata")
+        }
         val tableId = DSL.field(DSL.name(fileTable.name, "table_id"), Long::class.java)
         val path = DSL.substring(DSL.field(DSL.name(fileTable.name, "path"), String::class.java),
             1, DucklakeCleanupLimits.MAX_PATH_LENGTH + 1)
         val relative = DSL.field(DSL.name(fileTable.name, "path_is_relative"), Boolean::class.java)
+        // Include afterFileId (>=) plus one trailing lookahead row so duplicate file_ids straddling
+        // either the start or end page boundary fail closed instead of being silently dropped.
+        val fetchLimit = if (afterFileId == null) limit + 1 else limit + 2
         val query = dsl.select(id, tableId, path, relative).from(fileTable)
-            .where(afterFileId?.let { id.gt(it) } ?: DSL.noCondition())
-            .orderBy(id).limit(limit)
-        val files = metadata.fetch(dsl, query) { row ->
-            FileRow(validId(row.get(id), "file_id"), validId(row.get(tableId), "file table_id"),
-                filePath(row.get(path)), required(row.get(relative), "file path_is_relative"))
+            .where(afterFileId?.let { id.ge(it) } ?: DSL.noCondition())
+            .orderBy(id).limit(fetchLimit)
+        val rawRows = metadata.fetch(dsl, query) { row ->
+            RawFileRow(
+                validId(row.get(id), "file_id"),
+                row.get(tableId),
+                row.get(path),
+                row.get(relative),
+            )
         }
-        if (files.isEmpty()) return emptyList()
+        if (rawRows.zipWithNext().any { (left, right) -> left.id >= right.id }) {
+            throw DucklakeCatalogCorruptionException("Duplicate or unordered file_id in cleanup metadata")
+        }
+        val pageRaw = (if (afterFileId != null && rawRows.firstOrNull()?.id == afterFileId) {
+            rawRows.drop(1)
+        } else {
+            rawRows
+        }).take(limit)
+        if (pageRaw.isEmpty()) return emptyList()
+        val files = pageRaw.map { row ->
+            FileRow(
+                row.id,
+                validId(row.tableId, "file table_id"),
+                filePath(row.path),
+                required(row.relative, "file path_is_relative"),
+            )
+        }
         val tables = tablePaths(files.mapTo(linkedSetOf()) { it.tableId })
         val schemas = schemaPaths(tables.values.mapTo(linkedSetOf()) { it.schemaId })
         return files.map { file ->
@@ -351,10 +437,11 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
         if (parent.endsWith("/")) "$parent$child" else "$parent/$child"
 
     // Compare/order the original bytes, never collation-sensitive text. This also bypasses
-    // PostgreSQL nondeterministic collations and DuckDB/Quack NOCASE without normalizing paths.
+    // PostgreSQL nondeterministic collations, MySQL PAD SPACE/case/charset collations, and
+    // DuckDB/Quack NOCASE without normalizing paths.
     private fun exactPathBytes(path: org.jooq.Field<String>): org.jooq.Field<ByteArray> {
         val expression = when (dsl.dialect().family()) {
-            SQLDialect.MYSQL -> "cast({0} as binary)"
+            SQLDialect.MYSQL -> "cast(convert({0} using utf8mb4) as binary)"
             SQLDialect.POSTGRES -> "convert_to({0}, 'UTF8')"
             SQLDialect.DUCKDB -> "encode({0})"
             else -> throw DucklakeInvalidOperationException(
@@ -362,6 +449,58 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
             )
         }
         return DSL.field(expression, SQLDataType.VARBINARY, path)
+    }
+
+    private fun exactPathLiteralBytes(path: String): Field<ByteArray> = when (dsl.dialect().family()) {
+        SQLDialect.MYSQL -> DSL.field("unhex({0})", SQLDataType.VARBINARY, DSL.`val`(utf8Hex(path)))
+        SQLDialect.POSTGRES -> DSL.field("convert_to({0}, 'UTF8')", SQLDataType.VARBINARY, DSL.`val`(path))
+        SQLDialect.DUCKDB -> DSL.field("encode({0})", SQLDataType.VARBINARY, DSL.`val`(path))
+        else -> throw DucklakeInvalidOperationException(
+            "Exact cleanup path comparison is unsupported for ${dsl.dialect()}",
+        )
+    }
+
+    private fun exactPathHash(encodedPath: Field<ByteArray>): Field<ByteArray> {
+        val expression = when (dsl.dialect().family()) {
+            SQLDialect.MYSQL -> "unhex(sha2({0}, 256))"
+            SQLDialect.POSTGRES -> "sha256({0})"
+            SQLDialect.DUCKDB -> "from_hex(sha256({0}))"
+            else -> throw DucklakeInvalidOperationException(
+                "Exact cleanup path hashing is unsupported for ${dsl.dialect()}",
+            )
+        }
+        return DSL.field(expression, SQLDataType.VARBINARY, encodedPath)
+    }
+
+    private fun exactPathHashLiteral(path: String): Field<ByteArray> {
+        val hex = sha256Hex(path)
+        val expression = when (dsl.dialect().family()) {
+            SQLDialect.MYSQL -> "unhex({0})"
+            SQLDialect.POSTGRES -> "decode({0}, 'hex')"
+            SQLDialect.DUCKDB -> "from_hex({0})"
+            else -> throw DucklakeInvalidOperationException(
+                "Exact cleanup path hashing is unsupported for ${dsl.dialect()}",
+            )
+        }
+        return DSL.field(expression, SQLDataType.VARBINARY, DSL.`val`(hex))
+    }
+
+    private fun decodePathBytes(bytes: ByteArray): String = try {
+        Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
+    } catch (e: CharacterCodingException) {
+        throw DucklakeCatalogCorruptionException("Invalid UTF-8 bytes in cleanup path metadata", e)
+    }
+
+    private fun utf8Hex(text: String): String = HEX_FORMAT.formatHex(text.toByteArray(Charsets.UTF_8))
+
+    private fun sha256Hex(text: String): String =
+        HEX_FORMAT.formatHex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8)))
+
+    private fun validateScheduledReferenceCursor(cursor: DucklakeScheduledFileReference) {
+        require(cursor.dataFileId >= 0) { "after.dataFileId must be non-negative" }
+        require(cursor.path.isNotEmpty() && cursor.path.length <= DucklakeCleanupLimits.MAX_PATH_LENGTH) {
+            "after.path must have 1..${DucklakeCleanupLimits.MAX_PATH_LENGTH} characters"
+        }
     }
 
     private fun validateLimit(limit: Int) {
@@ -398,6 +537,7 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
         return parents
     }
 
+    private data class RawFileRow(val id: Long, val tableId: Long?, val path: String?, val relative: Boolean?)
     private data class FileRow(val id: Long, val tableId: Long, val path: String, val relative: Boolean)
     private data class TablePath(val id: Long, val schemaId: Long, val path: String?, val relative: Boolean?)
     private data class SchemaPath(val id: Long, val path: String?, val relative: Boolean?)
@@ -406,6 +546,7 @@ internal class JdbcDucklakeCleanupQueries(private val dsl: DSLContext, private v
         private const val MUTATION_CHUNK_SIZE = 64
         private const val ID_DELETE_CHUNK_SIZE = 512
         private const val NANOS_PER_MICROSECOND = 1000
+        private val HEX_FORMAT: HexFormat = HexFormat.of()
     }
 }
 

@@ -889,6 +889,12 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     override fun listScheduledFileBatch(olderThan: Instant, limit: Int): List<DucklakeScheduledFileEntry> =
         JdbcDucklakeCleanupQueries(dsl, metadata).listScheduledFileBatch(olderThan, limit)
 
+    override fun listScheduledFileReferencePage(
+        after: DucklakeScheduledFileReference?,
+        limit: Int,
+    ): List<DucklakeScheduledFileReference> =
+        JdbcDucklakeCleanupQueries(dsl, metadata).listScheduledFileReferencePage(after, limit)
+
     override fun getCleanupDataPath(): String? = JdbcDucklakeCleanupQueries(dsl, metadata).getCleanupDataPath()
 
     override fun listRetainedFileReferencePage(
