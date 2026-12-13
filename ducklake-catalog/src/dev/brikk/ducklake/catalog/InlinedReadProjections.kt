@@ -17,6 +17,7 @@ import org.jooq.Field
 import org.jooq.SQLDialect
 import org.jooq.impl.DSL
 import org.jooq.impl.SQLDataType
+import java.util.Locale
 
 /**
  * How each requested column is read from an inlined-data table written under an older schema version:
@@ -29,11 +30,12 @@ internal class InlinedReadProjections(
 ) {
     /**
      * The per-column projection for an inlined read, resolved against the source schema version's
-     * column tree. When decoding, types whose native JDBC mapping loses information on text-backed
-     * backends (`time` → `java.sql.Time` drops microseconds, `timetz` also its offset, `interval` → a
-     * driver class) are read as text and parsed by [InlinedValues]. Absent columns use a checked
-     * initial-default projection when one is supplied; unplanned missing fields (including legacy CDC)
-     * read as SQL NULL.
+     * column tree. Top-level `time` / `time_ns` / `timetz` columns are projected as `VARCHAR` text
+     * in both raw and decoded legacy reads so JDBC drivers never lose subseconds through
+     * `java.sql.Time` or expose packed `timetz` encodings; when decoding, `interval` is also read
+     * as text on non-DuckDB backends. Nested containers and `timestamp*` columns retain their
+     * native legacy mapping. Absent columns use a checked initial-default projection when one is
+     * supplied; unplanned missing fields (including legacy CDC) read as SQL NULL.
      */
     class Projection(
         val fields: List<Field<*>>,
@@ -88,14 +90,16 @@ internal class InlinedReadProjections(
         decode: Boolean,
     ): ColumnRead {
         val field = DSL.field(DSL.quotedName(sourceColumn.columnName))
-        if (!decode) return ColumnRead(field, null)
+        val type = sourceColumn.columnType.trim().lowercase(Locale.ROOT)
+        if (!decode) return ColumnRead(textCastIfNeeded(field, type, decode = false), null)
         val node = InlinedValues.typeTree(sourceColumn, allSourceColumns)
-        return ColumnRead(textCastIfNeeded(field, node.type), node)
+        return ColumnRead(textCastIfNeeded(field, node.type, decode = true), node)
     }
 
-    private fun textCastIfNeeded(field: Field<*>, type: String): Field<*> {
-        val lossy = reads.dialect != SQLDialect.DUCKDB && type in TEXT_CAST_TYPES
-        return if (lossy) DSL.cast(field, SQLDataType.VARCHAR) else field
+    private fun textCastIfNeeded(field: Field<*>, type: String, decode: Boolean): Field<*> = when {
+        type in TIME_TEXT_TYPES -> DSL.cast(field, SQLDataType.VARCHAR)
+        decode && type == "interval" && reads.dialect != SQLDialect.DUCKDB -> DSL.cast(field, SQLDataType.VARCHAR)
+        else -> field
     }
 
     /** Spec 1.1 type-evolution projections; empty unless the opt-in reader reads a 1.1 catalog. */
@@ -148,7 +152,7 @@ internal class InlinedReadProjections(
     }
 
     private companion object {
-        /** Inlined types whose native JDBC mapping loses information on text-backed backends. */
-        val TEXT_CAST_TYPES: Set<String> = setOf("time", "time_ns", "timetz", "interval")
+        /** Top-level time types whose native JDBC mappings lose subseconds, offsets or text form. */
+        val TIME_TEXT_TYPES: Set<String> = setOf("time", "time_ns", "timetz")
     }
 }
