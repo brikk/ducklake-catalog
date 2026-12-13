@@ -1150,6 +1150,27 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             .filePartitionValuesByFileIdsPage(tableId, dataFileIds, after, limit)
     }
 
+    /**
+     * Snapshot-scoped counterpart to [getFilePartitionValuesByFileIdsPage]. For legacy scans
+     * preserve absent partition IDs exactly as [getFilePartitionValues] does; never infer a
+     * spec from a different snapshot. Strict readers still require the recorded partition ID.
+     * Use a fixed set of at most 1,024 IDs and drain pages (1..1,024) in one [readSession].
+     */
+    fun getActiveFilePartitionValuesPage(
+        tableId: Long,
+        snapshotId: Long,
+        dataFileIds: Collection<Long>,
+        after: DucklakeFilePartitionCursor?,
+        limit: Int,
+    ): List<DucklakeFilePartitionValue> {
+        JdbcDucklakePartitionByIdQueries.requireFilePartitionValuePageArgs(tableId, dataFileIds, after, limit)
+        readSessionControl.get()?.checkActive()
+        reads.requireReadPage(tableId, snapshotId, limit, allowLegacy = true)
+        return JdbcDucklakePartitionByIdQueries(dsl, metadata).filePartitionValuesByFileIdsPage(
+            tableId, dataFileIds, after, limit, snapshotId, preserveMissingPartitionId = !reads.strictReads,
+        )
+    }
+
     override fun getNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> = layout.getNameMaps(mappingIds)
 
     override fun getPartitionNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> =

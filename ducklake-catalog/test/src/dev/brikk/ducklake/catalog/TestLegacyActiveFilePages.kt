@@ -14,6 +14,38 @@ internal class TestLegacyActiveFilePages {
 
     abstract class Contract(private val fixture: () -> LegacyWriteFixture) {
         @Test
+        fun activePartitionPagesPreserveLegacyMissingSpecAndEnforceSnapshotVisibility() {
+            fixture().use { f ->
+                f.native("CREATE TABLE lake.t(i INTEGER)")
+                val (table, file, snapshot) = f.reader().use { c ->
+                    val id = c.getTable("main", "t", c.currentSnapshotId)!!.tableId
+                    c.commitInsert(id, listOf(DucklakeWriteFragment("data.parquet", 80, 0, 4, emptyList())))
+                    Triple(id, c.getDataFiles(id, c.currentSnapshotId).single().dataFileId, c.currentSnapshotId)
+                }
+                f.metadata(
+                    "INSERT INTO ducklake_file_partition_value(table_id,data_file_id,partition_key_index,partition_value) " +
+                        "VALUES ($table,$file,0,'old'), ($table,$file,1,NULL)",
+                )
+                f.reader().use { c ->
+                    c.truncateTable("main", "t")
+                    c.readSession {
+                        val ids = listOf(file)
+                        val first = c.getActiveFilePartitionValuesPage(table, snapshot, ids, null, 1).single()
+                        assertThat(first.partitionId).isNull()
+                        assertThat(first.partitionValue).isEqualTo("old")
+                        val after = DucklakeFilePartitionCursor(file, first.partitionKeyIndex)
+                        val second = c.getActiveFilePartitionValuesPage(table, snapshot, ids, after, 1).single()
+                        assertThat(second.partitionValue).isNull()
+                        assertThat(c.getActiveFilePartitionValuesPage(table, c.currentSnapshotId, ids, null, 2)).isEmpty()
+                        assertThatThrownBy { c.getFilePartitionValuesByFileIdsPage(table, ids, null, 1) }
+                            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                        Unit
+                    }
+                }
+            }
+        }
+
+        @Test
         fun pagedPlanRetainsHistoricalAssociationsAndRequiresPinnedVisibleSnapshot() {
             fixture().use { f ->
                 f.native("CALL lake.set_option('data_inlining_row_limit', 0); CREATE TABLE lake.t(i INTEGER)")

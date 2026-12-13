@@ -170,11 +170,15 @@ internal class JdbcDucklakePartitionByIdQueries(
         dataFileIds: Collection<Long>,
         after: DucklakeFilePartitionCursor?,
         limit: Int,
+        activeSnapshot: Long? = null,
+        preserveMissingPartitionId: Boolean = false,
     ): List<DucklakeFilePartitionValue> {
         val ids = dataFileIds.distinct().sorted()
         if (ids.isEmpty()) return emptyList()
         val textMaximum = textLimit(limit)
-        val fetched = fetchFilePartitionValueSlice(tableId, ids, after, limit, textMaximum)
+        val fetched = fetchFilePartitionValueSlice(
+            tableId, ids, after, limit, textMaximum, activeSnapshot, preserveMissingPartitionId,
+        )
         if (fetched.any { (it.partitionValue?.length ?: 0) > textMaximum }) {
             throw DucklakeInvalidOperationException("Metadata page text exceeds the per-cell text budget")
         }
@@ -222,12 +226,15 @@ internal class JdbcDucklakePartitionByIdQueries(
         return rows
     }
 
+    @Suppress("LongParameterList")
     private fun fetchFilePartitionValueSlice(
         tableId: Long,
         ids: List<Long>,
         after: DucklakeFilePartitionCursor?,
         limit: Int,
         sqlCellCap: Int,
+        activeSnapshot: Long? = null,
+        preserveMissingPartitionId: Boolean = false,
     ): List<DucklakeFilePartitionValue> {
         val p = DUCKLAKE_FILE_PARTITION_VALUE.`as`("p")
         val f = DUCKLAKE_DATA_FILE.`as`("f")
@@ -245,12 +252,13 @@ internal class JdbcDucklakePartitionByIdQueries(
             .and(p.DATA_FILE_ID.`in`(ids))
             .and(f.TABLE_ID.eq(tableId))
             .and(f.DATA_FILE_ID.`in`(ids))
+            .and(activeSnapshot?.let { SnapshotRange.activeAt(f, it) } ?: DSL.noCondition())
             .and(seek)
-            .orderBy(p.DATA_FILE_ID, p.PARTITION_KEY_INDEX)
+            .orderBy(p.DATA_FILE_ID, p.PARTITION_KEY_INDEX.asc().nullsFirst())
             .limit(limit + 1)
         val entries = metadata.fetch(ctx, query) { r ->
             val dataFileId = id(r, p.DATA_FILE_ID)
-            val partitionId = id(r, f.PARTITION_ID)
+            val partitionId = if (preserveMissingPartitionId && r.get(f.PARTITION_ID) == null) null else id(r, f.PARTITION_ID)
             val keyIndex = index(id(r, p.PARTITION_KEY_INDEX))
             DucklakeFilePartitionValue(dataFileId, keyIndex, r.get(value), partitionId)
         }
