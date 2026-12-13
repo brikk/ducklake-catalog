@@ -15,8 +15,8 @@ publication also fetches/rechecks the tag's commit, refusing a moved tag.
 No success proof is emitted after a failed required check.
 
 The reusable workflow runs maintained `check`, the independent Java Quack reader
-on Java 17 and 25, and the requested full corpus. Only the `v0.19.0` release
-allows the exact six [TIME24 conversion failures](../docs/releases/RELEASE-0.19.0.md).
+on Java 17 and 25, and the requested full corpus. For `v0.20.0`, the owner
+renewed the exception for the exact six [TIME24 conversion failures](../docs/releases/RELEASE-0.20.0.md).
 The exception requires the release channel, tag, module version and full corpus.
 The runner still reports failures. No exception applies to subsequent releases,
 snapshots or ordinary development checks.

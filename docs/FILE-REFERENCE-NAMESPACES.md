@@ -86,10 +86,10 @@ bounded query with an unbounded fetch followed by an in-memory limit.
 
 `listAllReferencedFiles()` separates table and scheduled namespaces correctly and
 includes dropped-but-unexpired owners, but remains an **unbounded** compatibility
-API. Connector migration from `listAllReferencedFiles()` to bounded retained and
-scheduled-ownership pages remains separate follow-up work.
+API. The 0.20 connector integrations use bounded retained and scheduled-ownership
+pages instead.
 
-## Known consumer source audit
+## Historical consumer source audit (before the 0.20 changes)
 
 At Trino `3385429` and Doris `4efd9bc`, neither production orphan implementation
 calls `listReferencedFilePaths`. Both use `listAllReferencedFiles`, resolving

@@ -73,6 +73,13 @@ class WorkflowControlsTest(unittest.TestCase):
         self.assertEqual("./.github/workflows/verify.yml", check["uses"])
         self.assertEqual("${{ github.sha }}", check["with"]["revision"])
 
+    def test_time24_exception_is_only_for_the_020_release(self):
+        steps = workflow("verify.yml")["jobs"]["check"]["steps"]
+        full = next(s for s in steps if "-Dducklake.corpus.dirs=all" in s.get("run", ""))
+        self.assertEqual("${{ inputs.publication_channel == 'release' && inputs.publication_ref == 'refs/tags/v0.20.0' }}",
+                         full["env"]["TIME24_020"])
+        self.assertIn('-Dducklake.release.time24="$TIME24_020"', full["run"])
+
     def test_pushes_cannot_cancel_nightly_or_manual_exhaustive_ci(self):
         concurrency = workflow("ci.yml")["concurrency"]
         self.assertIn("github.event_name", concurrency["group"])
