@@ -279,6 +279,23 @@ interface DucklakeCatalog : AutoCloseable {
     fun listScheduledFileBatch(olderThan: java.time.Instant, limit: Int): List<DucklakeScheduledFileEntry>
 
     /**
+     * Keyset page of all age-eligible scheduled-deletion tuples (`schedule_start` strictly before
+     * [olderThan]), returning distinct exact `(scheduleStart, dataFileId, path, pathIsRelative)`
+     * identities ordered deterministically strictly after [after] when supplied. Comparison and
+     * ordering are byte-sensitive for path case, Unicode form, and trailing spaces, and reject
+     * invalid flags/IDs/paths (including paths exceeding [DucklakeCleanupLimits.MAX_PATH_LENGTH]
+     * Unicode code points or unpaired UTF-16 surrogates). Supports full-plan dry-run and
+     * starvation-free continuation without mutating between pages.
+     * [limit] must be in 1..[DucklakeCleanupLimits.MAX_BATCH_SIZE]. Use [readSession] for a pinned view.
+     */
+    fun listScheduledFilePage(
+        olderThan: java.time.Instant,
+        after: DucklakeScheduledFileEntry?,
+        limit: Int,
+    ): List<DucklakeScheduledFileEntry> =
+        throw UnsupportedOperationException("listScheduledFilePage is not implemented")
+
+    /**
      * Bounded catalog-root lookup for cleanup, with the same key/scope selection as [getDataPath].
      * Returns null for an absent or null root; rejects duplicate roots and paths exceeding
      * [DucklakeCleanupLimits.MAX_PATH_LENGTH]. Call only when a scheduled batch needs its root.

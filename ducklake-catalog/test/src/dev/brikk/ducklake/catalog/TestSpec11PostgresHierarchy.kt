@@ -110,6 +110,25 @@ class TestSpec11PostgresHierarchy {
                     assertThat(retained.owner.table.tableName).isEqualTo("t")
                     assertThat(retained.owner.schema.schemaIds).isEqualTo(file.owner.schema.schemaIds)
                 }
+                // Legacy cleanup pages refuse nested 1.1 hierarchy while dedicated readHierarchy() stays supported.
+                assertThatThrownBy { c.listRetainedFileReferencePage(DucklakeFileKind.DATA, null, 1) }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("nested-schema")
+                assertThatThrownBy { c.listScheduledFileReferencePage(null, 1) }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("nested-schema")
+                assertThatThrownBy { c.listScheduledFilePage(Instant.EPOCH, null, 1) }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("nested-schema")
+            }
+            // Default (non-1.1) reader refuses stored 1.1 on all legacy cleanup traversal routes.
+            f.reader(enableFinal11Reads = false).use { defaultReader ->
+                assertThatThrownBy { defaultReader.listRetainedFileReferencePage(DucklakeFileKind.DATA, null, 1) }
+                    .isInstanceOf(DucklakeCatalogFormatNotAdmittedException::class.java)
+                assertThatThrownBy { defaultReader.listScheduledFileReferencePage(null, 1) }
+                    .isInstanceOf(DucklakeCatalogFormatNotAdmittedException::class.java)
+                assertThatThrownBy { defaultReader.listScheduledFilePage(Instant.EPOCH, null, 1) }
+                    .isInstanceOf(DucklakeCatalogFormatNotAdmittedException::class.java)
             }
         }
     }

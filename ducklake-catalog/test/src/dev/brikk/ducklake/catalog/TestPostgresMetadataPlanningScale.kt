@@ -105,14 +105,21 @@ class TestPostgresMetadataPlanningScale {
                 val cleanup = JdbcDucklakeCleanupQueries(ctx, recorder)
                 val page = cleanup.listRetainedFileReferencePage(DucklakeFileKind.DATA, 0, 940)
                 assertThat(page.map { it.fileId }).containsExactlyElementsOf((1L..940L).toList())
-                assertThat(recorder.rows).containsExactly(0, 942, 24, 1)
-                recorder.queries.drop(1).forEach { query ->
+                // Subsequent page (afterFileId != null) avoids repeating the global invalid-ID probe.
+                assertThat(recorder.rows).containsExactly(942, 24, 1)
+                recorder.queries.forEach { query ->
                     assertThat(query.bindValues).contains(DucklakeCleanupLimits.MAX_PATH_LENGTH + 1)
                 }
-                val invalidIdPlan = explain(conn, recorder.queries[0], "invalid_ids", mode)
-                val filePlan = explain(conn, recorder.queries[1], "files", mode)
-                val tablePlan = explain(conn, recorder.queries[2], "tables", mode)
-                val schemaPlan = explain(conn, recorder.queries[3], "schemas", mode)
+                val filePlan = explain(conn, recorder.queries[0], "files", mode)
+                val tablePlan = explain(conn, recorder.queries[1], "tables", mode)
+                val schemaPlan = explain(conn, recorder.queries[2], "schemas", mode)
+                // First page (afterFileId == null) runs the bounded invalid-ID probe once.
+                val firstPageRecorder = Recording(DirectMetadataQuery())
+                val firstPage = JdbcDucklakeCleanupQueries(ctx, firstPageRecorder)
+                    .listRetainedFileReferencePage(DucklakeFileKind.DATA, null, 1)
+                assertThat(firstPage.map { it.fileId }).containsExactly(1L)
+                assertThat(firstPageRecorder.rows).containsExactly(0, 2, 1, 1)
+                val invalidIdPlan = explain(conn, firstPageRecorder.queries[0], "invalid_ids", mode)
                 val stats = catalog.getColumnStats(20, 10)
                 assertThat(stats).hasSize(8)
                 stats.forEach { column ->

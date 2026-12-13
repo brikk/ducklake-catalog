@@ -40,18 +40,36 @@ always resolve against the catalog root (`getCleanupDataPath()`), never against
 a table directory. `NULL`, negative, empty, or oversized ownership rows fail
 closed.
 
-Use `listScheduledFileBatch(olderThan, limit)` for age-eligible scheduled-deletion
-candidates. Its relative paths always resolve against the catalog root. This
-is a bounded candidate batch with timestamps for `removeSelectedScheduledFiles`,
-**not a paginated listing of the whole queue**: repeating it without removing
-rows returns the same candidates and omits younger or undated entries.
+Use `listScheduledFilePage(olderThan, after, limit)` for paginated
+age-eligible scheduled-deletion planning (`schedule_start` strictly before
+`olderThan`), returning distinct exact `(scheduleStart, dataFileId, path,
+pathIsRelative)` tuples via a deterministic exclusive keyset cursor. It enables
+full planning, dry-run equivalence, and starvation-free continuation without
+mutating between pages, reusing the same byte-sensitive UTF-8/SHA-256 identity
+ordering and primary group-window bounding as `listScheduledFileReferencePage`.
+
+Use `listScheduledFileBatch(olderThan, limit)` for a single age-eligible
+scheduled-deletion batch. Its relative paths always resolve against the catalog
+root. This is a bounded candidate batch with timestamps for
+`removeSelectedScheduledFiles`, **not a paginated listing of the whole queue**:
+repeating it without removing rows returns the same candidates and omits younger
+or undated entries.
 
 All bounded maintenance APIs bound SQL rows (`1..DucklakeCleanupLimits.MAX_BATCH_SIZE`)
-and transferred path lengths (`<= DucklakeCleanupLimits.MAX_PATH_LENGTH`).
-Consumers must still run related pages inside a pinned `readSession`, enforce
-aggregate traversal budgets, validate resolved identities before any physical
-deletion, and coordinate concurrent writers/imports separately. Do not replace a
-bounded query with an unbounded fetch followed by an in-memory limit.
+and transferred path lengths (`<= DucklakeCleanupLimits.MAX_PATH_LENGTH` = 16,384
+**Unicode code points** / scalar values, matching SQL `CHAR_LENGTH`/`SUBSTRING`
+and JVM `String.codePointCount`, <= 65,536 UTF-8 bytes, rejecting unpaired UTF-16
+surrogates), and reject MySQL `TINYINT(1)` boolean flags outside `0..1`. Global
+invalidity probes run once per pinned `readSession` (or on page 1 outside one),
+and scheduled keyset queries first bound primary `(data_file_id)` or
+`(schedule_start, data_file_id)` groups before hashing paths. Legacy cleanup
+reads also remain subject to catalog format admission (default readers refuse
+stored 1.1; opt-in 1.1 legacy readers refuse nested-schema history and require
+the dedicated `DucklakeHierarchyReader` API). Consumers must still run related
+pages inside a pinned `readSession`, enforce aggregate traversal budgets,
+validate resolved identities before any physical deletion, and coordinate
+concurrent writers/imports separately. Do not replace a bounded query with an
+unbounded fetch followed by an in-memory limit.
 
 `listAllReferencedFiles()` separates table and scheduled namespaces correctly and
 includes dropped-but-unexpired owners, but remains an **unbounded** compatibility

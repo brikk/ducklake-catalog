@@ -43,6 +43,7 @@ internal class JdbcDucklakeReadContext(
     private val sessionDsl: ThreadLocal<DSLContext?> = ThreadLocal()
     private val validatedSession: ThreadLocal<DSLContext?> = ThreadLocal()
     private val validatedPlanning: ThreadLocal<DSLContext?> = ThreadLocal()
+    private val validatedCleanup = ThreadLocal<MutableSet<Any>>()
     private val rowCounts = ThreadLocal<MutableMap<Pair<Long, Long>, Long>>()
 
     /** The thread's open read session, if any. */
@@ -77,9 +78,25 @@ internal class JdbcDucklakeReadContext(
 
     fun exitSession() {
         rowCounts.remove()
+        validatedCleanup.remove()
         validatedSession.remove()
         validatedPlanning.remove()
         sessionDsl.remove()
+    }
+
+    /**
+     * Runs a read-only validation check at most once per pinned [readSession] for [key]. Outside a
+     * read session, runs [check] immediately without caching across unpinned queries.
+     */
+    fun runOncePerReadSession(key: Any, check: () -> Unit) {
+        if (session == null) {
+            check()
+            return
+        }
+        val seen = validatedCleanup.get() ?: mutableSetOf<Any>().also { validatedCleanup.set(it) }
+        if (key in seen) return
+        check()
+        if (seen.size < MAX_CLEANUP_VALIDATIONS) seen.add(key)
     }
 
     /** Only memoize inside the pinned transaction; never retain a count across maintenance/publication. */
@@ -206,6 +223,7 @@ internal class JdbcDucklakeReadContext(
         val log: System.Logger = System.getLogger(JdbcDucklakeCatalog::class.java.name)
         const val MAX_PAGE = 1024
         const val MAX_ROW_COUNTS = 1024
+        const val MAX_CLEANUP_VALIDATIONS = 128
     }
 }
 
