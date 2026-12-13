@@ -66,26 +66,9 @@ class TestIdentityControl {
         val report = runner.run(files)
         println(report.summary(maxFailures = 60))
 
-        // Do not skip files or turn conversion failures into passing records. Only the
-        // 0.20.0 release workflow allows this exact, reproducible duckdb-java#448 set.
-        if (dirsProp == "all" && java.lang.Boolean.getBoolean("ducklake.release.time24") && report.failures.isNotEmpty()) {
-            val expected = mapOf(
-                "data_inlining/data_inlining_types.test" to (listOf(36, 46, 53) to 10),
-                "types/all_types.test" to (listOf(32, 42, 49) to 11),
-            ).flatMap { (path, location) ->
-                val (lines, column) = location
-                lines.map { line ->
-                    Triple(path, line, "query errored: JDBC cell conversion failed at row 2, column $column (TIME): NanoOfDay=86400000000000")
-                }
-            }
-            val actual = report.failures.map { (file, failure) -> Triple(file.path, failure.record.line, failure.reason) }
-            assertThat(actual).containsExactlyInAnyOrderElementsOf(expected)
-            System.err.println("0.20.0 release exception: ${actual.size} JDBC TIME 24:00 failures (duckdb-java#448)")
-        } else {
-            assertThat(report.failures)
-                .withFailMessage { "corpus identity failures:\n" + report.summary(maxFailures = 60) }
-                .isEmpty()
-        }
+        assertThat(report.failures)
+            .withFailMessage { "corpus identity failures:\n" + report.summary(maxFailures = 60) }
+            .isEmpty()
         assertThat(report.crashes)
             .withFailMessage { "corpus harness crashes:\n" + report.summary(maxFailures = 60) }
             .isEmpty()
