@@ -388,6 +388,9 @@ internal class Spec11ReadMetadataQueries(private val ctx: DSLContext, private va
                 "data_file_id" to BIGINT, "table_id" to BIGINT, "partition_key_index" to BIGINT,
                 "partition_value" to VARCHAR,
             ),
+            "ducklake_column_mapping" to mapOf(
+                "mapping_id" to BIGINT, "table_id" to BIGINT, "type" to VARCHAR,
+            ),
             "ducklake_name_mapping" to mapOf(
                 "mapping_id" to BIGINT, "column_id" to BIGINT, "source_name" to VARCHAR, "target_field_id" to BIGINT,
                 "parent_column" to BIGINT, "is_partition" to BOOLEAN,

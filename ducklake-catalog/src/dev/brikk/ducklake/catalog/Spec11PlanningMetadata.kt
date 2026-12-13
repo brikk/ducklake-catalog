@@ -188,6 +188,26 @@ internal class Spec11PlanningMetadata(
         }
     }
 
+    override fun getColumnMappingsByIdsPage(
+        mappingIds: Collection<Long>,
+        afterMappingId: Long?,
+        limit: Int,
+    ): List<DucklakeColumnMapping> {
+        JdbcDucklakeNameMapByIdQueries.requireColumnMappingPageArgs(mappingIds, afterMappingId, limit)
+        val ctx = session()
+        return JdbcDucklakeNameMapByIdQueries(ctx).columnMappingsByIdsPage(mappingIds, afterMappingId, limit)
+    }
+
+    override fun getNameMappingsByIdsPage(
+        mappingIds: Collection<Long>,
+        after: DucklakeNameMappingCursor?,
+        limit: Int,
+    ): List<DucklakeNameMappingPageEntry> {
+        JdbcDucklakeNameMapByIdQueries.requireNameMappingPageArgs(mappingIds, after, limit)
+        val ctx = session()
+        return JdbcDucklakeNameMapByIdQueries(ctx).nameMappingsByIdsPage(mappingIds, after, limit)
+    }
+
     override fun getInlineVersionsPage(
         tableId: Long,
         snapshotId: Long,
