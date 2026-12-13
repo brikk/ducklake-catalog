@@ -893,6 +893,19 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         return JdbcDucklakeCleanupQueries(ctx, metadata, sessionRunner)
     }
 
+    private fun <T> withPinnedCleanupQueries(action: (JdbcDucklakeCleanupQueries) -> T): T {
+        if (reads.session != null) {
+            return action(cleanupQueries())
+        }
+        if (reads.strictReads) {
+            // Preserve the opt-in final-1.1 guard: callers must explicitly open a readSession.
+            throw DucklakeInvalidOperationException(
+                "enableFinal11Reads requires readSession for validation and reads on one snapshot",
+            )
+        }
+        return readSession(java.util.function.Supplier { action(cleanupQueries()) })
+    }
+
     override fun listScheduledFileBatch(olderThan: Instant, limit: Int): List<DucklakeScheduledFileEntry> =
         cleanupQueries().listScheduledFileBatch(olderThan, limit)
 
@@ -901,13 +914,20 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         after: DucklakeScheduledFileEntry?,
         limit: Int,
     ): List<DucklakeScheduledFileEntry> =
-        cleanupQueries().listScheduledFilePage(olderThan, after, limit)
+        withPinnedCleanupQueries { it.listScheduledFilePage(olderThan, after, limit) }
+
+    override fun listProtectedScheduledFileReferencePage(
+        olderThan: Instant,
+        after: DucklakeScheduledFileReference?,
+        limit: Int,
+    ): List<DucklakeScheduledFileReference> =
+        withPinnedCleanupQueries { it.listProtectedScheduledFileReferencePage(olderThan, after, limit) }
 
     override fun listScheduledFileReferencePage(
         after: DucklakeScheduledFileReference?,
         limit: Int,
     ): List<DucklakeScheduledFileReference> =
-        cleanupQueries().listScheduledFileReferencePage(after, limit)
+        withPinnedCleanupQueries { it.listScheduledFileReferencePage(after, limit) }
 
     override fun getCleanupDataPath(): String? = cleanupQueries().getCleanupDataPath()
 
@@ -916,7 +936,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         afterFileId: Long?,
         limit: Int,
     ): List<DucklakeRetainedFileReference> =
-        cleanupQueries().listRetainedFileReferencePage(kind, afterFileId, limit)
+        withPinnedCleanupQueries { it.listRetainedFileReferencePage(kind, afterFileId, limit) }
 
     override fun removeSelectedScheduledFiles(entries: Collection<DucklakeScheduledFileEntry>) {
         requireNotInReadSession("remove selected scheduled files")

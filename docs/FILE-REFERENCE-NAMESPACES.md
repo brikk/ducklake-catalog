@@ -48,6 +48,17 @@ full planning, dry-run equivalence, and starvation-free continuation without
 mutating between pages, reusing the same byte-sensitive UTF-8/SHA-256 identity
 ordering and primary group-window bounding as `listScheduledFileReferencePage`.
 
+Use `listProtectedScheduledFileReferencePage(olderThan, after, limit)` for
+queued ownership still protected at `olderThan` (`schedule_start IS NULL` or
+`schedule_start >=` the exact cutoff). Never compute protected scheduled paths
+by subtracting `listScheduledFilePage` from all-age distinct
+`listScheduledFileReferencePage`: when an older eligible row and a younger or
+undated row share the same path (even with the same `data_file_id`), distinct
+all-age subtraction drops the protected identity. Pass the **same** stable
+`olderThan` cutoff across all pages of a sweep and across paired
+`listScheduledFilePage` + `listProtectedScheduledFileReferencePage` reads inside
+one pinned `readSession`.
+
 Use `listScheduledFileBatch(olderThan, limit)` for a single age-eligible
 scheduled-deletion batch. Its relative paths always resolve against the catalog
 root. This is a bounded candidate batch with timestamps for
@@ -59,17 +70,19 @@ All bounded maintenance APIs bound SQL rows (`1..DucklakeCleanupLimits.MAX_BATCH
 and transferred path lengths (`<= DucklakeCleanupLimits.MAX_PATH_LENGTH` = 16,384
 **Unicode code points** / scalar values, matching SQL `CHAR_LENGTH`/`SUBSTRING`
 and JVM `String.codePointCount`, <= 65,536 UTF-8 bytes, rejecting unpaired UTF-16
-surrogates), and reject MySQL `TINYINT(1)` boolean flags outside `0..1`. Global
-invalidity probes run once per pinned `readSession` (or on page 1 outside one),
-and scheduled keyset queries first bound primary `(data_file_id)` or
-`(schedule_start, data_file_id)` groups before hashing paths. Legacy cleanup
-reads also remain subject to catalog format admission (default readers refuse
-stored 1.1; opt-in 1.1 legacy readers refuse nested-schema history and require
-the dedicated `DucklakeHierarchyReader` API). Consumers must still run related
-pages inside a pinned `readSession`, enforce aggregate traversal budgets,
-validate resolved identities before any physical deletion, and coordinate
-concurrent writers/imports separately. Do not replace a bounded query with an
-unbounded fetch followed by an in-memory limit.
+surrogates), and reject MySQL `TINYINT(1)` boolean flags outside `0..1`. Multi-stage
+public page APIs automatically pin even a single unpinned call in a short
+`readSession` (while preserving the opt-in 1.1 requirement that callers explicitly
+open `readSession`). Global invalidity probes run once per pinned `readSession`
+and always run on unpinned direct/resumed calls; scheduled keyset queries first
+bound primary `(data_file_id)` or `(schedule_start, data_file_id)` groups before
+hashing paths. Legacy cleanup reads also remain subject to catalog format
+admission (default readers refuse stored 1.1; opt-in 1.1 legacy readers refuse
+nested-schema history and require the dedicated `DucklakeHierarchyReader` API).
+Consumers must still run related pages inside a pinned `readSession`, enforce
+aggregate traversal budgets, validate resolved identities before any physical
+deletion, and coordinate concurrent writers/imports separately. Do not replace a
+bounded query with an unbounded fetch followed by an in-memory limit.
 
 `listAllReferencedFiles()` separates table and scheduled namespaces correctly and
 includes dropped-but-unexpired owners, but remains an **unbounded** compatibility

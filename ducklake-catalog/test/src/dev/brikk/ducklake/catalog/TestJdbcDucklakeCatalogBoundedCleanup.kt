@@ -456,6 +456,7 @@ internal class TestJdbcDucklakeCatalogBoundedCleanup {
                 Supplier {
                     val batch = catalog.listScheduledFileBatch(cutoff, 1)
                     val scheduledPage = catalog.listScheduledFilePage(cutoff, null, 1)
+                    val protectedRefs = catalog.listProtectedScheduledFileReferencePage(cutoff, null, 1)
                     val scheduledRefs = catalog.listScheduledFileReferencePage(null, 1)
                     val root = catalog.getCleanupDataPath()
                     assertThat(root).isEqualTo(initialRoot)
@@ -475,6 +476,8 @@ internal class TestJdbcDucklakeCatalogBoundedCleanup {
                     insertRoot("changed-root/")
                     assertThat(catalog.listScheduledFileBatch(cutoff, 1)).isEqualTo(batch)
                     assertThat(catalog.listScheduledFilePage(cutoff, null, 1)).isEqualTo(scheduledPage)
+                    assertThat(catalog.listProtectedScheduledFileReferencePage(cutoff, null, 1))
+                        .isEqualTo(protectedRefs)
                     assertThat(catalog.listScheduledFileReferencePage(null, 1)).isEqualTo(scheduledRefs)
                     assertThat(catalog.getCleanupDataPath()).isEqualTo(root)
                     assertThat(catalog.listRetainedFileReferencePage(DucklakeFileKind.DATA, null, 1)).isEqualTo(data)
@@ -484,6 +487,7 @@ internal class TestJdbcDucklakeCatalogBoundedCleanup {
             )
             assertThat(catalog.listScheduledFileBatch(cutoff, 1)).isEmpty()
             assertThat(catalog.listScheduledFilePage(cutoff, null, 1)).isEmpty()
+            assertThat(catalog.listProtectedScheduledFileReferencePage(cutoff, null, 1)).isEmpty()
             assertThat(catalog.listScheduledFileReferencePage(null, 1)).isEmpty()
             assertThat(catalog.getCleanupDataPath()).isEqualTo("changed-root/")
             DucklakeFileKind.entries.forEach {
@@ -556,14 +560,14 @@ internal class TestJdbcDucklakeCatalogBoundedCleanup {
             recording.sql.drop(1).forEach { assertThat(it).contains("16385") }
             assertThat(queries.listRetainedFileReferencePage(DucklakeFileKind.DATA, 2, 2).single().pathRef.tableId)
                 .isEqualTo(21L)
-            // Page 2 (afterFileId != null) skips the global invalid-ID probe: [files(2), tables(1), schemas(1)].
-            assertThat(recording.sql[5])
+            // Direct unpinned resume still runs the invalid-ID probe: [probe(0), files(2), tables(1), schemas(1)].
+            assertThat(recording.sql[6])
                 .contains(if (backend == Backend.POSTGRES) "cast(21 as bigint)" else "tab.table_id in (21)")
-            assertThat(recording.sql[6]).contains("sch.schema_id in (11)")
+            assertThat(recording.sql[7]).contains("sch.schema_id in (11)")
             assertThat(queries.listRetainedFileReferencePage(DucklakeFileKind.DATA, null, 3)).hasSize(3)
             assertThat(recording.rowCounts.takeLast(4)).containsExactly(0, 3, 2, 2)
-            assertThat(recording.sql[9]).containsPattern("limit 3|fetch next 3 rows only")
             assertThat(recording.sql[10]).containsPattern("limit 3|fetch next 3 rows only")
+            assertThat(recording.sql[11]).containsPattern("limit 3|fetch next 3 rows only")
         }
 
         @Test

@@ -282,7 +282,9 @@ interface DucklakeCatalog : AutoCloseable {
      * ordering are byte-sensitive for path case, Unicode form, and trailing spaces, and reject
      * invalid flags/IDs/paths (including paths exceeding [DucklakeCleanupLimits.MAX_PATH_LENGTH]
      * Unicode code points or unpaired UTF-16 surrogates). Supports full-plan dry-run and
-     * starvation-free continuation without mutating between pages.
+     * starvation-free continuation without mutating between pages. Callers must pass the same
+     * [olderThan] cutoff across all pages (and any paired [listProtectedScheduledFileReferencePage]
+     * sweep inside one pinned [readSession]).
      * [limit] must be in 1..[DucklakeCleanupLimits.MAX_BATCH_SIZE]. Use [readSession] for a pinned view.
      */
     fun listScheduledFilePage(
@@ -291,6 +293,25 @@ interface DucklakeCatalog : AutoCloseable {
         limit: Int,
     ): List<DucklakeScheduledFileEntry> =
         throw UnsupportedOperationException("listScheduledFilePage is not implemented")
+
+    /**
+     * Keyset page of queued file ownership still protected at [olderThan] — rows in
+     * `ducklake_files_scheduled_for_deletion` whose `schedule_start` is `NULL` or `>=` the exact
+     * cutoff used by [listScheduledFilePage]. Distinct exact `(dataFileId, path, pathIsRelative)`
+     * identities are returned in the same deterministic, byte-sensitive order as
+     * [listScheduledFileReferencePage], strictly after [after] when supplied. Unlike subtracting
+     * eligible entries from [listScheduledFileReferencePage], this preserves paths that carry both
+     * an age-eligible row and a younger/undated row (even under the same `data_file_id`). Callers
+     * must pass the same [olderThan] cutoff across all pages and paired [listScheduledFilePage]
+     * calls inside one pinned [readSession].
+     * [limit] must be in 1..[DucklakeCleanupLimits.MAX_BATCH_SIZE]. Use [readSession] for a pinned view.
+     */
+    fun listProtectedScheduledFileReferencePage(
+        olderThan: java.time.Instant,
+        after: DucklakeScheduledFileReference?,
+        limit: Int,
+    ): List<DucklakeScheduledFileReference> =
+        throw UnsupportedOperationException("listProtectedScheduledFileReferencePage is not implemented")
 
     /**
      * Bounded catalog-root lookup for cleanup, with the same key/scope selection as [getDataPath].

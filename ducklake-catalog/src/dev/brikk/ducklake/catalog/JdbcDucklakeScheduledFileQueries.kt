@@ -70,6 +70,26 @@ internal class JdbcDucklakeScheduledFileQueries(
     fun listScheduledFileReferencePage(
         after: DucklakeScheduledFileReference?,
         limit: Int,
+    ): List<DucklakeScheduledFileReference> =
+        listScheduledReferencePage(DSL.noCondition(), ScheduledReferenceProbeKey, after, limit)
+
+    fun listProtectedScheduledFileReferencePage(
+        olderThan: Instant,
+        after: DucklakeScheduledFileReference?,
+        limit: Int,
+    ): List<DucklakeScheduledFileReference> {
+        val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION
+        val cutoff = CleanupCodec.scheduledCutoff(olderThan)
+        val cutoffBind = CleanupCodec.timestampBind(cutoff)
+        val scope = sched.SCHEDULE_START.isNull.or(sched.SCHEDULE_START.ge(cutoffBind))
+        return listScheduledReferencePage(scope, ProtectedScheduledReferenceProbeKey(cutoff), after, limit)
+    }
+
+    private fun listScheduledReferencePage(
+        scope: Condition,
+        probeKey: Any,
+        after: DucklakeScheduledFileReference?,
+        limit: Int,
     ): List<DucklakeScheduledFileReference> {
         CleanupCodec.validateLimit(limit)
         val afterBytes = after?.let {
@@ -77,14 +97,15 @@ internal class JdbcDucklakeScheduledFileQueries(
             CleanupCodec.validatePathInput(it.path, "after.path")
         }
         val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION
-        CleanupCodec.runInvalidityProbe(oncePerReadSession, ScheduledReferenceProbeKey, after == null) {
-            checkNoInvalidScheduledRows(DSL.noCondition())
+        CleanupCodec.runInvalidityProbe(oncePerReadSession, probeKey) {
+            checkNoInvalidScheduledRows(scope)
         }
         // Step 1: bound the ID-group window first without reading/hashing paths across the whole queue.
         val groupLimit = if (after == null) limit else limit + 1
         val groupQuery = dsl.selectDistinct(sched.DATA_FILE_ID)
             .from(sched)
-            .where(after?.let { sched.DATA_FILE_ID.ge(it.dataFileId) } ?: DSL.noCondition())
+            .where(scope)
+            .and(after?.let { sched.DATA_FILE_ID.ge(it.dataFileId) } ?: DSL.noCondition())
             .orderBy(sched.DATA_FILE_ID)
             .limit(groupLimit)
         val groupIds = metadata.fetch(dsl, groupQuery) { row ->
@@ -108,7 +129,8 @@ internal class JdbcDucklakeScheduledFileQueries(
             sched.DATA_FILE_ID, columns.selectedHash, columns.selectedPath, columns.selectedFlag,
         )
             .from(sched)
-            .where(window)
+            .where(scope)
+            .and(window)
             .and(afterCondition)
             .orderBy(sched.DATA_FILE_ID, columns.selectedHash, columns.selectedPath, columns.selectedFlag)
             .limit(limit)
@@ -136,7 +158,7 @@ internal class JdbcDucklakeScheduledFileQueries(
         val sched = DUCKLAKE_FILES_SCHEDULED_FOR_DELETION
         val cutoff = CleanupCodec.scheduledCutoff(olderThan)
         val cutoffBind = CleanupCodec.timestampBind(cutoff)
-        CleanupCodec.runInvalidityProbe(oncePerReadSession, ScheduledPageProbeKey(cutoff), after == null) {
+        CleanupCodec.runInvalidityProbe(oncePerReadSession, ScheduledPageProbeKey(cutoff)) {
             checkNoInvalidScheduledRows(sched.SCHEDULE_START.lt(cutoffBind))
         }
         // Step 1: bound the (schedule_start, data_file_id) groups before touching or hashing paths.
@@ -252,6 +274,7 @@ internal class JdbcDucklakeScheduledFileQueries(
 
     private data class ScheduledGroup(val scheduleStart: OffsetDateTime, val dataFileId: Long)
     private data object ScheduledReferenceProbeKey
+    private data class ProtectedScheduledReferenceProbeKey(val cutoff: OffsetDateTime)
     private data class ScheduledPageProbeKey(val cutoff: OffsetDateTime)
 }
 
@@ -265,12 +288,11 @@ internal object CleanupCodec {
     fun runInvalidityProbe(
         oncePerReadSession: ((Any, () -> Unit) -> Unit)?,
         key: Any,
-        firstPage: Boolean,
         probe: () -> Unit,
     ) {
         if (oncePerReadSession != null) {
             oncePerReadSession(key, probe)
-        } else if (firstPage) {
+        } else {
             probe()
         }
     }
