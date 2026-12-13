@@ -35,6 +35,13 @@ The one-connection pool subsequently reads the original snapshot/table. This is
 actual statement interruption, not merely responsive Trino cancellation or an
 oracle query standing in for the library query.
 
+The MySQL legacy active-file page test holds a write lock on `ducklake_data_file`
+and observes the blocked statement via `information_schema.processlist`. Both
+explicit cancellation and the JDBC timeout end the read while the lock remains
+held. A new controlled session on the one-connection pool returns the original
+page. This tests the pinned Connector/J driver, not connection establishment
+or an unreachable server.
+
 ## Required SQL-server transaction setup
 
 PostgreSQL and MySQL read sessions must establish read-only REPEATABLE READ before
@@ -65,7 +72,7 @@ This correction does not extend cancellation deadlines to connection setup.
   pretends to supply those guarantees.
 - Explicitly unsupported JDBC timeout configuration fails, not falls back to an
   unbounded statement. A driver that accepts but ignores timeout/cancel still needs
-  its own tests. Local DuckDB, native Quack, Java Quack and MySQL interruption are
+  its own tests. Local DuckDB, native Quack and Java Quack interruption are
   **not certified by the PostgreSQL result**. In particular native wrapper prepare
   may itself perform remote work before the executing statement is available.
 - Read sessions and cancellation controls are not snapshot/file retention leases,

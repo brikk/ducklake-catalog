@@ -1,4 +1,4 @@
-# SQL-paged final-1.1 file descriptors
+# SQL-paged active files and final-1.1 insertion candidates
 
 Additive methods on `JdbcDucklakeCatalog`:
 
@@ -7,7 +7,9 @@ Additive methods on `JdbcDucklakeCatalog`:
 - `getDataFilesAddedBetweenPage(tableId, startSnapshot, endSnapshot,
   after: DucklakeAddedFileCursor?, limit)` returns `DucklakeAddedFilePageEntry`.
 
-Both require an owned opt-in final-1.1 session and a visible read/end snapshot.
+Both require an owned `readSession` and a visible read/end snapshot. Starting
+in 0.20, active-file pages also admit readable legacy catalogs without enabling
+1.1. Insertion candidates still require the opt-in final-1.1 session.
 `limit` is 1..1024; IDs/cursors/windows are validated before payload queries. The
 SQL itself applies the keyset predicate and LIMIT, including inside the native
 Quack wrapper. No full metadata list is fetched then trimmed. String cells are
@@ -20,6 +22,9 @@ not a successful partial plan. Cursors are seek positions, not session/scope tok
 the caller must not switch table/window/snapshot/view while draining.
 
 Active associations order by data-file ID and delete-file ID (NULL delete first).
+The query reads one additional association to reject a duplicate cursor even at
+the page boundary. It rejects missing required fields and delete records owned
+by a different table. Unknown footer hints remain optional.
 The composite cursor cannot skip another association for the same data-file ID.
 It does not certify ambiguous/duplicated active deletes as a valid engine scan.
 Added-file candidates retain begin-snapshot/data-file-ID order and the original
