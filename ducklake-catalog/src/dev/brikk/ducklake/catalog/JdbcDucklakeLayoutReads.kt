@@ -16,13 +16,12 @@ package dev.brikk.ducklake.catalog
 import dev.brikk.ducklake.catalog.SnapshotRange.activeAt
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DATA_FILE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILE_PARTITION_VALUE
-import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_NAME_MAPPING
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_PARTITION_COLUMN
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_PARTITION_INFO
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SORT_EXPRESSION
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SORT_INFO
 
-/** How a table's files are laid out: partition specs, sort keys, file partition values and name maps. */
+/** How a table's files are laid out: partition specs, sort keys and file partition values. */
 internal class JdbcDucklakeLayoutReads(private val reads: JdbcDucklakeReadContext) {
     private val dsl get() = reads.dsl
     private val metadata get() = reads.metadata
@@ -143,56 +142,6 @@ internal class JdbcDucklakeLayoutReads(private val reads: JdbcDucklakeReadContex
             null
         }
 
-        return result
-    }
-
-    fun getNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> {
-        if (mappingIds.isEmpty()) {
-            return emptyMap()
-        }
-        val nm = DUCKLAKE_NAME_MAPPING.`as`("nm")
-        val result: MutableMap<Long, MutableMap<Long, String>> = mutableMapOf()
-        dsl.select(nm.MAPPING_ID, nm.TARGET_FIELD_ID, nm.SOURCE_NAME)
-            .from(nm)
-            .where(nm.MAPPING_ID.`in`(mappingIds))
-            // Every nesting level: upstream reconstructs parent/child entries and maps recursively
-            // by target_field_id. This flattened API preserves the same information because target
-            // field ids are global and callers already have getAllColumnsWithParentage().
-            // Exclude hive partition entries — those have no parquet column to find.
-            .and(nm.IS_PARTITION.isFalse.or(nm.IS_PARTITION.isNull))
-            .forEach { r ->
-                val mappingId = r.get(nm.MAPPING_ID)
-                val fieldId = r.get(nm.TARGET_FIELD_ID)
-                val sourceName = r.get(nm.SOURCE_NAME)
-                if (mappingId != null && fieldId != null && sourceName != null) {
-                    result.getOrPut(mappingId) { mutableMapOf() }[fieldId] = sourceName
-                }
-            }
-        return result
-    }
-
-    fun getPartitionNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> {
-        if (mappingIds.isEmpty()) {
-            return emptyMap()
-        }
-        val nm = DUCKLAKE_NAME_MAPPING.`as`("nm")
-        val result: MutableMap<Long, MutableMap<Long, String>> = mutableMapOf()
-        dsl.select(nm.MAPPING_ID, nm.TARGET_FIELD_ID, nm.SOURCE_NAME)
-            .from(nm)
-            .where(nm.MAPPING_ID.`in`(mappingIds))
-            // Top-level entries only — a hive partition column is never nested.
-            .and(nm.PARENT_COLUMN.isNull)
-            // Only the hive-partition entries: their value comes from the file path, not a
-            // parquet column (the inverse of getNameMaps, which excludes them).
-            .and(nm.IS_PARTITION.isTrue)
-            .forEach { r ->
-                val mappingId = r.get(nm.MAPPING_ID)
-                val fieldId = r.get(nm.TARGET_FIELD_ID)
-                val sourceName = r.get(nm.SOURCE_NAME)
-                if (mappingId != null && fieldId != null && sourceName != null) {
-                    result.getOrPut(mappingId) { mutableMapOf() }[fieldId] = sourceName
-                }
-            }
         return result
     }
 }

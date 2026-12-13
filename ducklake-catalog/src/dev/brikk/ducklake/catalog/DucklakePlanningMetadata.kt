@@ -74,6 +74,37 @@ interface DucklakePlanningMetadata {
     fun getNameMappingPage(mappingId: Long, afterMappingColumnId: Long?, limit: Int): List<DucklakeNameMappingRow>
 
     /**
+     * SQL-bounded keyset page of registered column-mapping headers (`ducklake_column_mapping`)
+     * matching [mappingIds], regardless of data-file snapshot liveness (mappings referenced by
+     * active and retired data files are both returned). Ordered ascending by `mappingId` strictly
+     * after [afterMappingId], with at most [limit] (`1..1024`) rows and at most `1024` input IDs
+     * per call. Missing IDs produce no rows; registered empty mappings still appear here so callers
+     * can distinguish presence from absence. Preserves the raw stored `type` string.
+     */
+    fun getColumnMappingsByIdsPage(
+        mappingIds: Collection<Long>,
+        afterMappingId: Long?,
+        limit: Int,
+    ): List<DucklakeColumnMapping> =
+        throw UnsupportedOperationException("getColumnMappingsByIdsPage is not implemented")
+
+    /**
+     * SQL-bounded keyset page of name-mapping rows (`ducklake_name_mapping`) matching [mappingIds],
+     * regardless of data-file snapshot liveness (mappings referenced by active and retired data
+     * files are both returned). Ordered ascending by `(mappingId, mappingColumnId)` strictly after
+     * [after], with at most [limit] (`1..1024`) rows and at most `1024` input IDs per call.
+     * Preserves registry `column_id`, `parent_column`, and raw `is_partition` flags. Missing IDs
+     * and empty mappings produce no rows; pair with [getColumnMappingsByIdsPage] to distinguish a
+     * present empty mapping from a missing ID.
+     */
+    fun getNameMappingsByIdsPage(
+        mappingIds: Collection<Long>,
+        after: DucklakeNameMappingCursor?,
+        limit: Int,
+    ): List<DucklakeNameMappingPageEntry> =
+        throw UnsupportedOperationException("getNameMappingsByIdsPage is not implemented")
+
+    /**
      * Registry versions including absent physical tables (hasLiveRows=false), so a page never hides
      * its seek position.
      */
@@ -167,4 +198,23 @@ data class DucklakeNameMappingRow(
     val targetFieldId: Long,
     val parentMappingColumnId: Long?,
     val isPartition: Boolean?,
+)
+
+@JvmRecord
+data class DucklakeColumnMapping(
+    val mappingId: Long,
+    val tableId: Long,
+    val type: String,
+)
+
+@JvmRecord
+data class DucklakeNameMappingCursor(
+    val mappingId: Long,
+    val mappingColumnId: Long,
+)
+
+@JvmRecord
+data class DucklakeNameMappingPageEntry(
+    val cursor: DucklakeNameMappingCursor,
+    val row: DucklakeNameMappingRow,
 )

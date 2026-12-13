@@ -87,6 +87,11 @@ internal class TestCatalogFormatAdmission {
                 refused { c.getFilePartitionValuesByFileIds(0, emptyList()) }
                 refused { c.getPartitionFieldsByIdsPage(0, emptyList(), null, 1) }
                 refused { c.getFilePartitionValuesByFileIdsPage(0, emptyList(), null, 1) }
+                refused { c.getNameMaps(emptySet()) }
+                refused { c.getPartitionNameMaps(emptySet()) }
+                refused { c.getNameMapsByIds(emptyList()) }
+                refused { c.getColumnMappingsByIdsPage(emptyList(), null, 1) }
+                refused { c.getNameMappingsByIdsPage(emptyList(), null, 1) }
                 assertThatThrownBy { session(c) { c.currentSnapshotId } }
                     .hasMessageContaining("stored format 1.1").hasMessageContaining("enableFinal11Reads")
                 assertThat(c.getSpecVersion()).isEqualTo("1.1")
@@ -140,6 +145,11 @@ internal class TestCatalogFormatAdmission {
                 refused { c.getFilePartitionValuesByFileIds(0, emptyList()) }
                 refused { c.getPartitionFieldsByIdsPage(0, emptyList(), null, 1) }
                 refused { c.getFilePartitionValuesByFileIdsPage(0, emptyList(), null, 1) }
+                refused { c.getNameMaps(emptySet()) }
+                refused { c.getPartitionNameMaps(emptySet()) }
+                refused { c.getNameMapsByIds(emptyList()) }
+                refused { c.getColumnMappingsByIdsPage(emptyList(), null, 1) }
+                refused { c.getNameMappingsByIdsPage(emptyList(), null, 1) }
                 assertThat(c.getSpecVersion()).isEqualTo("2.0-dev1")
             }
         }

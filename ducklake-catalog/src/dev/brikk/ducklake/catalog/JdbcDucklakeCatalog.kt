@@ -1128,10 +1128,85 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
             .filePartitionValuesByFileIdsPage(tableId, dataFileIds, after, limit)
     }
 
-    override fun getNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> = layout.getNameMaps(mappingIds)
+    override fun getNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> {
+        require(mappingIds.all { it >= 0 }) { "Name-map lookup requires nonnegative mapping IDs" }
+        return inNonPagedReadView { ctx -> JdbcDucklakeNameMapByIdQueries(ctx).nameMaps(mappingIds) }
+    }
 
-    override fun getPartitionNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> =
-        layout.getPartitionNameMaps(mappingIds)
+    override fun getPartitionNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> {
+        require(mappingIds.all { it >= 0 }) { "Partition name-map lookup requires nonnegative mapping IDs" }
+        return inNonPagedReadView { ctx -> JdbcDucklakeNameMapByIdQueries(ctx).partitionNameMaps(mappingIds) }
+    }
+
+    override fun getNameMapsByIds(mappingIds: Collection<Long>): Map<Long, DucklakeResolvedNameMap> {
+        require(mappingIds.all { it >= 0 }) { "Name-map lookup requires nonnegative mapping IDs" }
+        return inNonPagedReadView { ctx -> JdbcDucklakeNameMapByIdQueries(ctx).nameMapsByIds(mappingIds) }
+    }
+
+    /**
+     * Runs a multi-statement non-paged lookup inside one snapshot-isolated read view.
+     * - Opt-in final-1.1 (`strictReads`) is unchanged and still requires the caller's own [readSession].
+     * - Legacy callers already inside [readSession] reuse that session without opening a second connection.
+     * - Legacy callers outside [readSession] run all slices/phases in a single [readSession] so concurrent
+     *   expiry cannot split headers from entries or return partial flattened maps.
+     */
+    private fun <T> inNonPagedReadView(action: (DSLContext) -> T): T {
+        readSessionControl.get()?.checkActive()
+        if (reads.strictReads || reads.session != null) {
+            return guardInitialized {
+                val ctx = dsl
+                if (reads.readsSpec11Catalog(ctx)) reads.requirePlanningLayout(ctx)
+                action(ctx)
+            }
+        }
+        return readSession(
+            java.util.function.Supplier {
+                guardInitialized {
+                    action(dsl)
+                }
+            },
+        )
+    }
+
+    /**
+     * SQL-bounded keyset page of registered column-mapping headers (`ducklake_column_mapping`)
+     * matching [mappingIds], regardless of data-file snapshot liveness (mappings referenced by
+     * active and retired data files are both returned). Admits maintained legacy (0.4/1.0)
+     * catalogs and opt-in final-1.1 catalogs (which require an owned [readSession]).
+     */
+    fun getColumnMappingsByIdsPage(
+        mappingIds: Collection<Long>,
+        afterMappingId: Long?,
+        limit: Int,
+    ): List<DucklakeColumnMapping> {
+        JdbcDucklakeNameMapByIdQueries.requireColumnMappingPageArgs(mappingIds, afterMappingId, limit)
+        readSessionControl.get()?.checkActive()
+        val ctx = guardInitialized { dsl }
+        if (reads.readsSpec11Catalog(ctx)) {
+            return readPlanningMetadata().getColumnMappingsByIdsPage(mappingIds, afterMappingId, limit)
+        }
+        return JdbcDucklakeNameMapByIdQueries(ctx).columnMappingsByIdsPage(mappingIds, afterMappingId, limit)
+    }
+
+    /**
+     * SQL-bounded keyset page of name-mapping rows (`ducklake_name_mapping`) matching
+     * [mappingIds], regardless of data-file snapshot liveness (mappings referenced by active and
+     * retired data files are both returned). Admits maintained legacy (0.4/1.0) catalogs and
+     * opt-in final-1.1 catalogs (which require an owned [readSession]).
+     */
+    fun getNameMappingsByIdsPage(
+        mappingIds: Collection<Long>,
+        after: DucklakeNameMappingCursor?,
+        limit: Int,
+    ): List<DucklakeNameMappingPageEntry> {
+        JdbcDucklakeNameMapByIdQueries.requireNameMappingPageArgs(mappingIds, after, limit)
+        readSessionControl.get()?.checkActive()
+        val ctx = guardInitialized { dsl }
+        if (reads.readsSpec11Catalog(ctx)) {
+            return readPlanningMetadata().getNameMappingsByIdsPage(mappingIds, after, limit)
+        }
+        return JdbcDucklakeNameMapByIdQueries(ctx).nameMappingsByIdsPage(mappingIds, after, limit)
+    }
 
     override fun getInlinedDataInfos(tableId: Long, snapshotId: Long): List<DucklakeInlinedDataInfo> =
         inlinedRows.getInlinedDataInfos(tableId, snapshotId)

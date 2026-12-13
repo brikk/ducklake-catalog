@@ -451,7 +451,9 @@ interface DucklakeCatalog : AutoCloseable {
      * reconstruct the hierarchy when combined with [getAllColumnsWithParentage]. Used by the
      * read path to find the parquet column corresponding to a table field id when the
      * file's column names don't match the table's (e.g. case-difference, registered
-     * via `add_files`). Returns an empty map for the empty input set.
+     * via `add_files`). Returns an empty map for the empty input set. Bounded by SQL page limits
+     * plus cumulative row and text budgets; refuses explicitly with
+     * [DucklakeInvalidOperationException] if exceeded.
      */
     fun getNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>>
 
@@ -464,9 +466,30 @@ interface DucklakeCatalog : AutoCloseable {
      * The read path parses the value out of the data-file path and constant-fills the
      * column. Mirrors DuckDB's `ducklake_add_data_files(..., hive_partitioning => true)`,
      * which records partition columns this way (not as a partition spec /
-     * `ducklake_file_partition_value` rows). Returns an empty map for the empty input set.
+     * `ducklake_file_partition_value` rows). Returns an empty map for the empty input set. Bounded
+     * by SQL page limits plus cumulative row and text budgets; refuses explicitly with
+     * [DucklakeInvalidOperationException] if exceeded.
      */
     fun getPartitionNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>>
+
+    /**
+     * Resolve column name mappings matching [mappingIds] regardless of data-file snapshot liveness
+     * (mappings referenced by active and retired data files are both returned).
+     *
+     * Distinguishes name-map presence from empty mappings via `ducklake_column_mapping`:
+     * - Missing `mapping_id`s are omitted from the returned map.
+     * - Present registered mappings appear in the returned map even when they have zero rows in
+     *   `ducklake_name_mapping` (empty mapping), only regular entries (`partitionNames` empty), or
+     *   only hive-partition entries (`columnNames` empty).
+     * - Unknown `ducklake_column_mapping.type` values (anything other than `"map_by_name"`) fail
+     *   explicitly with [DucklakeInvalidOperationException].
+     *
+     * Returned entries are ordered ascending by `mappingId`. Bounded by SQL page limits plus
+     * cumulative row and text budgets across both tables and all ID batches; refuses explicitly
+     * with [DucklakeInvalidOperationException] if exceeded.
+     */
+    fun getNameMapsByIds(mappingIds: Collection<Long>): Map<Long, DucklakeResolvedNameMap> =
+        throw UnsupportedOperationException("getNameMapsByIds is not implemented")
 
     /**
      * Get partition values for all active data files of a table at the given snapshot
