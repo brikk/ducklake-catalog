@@ -21,6 +21,14 @@ import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_PARTITION_COLUM
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_PARTITION_INFO
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SORT_EXPRESSION
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SORT_INFO
+import org.jooq.impl.DSL
+
+// Active layout is one logical unit: unlike file values it cannot be planned from a prefix.
+private const val MAX_ACTIVE_FIELDS = 4096
+private const val MAX_TRANSFORM_CHARS = 256
+private const val MAPPING_PAGE = 256
+private const val MAX_MAPPING_ROWS = 65_536
+private const val MAX_MAPPING_CHARS = 16_777_216
 
 /** How a table's files are laid out: partition specs, sort keys, file partition values and name maps. */
 internal class JdbcDucklakeLayoutReads(private val reads: JdbcDucklakeReadContext) {
@@ -33,15 +41,18 @@ internal class JdbcDucklakeLayoutReads(private val reads: JdbcDucklakeReadContex
 
         val partinfo = DUCKLAKE_PARTITION_INFO.`as`("partinfo")
         val partcol = DUCKLAKE_PARTITION_COLUMN.`as`("partcol")
+        val ctx = dsl
+        val transform = DSL.substring(partcol.TRANSFORM, 1, MAX_TRANSFORM_CHARS + 1).`as`("transform")
+        var fieldCount = 0
         // Multi-table JOIN: routed through `metadata` for Quack compatibility.
         metadata.fetch(
-            dsl,
-            dsl.select(
+            ctx,
+            ctx.select(
                 partinfo.PARTITION_ID,
                 partinfo.TABLE_ID,
                 partcol.PARTITION_KEY_INDEX,
                 partcol.COLUMN_ID,
-                partcol.TRANSFORM,
+                transform,
             )
                 .from(partinfo)
                 .innerJoin(partcol)
@@ -49,11 +60,14 @@ internal class JdbcDucklakeLayoutReads(private val reads: JdbcDucklakeReadContex
                 .and(partinfo.TABLE_ID.eq(partcol.TABLE_ID))
                 .where(partinfo.TABLE_ID.eq(tableId))
                 .and(activeAt(partinfo, snapshotId))
-                .orderBy(partinfo.PARTITION_ID, partcol.PARTITION_KEY_INDEX),
+                .orderBy(partinfo.PARTITION_ID, partcol.PARTITION_KEY_INDEX)
+                .limit(MAX_ACTIVE_FIELDS + 1),
         ) { r ->
+            if (++fieldCount > MAX_ACTIVE_FIELDS) invalidRichMetadata("Active partition layout exceeds $MAX_ACTIVE_FIELDS fields")
+            ReadPageText.requirePageText(r, MAX_TRANSFORM_CHARS)
             val partitionId = orZero(r.get(partinfo.PARTITION_ID))
             tableIdByPartition[partitionId] = orZero(r.get(partinfo.TABLE_ID))
-            val parsed = DucklakePartitionTransform.parseCatalogTransform(r.get(partcol.TRANSFORM))
+            val parsed = DucklakePartitionTransform.parseCatalogTransform(r.get(transform))
             fieldsByPartition.getOrPut(partitionId) { mutableListOf() }
                 .add(
                     DucklakePartitionField(
@@ -146,53 +160,55 @@ internal class JdbcDucklakeLayoutReads(private val reads: JdbcDucklakeReadContex
         return result
     }
 
-    fun getNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> {
-        if (mappingIds.isEmpty()) {
-            return emptyMap()
-        }
-        val nm = DUCKLAKE_NAME_MAPPING.`as`("nm")
-        val result: MutableMap<Long, MutableMap<Long, String>> = mutableMapOf()
-        dsl.select(nm.MAPPING_ID, nm.TARGET_FIELD_ID, nm.SOURCE_NAME)
-            .from(nm)
-            .where(nm.MAPPING_ID.`in`(mappingIds))
-            // Every nesting level: upstream reconstructs parent/child entries and maps recursively
-            // by target_field_id. This flattened API preserves the same information because target
-            // field ids are global and callers already have getAllColumnsWithParentage().
-            // Exclude hive partition entries — those have no parquet column to find.
-            .and(nm.IS_PARTITION.isFalse.or(nm.IS_PARTITION.isNull))
-            .forEach { r ->
-                val mappingId = r.get(nm.MAPPING_ID)
-                val fieldId = r.get(nm.TARGET_FIELD_ID)
-                val sourceName = r.get(nm.SOURCE_NAME)
-                if (mappingId != null && fieldId != null && sourceName != null) {
-                    result.getOrPut(mappingId) { mutableMapOf() }[fieldId] = sourceName
-                }
-            }
-        return result
-    }
+    fun getNameMaps(mappingIds: Set<Long>) = mappings(mappingIds, partition = false)
 
-    fun getPartitionNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> {
-        if (mappingIds.isEmpty()) {
-            return emptyMap()
-        }
+    fun getPartitionNameMaps(mappingIds: Set<Long>) = mappings(mappingIds, partition = true)
+
+    private data class MappingEntry(val id: Long, val column: Long, val fieldId: Long?, val name: String?)
+
+    /** Mapping IDs are immutable. Page the entries too: a single file can have a very wide schema. */
+    private fun mappings(mappingIds: Set<Long>, partition: Boolean): Map<Long, Map<Long, String>> {
+        if (mappingIds.isEmpty()) return emptyMap()
+        if (mappingIds.size > MAX_MAPPING_ROWS) invalidRichMetadata("Too many name mapping IDs")
+        val ctx = dsl
         val nm = DUCKLAKE_NAME_MAPPING.`as`("nm")
-        val result: MutableMap<Long, MutableMap<Long, String>> = mutableMapOf()
-        dsl.select(nm.MAPPING_ID, nm.TARGET_FIELD_ID, nm.SOURCE_NAME)
-            .from(nm)
-            .where(nm.MAPPING_ID.`in`(mappingIds))
-            // Top-level entries only — a hive partition column is never nested.
-            .and(nm.PARENT_COLUMN.isNull)
-            // Only the hive-partition entries: their value comes from the file path, not a
-            // parquet column (the inverse of getNameMaps, which excludes them).
-            .and(nm.IS_PARTITION.isTrue)
-            .forEach { r ->
-                val mappingId = r.get(nm.MAPPING_ID)
-                val fieldId = r.get(nm.TARGET_FIELD_ID)
-                val sourceName = r.get(nm.SOURCE_NAME)
-                if (mappingId != null && fieldId != null && sourceName != null) {
-                    result.getOrPut(mappingId) { mutableMapOf() }[fieldId] = sourceName
+        val source = ReadPageText.pageText(nm.SOURCE_NAME, MAPPING_PAGE).`as`("source_name")
+        // Hive partition entries are always top-level. Parquet mappings include nested fields.
+        val filter = if (partition) nm.PARENT_COLUMN.isNull.and(nm.IS_PARTITION.isTrue)
+        else nm.IS_PARTITION.isFalse.or(nm.IS_PARTITION.isNull)
+        val result = mutableMapOf<Long, MutableMap<Long, String>>()
+        var rowsLeft = MAX_MAPPING_ROWS
+        var charsLeft = MAX_MAPPING_CHARS
+        for (ids in mappingIds.chunked(MAPPING_PAGE)) {
+            var seek = DSL.noCondition()
+            while (true) {
+                val page = metadata.fetch(
+                    ctx,
+                    ctx.select(nm.MAPPING_ID, nm.COLUMN_ID, nm.TARGET_FIELD_ID, source).from(nm)
+                        .where(nm.MAPPING_ID.`in`(ids)).and(filter).and(seek)
+                        .orderBy(nm.MAPPING_ID, nm.COLUMN_ID.asc().nullsFirst()).limit(MAPPING_PAGE + 1),
+                ) { row ->
+                    ReadPageText.requirePageText(row)
+                    val id = row.get(nm.MAPPING_ID) ?: invalidRichMetadata("Missing mapping ID")
+                    val column = row.get(nm.COLUMN_ID) ?: invalidRichMetadata("Missing mapping column ID")
+                    MappingEntry(id, column, row.get(nm.TARGET_FIELD_ID), row.get(source))
                 }
+                if ((1 until page.size).any { page[it - 1].id == page[it].id && page[it - 1].column == page[it].column }) {
+                    throw DucklakeCatalogCorruptionException("Duplicate name mapping column ID")
+                }
+                for (entry in page.take(MAPPING_PAGE)) {
+                    rowsLeft--
+                    charsLeft -= entry.name?.length ?: 0
+                    if (rowsLeft < 0 || charsLeft < 0) invalidRichMetadata("Name mapping planning budget exceeded")
+                    if (entry.fieldId != null && entry.name != null) {
+                        result.getOrPut(entry.id) { mutableMapOf() }[entry.fieldId] = entry.name
+                    }
+                }
+                if (page.size <= MAPPING_PAGE) break
+                val (id, column) = page[MAPPING_PAGE - 1]
+                seek = nm.MAPPING_ID.gt(id).or(nm.MAPPING_ID.eq(id).and(nm.COLUMN_ID.gt(column)))
             }
+        }
         return result
     }
 }

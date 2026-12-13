@@ -580,12 +580,17 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     override fun getSchema(schemaName: String, snapshotId: Long): DucklakeSchema? {
         val sch = DUCKLAKE_SCHEMA.`as`("sch")
         val ctx = dsl
-        return ctx.selectFrom(sch)
-            .where(CatalogIdentifiers.matches(ctx, sch.SCHEMA_NAME, schemaName))
-            .and(activeAt(sch, snapshotId))
-            .limit(2) // Keep ambiguity detection without transferring an unbounded duplicate set.
-            .fetchOne()
-            ?.let { toDucklakeSchema(it) }
+        val match = CatalogIdentifiers.matches(ctx, sch.SCHEMA_NAME, schemaName)
+        return boundedOwner(ctx, sch, match.and(activeAt(sch, snapshotId)))?.let(::toDucklakeSchema)
+    }
+
+    /** Orphan scans use these single-owner lookups to choose a filesystem root. Never return a clipped path. */
+    private fun <R : org.jooq.Record> boundedOwner(ctx: DSLContext, owner: Table<R>, condition: Condition): R? {
+        val max = DucklakeCleanupLimits.MAX_PATH_LENGTH
+        val row = ctx.select(ReadPageText.boundedRecordFields(owner, "owner", max)).from(owner)
+            .where(condition).limit(2).fetchOne() ?: return null
+        ReadPageText.requirePageText(row, max)
+        return ReadPageText.recordSlice(ctx, owner, row, 0)
     }
 
     override fun listTables(schemaId: Long, snapshotId: Long): List<DucklakeTable> {
@@ -601,22 +606,14 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
 
         val tab = DUCKLAKE_TABLE.`as`("tab")
         val ctx = dsl
-        return ctx.selectFrom(tab)
-            .where(tab.SCHEMA_ID.eq(schema.schemaId))
+        val match = tab.SCHEMA_ID.eq(schema.schemaId)
             .and(CatalogIdentifiers.matches(ctx, tab.TABLE_NAME, tableName))
-            .and(activeAt(tab, snapshotId))
-            .limit(2)
-            .fetchOne()
-            ?.let { toDucklakeTable(it) }
+        return boundedOwner(ctx, tab, match.and(activeAt(tab, snapshotId)))?.let(::toDucklakeTable)
     }
 
     override fun getTableById(tableId: Long, snapshotId: Long): DucklakeTable? {
         val tab = DUCKLAKE_TABLE.`as`("tab")
-        return dsl.selectFrom(tab)
-            .where(tab.TABLE_ID.eq(tableId))
-            .and(activeAt(tab, snapshotId))
-            .fetchOne()
-            ?.let { toDucklakeTable(it) }
+        return boundedOwner(dsl, tab, tab.TABLE_ID.eq(tableId).and(activeAt(tab, snapshotId)))?.let(::toDucklakeTable)
     }
 
     override fun getTableColumns(tableId: Long, snapshotId: Long): List<DucklakeColumn> =

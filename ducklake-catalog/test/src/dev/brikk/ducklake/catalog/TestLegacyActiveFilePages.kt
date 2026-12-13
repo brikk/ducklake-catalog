@@ -73,6 +73,77 @@ internal class TestLegacyActiveFilePages {
     }
 
     @Test
+    fun wideNameMapPagesKeepNestedNamesSeparateFromHiveAndRejectOversizedNames() {
+        LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB).use { f ->
+            f.seed()
+            f.metadata(
+                "INSERT INTO ducklake_name_mapping(mapping_id,column_id,source_name,target_field_id,parent_column,is_partition) " +
+                    "SELECT 1,i,'field_' || i,1000+i,CASE WHEN i > 0 THEN 0 END,false FROM range(513) r(i); " +
+                    "INSERT INTO ducklake_name_mapping(mapping_id,column_id,source_name,target_field_id,is_partition) " +
+                    "VALUES (1,513,'dt',1513,true), (2,0,'tail',2000,false)",
+            )
+            f.reader().use { c ->
+                val ids = setOf(1L, 2L)
+                val names = c.getNameMaps(ids)
+                assertThat(names[1L]).hasSize(513).containsEntry(1512L, "field_512")
+                assertThat(names[2L]).containsEntry(2000L, "tail")
+                assertThat(c.getPartitionNameMaps(ids)).isEqualTo(mapOf(1L to mapOf(1513L to "dt")))
+            }
+            f.metadata("UPDATE ducklake_name_mapping SET source_name = repeat('z', 16385) WHERE mapping_id = 2")
+            f.reader().use { c ->
+                assertThatThrownBy { c.getNameMaps(setOf(1L, 2L)) }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+            }
+        }
+    }
+
+    @Test
+    fun activePartitionLayoutCannotReturnAPrefixWhenThePlanningBudgetIsExceeded() {
+        LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB).use { f ->
+            f.native("CREATE TABLE lake.t(i INTEGER)")
+            val (s, id) = f.reader().use { c ->
+                val snapshot = c.currentSnapshotId
+                snapshot to c.getTable("main", "t", snapshot)!!.tableId
+            }
+            f.metadata(
+                "INSERT INTO ducklake_partition_info(partition_id,table_id,begin_snapshot) VALUES (1,$id,$s); " +
+                    "INSERT INTO ducklake_partition_column(partition_id,table_id,partition_key_index,column_id,transform) " +
+                    "SELECT 1,$id,i,i+1,'identity' FROM range(4097) r(i)",
+            )
+            f.reader().use { c ->
+                assertThatThrownBy { c.getPartitionSpecs(id, s) }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("4096")
+            }
+            f.metadata("DELETE FROM ducklake_partition_column WHERE partition_key_index >= 1")
+            f.reader().use { c -> assertThat(c.getPartitionSpecs(id, s)).hasSize(1) }
+            f.metadata("UPDATE ducklake_partition_column SET transform = repeat('t', 257)")
+            f.reader().use { c ->
+                assertThatThrownBy { c.getPartitionSpecs(id, s) }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("256")
+            }
+        }
+    }
+
+    @Test
+    fun cleanupScopeLookupsNeverReturnClippedOwnerPaths() {
+        LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB).use { f ->
+            f.native("CREATE SCHEMA lake.s; CREATE TABLE lake.s.t(id INTEGER)")
+            val (s, id) = f.reader().use { c ->
+                val snapshot = c.currentSnapshotId
+                snapshot to c.getTable("s", "t", snapshot)!!.tableId
+            }
+            f.metadata("UPDATE ducklake_table SET path = repeat('x', 16385) WHERE table_id = $id")
+            f.reader().use { c ->
+                assertThatThrownBy { c.getTable("s", "t", s) }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+                assertThatThrownBy { c.getTableById(id, s) }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+            }
+            f.metadata("UPDATE ducklake_schema SET path = repeat('y', 16385) WHERE schema_name = 's'")
+            f.reader().use { c ->
+                assertThatThrownBy { c.getSchema("s", s) }.isInstanceOf(DucklakeInvalidOperationException::class.java)
+            }
+        }
+    }
+
+    @Test
     fun ambiguousPageBoundaryAndOversizedPathFailRatherThanReturningAPrefix() {
         LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB).use { f ->
             f.native("CREATE TABLE lake.t AS SELECT * FROM range(10000)")
