@@ -19,7 +19,6 @@ import com.zaxxer.hikari.HikariConfig
 import com.zaxxer.hikari.HikariDataSource
 import dev.brikk.ducklake.catalog.SnapshotRange.activeAt
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_COLUMN
-import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_COLUMN_TAG
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DATA_FILE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_DELETE_FILE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILE_COLUMN_STATS
@@ -35,7 +34,6 @@ import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_SNAPSHOT_CHANGE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_TABLE
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_TABLE_COLUMN_STATS
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_TABLE_STATS
-import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_TAG
 import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeColumnMappingRecord
 import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeDataFileRecord
 import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeDeleteFileRecord
@@ -1417,13 +1415,42 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         }
     }
 
-    override fun listViews(schemaId: Long, snapshotId: Long): List<DucklakeView> =
-        JdbcDucklakeViewReads(dsl, metadata).listViews(schemaId, snapshotId)
+    @Volatile
+    internal var viewReadLimits: ViewReadLimits = ViewReadLimits.DEFAULT
 
-    override fun getView(schemaName: String, viewName: String, snapshotId: Long): DucklakeView? {
-        val schema = getSchema(schemaName, snapshotId) ?: return null
-        return JdbcDucklakeViewReads(dsl, metadata).getView(schema.schemaId, schemaName, viewName, snapshotId)
+    @Volatile
+    internal var commentReadLimits: CommentReadLimits = CommentReadLimits.DEFAULT
+
+    private fun checkReadActive() {
+        readSessionControl.get()?.checkActive()
     }
+
+    private fun <T> inConsistentReadView(action: (DSLContext) -> T): T {
+        checkReadActive()
+        if (reads.session != null) {
+            return action(guardInitialized { dsl })
+        }
+        if (reads.strictReads) {
+            // Preserve the strictReads contract ("enableFinal11Reads requires readSession...").
+            dsl
+        }
+        return readSession(java.util.function.Supplier {
+            action(guardInitialized { dsl })
+        })
+    }
+
+    override fun listViews(schemaId: Long, snapshotId: Long): List<DucklakeView> =
+        inConsistentReadView { ctx ->
+            JdbcDucklakeViewReads(ctx, metadata, viewReadLimits, ::checkReadActive)
+                .listViews(schemaId, snapshotId)
+        }
+
+    override fun getView(schemaName: String, viewName: String, snapshotId: Long): DucklakeView? =
+        inConsistentReadView { ctx ->
+            val schema = getSchema(schemaName, snapshotId) ?: return@inConsistentReadView null
+            JdbcDucklakeViewReads(ctx, metadata, viewReadLimits, ::checkReadActive)
+                .getView(schema.schemaId, schemaName, viewName, snapshotId)
+        }
 
     internal fun interface WriteTransactionAction {
         @Throws(SQLException::class)
@@ -1818,8 +1845,10 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         columnAliases: List<String>,
         tags: Map<String, String?>,
     ) {
-        JdbcDucklakeViewChanges.validateViewTags(tags)
+        JdbcDucklakeViewChanges.validateViewName(viewName)
         val definition = ViewDefinition(sql, dialect, columnAliases)
+        JdbcDucklakeViewChanges.validateViewDefinition(definition)
+        JdbcDucklakeViewChanges.validateViewTags(tags)
         executeWriteTransaction("create view $schemaName.$viewName") { tx ->
             JdbcDucklakeViewChanges(tx, metadata).createView(schemaName, viewName, definition, tags)
         }
@@ -1837,6 +1866,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         targetSchemaName: String,
         targetViewName: String,
     ) {
+        JdbcDucklakeViewChanges.validateViewName(targetViewName)
         executeWriteTransaction(
             "rename view $sourceSchemaName.$sourceViewName to $targetSchemaName.$targetViewName",
         ) { tx ->
@@ -1853,8 +1883,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         columnAliases: List<String>,
         tags: Map<String, String?>,
     ) {
-        JdbcDucklakeViewChanges.validateViewTags(tags)
         val definition = ViewDefinition(sql, dialect, columnAliases)
+        JdbcDucklakeViewChanges.validateViewDefinition(definition)
+        JdbcDucklakeViewChanges.validateViewTags(tags)
         executeWriteTransaction("alter view $schemaName.$viewName") { tx ->
             JdbcDucklakeViewChanges(tx, metadata).replaceViewMetadata(schemaName, viewName, definition, tags)
         }
@@ -1869,8 +1900,9 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         tags: Map<String, String?>,
         precondition: ViewMetadataPrecondition,
     ) {
-        JdbcDucklakeViewChanges.validateViewTags(tags)
         val definition = ViewDefinition(sql, dialect, columnAliases)
+        JdbcDucklakeViewChanges.validateViewDefinition(definition)
+        JdbcDucklakeViewChanges.validateViewTags(tags)
         executeWriteTransaction("alter view $schemaName.$viewName") { tx ->
             JdbcDucklakeViewChanges(tx, metadata)
                 .replaceViewMetadata(schemaName, viewName, definition, tags, precondition)
@@ -1885,10 +1917,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         precondition: ViewMetadataPrecondition,
     ) {
         require(tagKey.isNotEmpty()) { "View tag key must not be empty" }
-        JdbcDucklakeViewChanges.encodeStrictUtf8("key", tagKey)
-        if (tagValue != null) {
-            JdbcDucklakeViewChanges.encodeStrictUtf8("value", tagValue)
-        }
+        JdbcDucklakeViewChanges.validateViewTag(tagKey, tagValue)
         executeWriteTransaction("alter view $schemaName.$viewName") { tx ->
             JdbcDucklakeViewChanges(tx, metadata)
                 .setViewTag(schemaName, viewName, tagKey, tagValue, precondition)
@@ -2073,42 +2102,31 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     }
 
     override fun setTableComment(tableId: Long, comment: String?) {
+        CommentReadLimits.validateComment("Table comment", comment)
         executeWriteTransaction("set comment on table $tableId") { tx ->
             JdbcDucklakeTableDdl(tx, reads).setTableComment(tableId, comment)
         }
     }
 
     override fun getTableComment(tableId: Long, snapshotId: Long): String? {
-        val tag = DUCKLAKE_TAG.`as`("tag")
-        return dsl.select(tag.VALUE)
-            .from(tag)
-            .where(tag.OBJECT_ID.eq(tableId))
-            .and(tag.KEY.eq(JdbcDucklakeTableDdl.COMMENT_TAG_KEY))
-            .and(activeAt(tag, snapshotId))
-            .fetchOne(tag.VALUE)
+        checkReadActive()
+        val ctx = guardInitialized { dsl }
+        return JdbcDucklakeCommentReads(ctx, metadata, commentReadLimits, ::checkReadActive)
+            .getTableComment(tableId, snapshotId)
     }
 
     override fun setColumnComment(tableId: Long, columnId: Long, comment: String?) {
+        CommentReadLimits.validateComment("Column comment", comment)
         executeWriteTransaction("set comment on column $columnId of table $tableId") { tx ->
             JdbcDucklakeTableDdl(tx, reads).setColumnComment(tableId, columnId, comment)
         }
     }
 
-    override fun getColumnComments(tableId: Long, snapshotId: Long): Map<Long, String> {
-        val ctag = DUCKLAKE_COLUMN_TAG.`as`("ctag")
-        return dsl.select(ctag.COLUMN_ID, ctag.VALUE)
-            .from(ctag)
-            .where(ctag.TABLE_ID.eq(tableId))
-            .and(ctag.KEY.eq(JdbcDucklakeTableDdl.COMMENT_TAG_KEY))
-            .and(activeAt(ctag, snapshotId))
-            .fetch()
-            .mapNotNull { r ->
-                val columnId = r.get(ctag.COLUMN_ID) ?: return@mapNotNull null
-                val value = r.get(ctag.VALUE) ?: return@mapNotNull null
-                columnId to value
-            }
-            .toMap()
-    }
+    override fun getColumnComments(tableId: Long, snapshotId: Long): Map<Long, String> =
+        inConsistentReadView { ctx ->
+            JdbcDucklakeCommentReads(ctx, metadata, commentReadLimits, ::checkReadActive)
+                .getColumnComments(tableId, snapshotId)
+        }
 
     /** Fresh per attempt, before any column/sort/stat mutation; registration can change on retry. */
     private fun executeColumnSchemaChange(operation: String, tableId: Long, action: WriteTransactionAction) {

@@ -290,12 +290,13 @@ internal class JdbcDucklakeTableDdl(
 
     fun setTableComment(tableId: Long, comment: String?) {
         val tag = DUCKLAKE_TAG.`as`("tag")
-        endSnapshotActive(tag, tag.END_SNAPSHOT, tag.OBJECT_ID.eq(tableId).and(tag.KEY.eq(COMMENT_TAG_KEY)))
+        val keyField = DSL.field(DSL.quotedName("tag", "key"), String::class.java)
+        endSnapshotActive(tag, tag.END_SNAPSHOT, tag.OBJECT_ID.eq(tableId).and(CatalogTagKeys.equalsExact(ctx, keyField, COMMENT_TAG_KEY)))
         if (comment != null) {
             ctx.insertInto(tag)
                 .set(tag.OBJECT_ID, tableId)
                 .set(tag.BEGIN_SNAPSHOT, tx.getNewSnapshotId())
-                .set(tag.KEY, COMMENT_TAG_KEY)
+                .set(DSL.field(DSL.quotedName("key"), String::class.java), COMMENT_TAG_KEY)
                 .set(tag.VALUE, comment)
                 .execute()
         }
@@ -307,14 +308,17 @@ internal class JdbcDucklakeTableDdl(
 
     fun setColumnComment(tableId: Long, columnId: Long, comment: String?) {
         val ctag = DUCKLAKE_COLUMN_TAG.`as`("ctag")
-        val columnComment = ctag.TABLE_ID.eq(tableId).and(ctag.COLUMN_ID.eq(columnId)).and(ctag.KEY.eq(COMMENT_TAG_KEY))
+        val keyField = DSL.field(DSL.quotedName("ctag", "key"), String::class.java)
+        val columnComment = ctag.TABLE_ID.eq(tableId)
+            .and(ctag.COLUMN_ID.eq(columnId))
+            .and(CatalogTagKeys.equalsExact(ctx, keyField, COMMENT_TAG_KEY))
         endSnapshotActive(ctag, ctag.END_SNAPSHOT, columnComment)
         if (comment != null) {
             ctx.insertInto(ctag)
                 .set(ctag.TABLE_ID, tableId)
                 .set(ctag.COLUMN_ID, columnId)
                 .set(ctag.BEGIN_SNAPSHOT, tx.getNewSnapshotId())
-                .set(ctag.KEY, COMMENT_TAG_KEY)
+                .set(DSL.field(DSL.quotedName("key"), String::class.java), COMMENT_TAG_KEY)
                 .set(ctag.VALUE, comment)
                 .execute()
         }
