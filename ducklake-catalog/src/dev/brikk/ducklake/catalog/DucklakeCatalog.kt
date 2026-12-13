@@ -56,7 +56,9 @@ interface DucklakeCatalog : AutoCloseable {
     fun listSchemas(snapshotId: Long): List<DucklakeSchema>
 
     /**
-     * Get a specific schema by name at the given snapshot
+     * Get a specific schema by name at the given snapshot. JDBC rejects owner text
+     * (including names and paths) longer than [DucklakeCleanupLimits.MAX_PATH_LENGTH]
+     * UTF-16 code units rather than returning a truncated storage root.
      */
     fun getSchema(schemaName: String, snapshotId: Long): DucklakeSchema?
 
@@ -66,12 +68,13 @@ interface DucklakeCatalog : AutoCloseable {
     fun listTables(schemaId: Long, snapshotId: Long): List<DucklakeTable>
 
     /**
-     * Get a specific table by name at the given snapshot
+     * Get a specific table by name at the given snapshot. The JDBC text limits of
+     * [getSchema] apply to both the schema and the table.
      */
     fun getTable(schemaName: String, tableName: String, snapshotId: Long): DucklakeTable?
 
     /**
-     * Get table by ID at the given snapshot
+     * Get table by ID at the given snapshot. The JDBC text limits of [getSchema] apply.
      */
     fun getTableById(tableId: Long, snapshotId: Long): DucklakeTable?
 
@@ -433,7 +436,8 @@ interface DucklakeCatalog : AutoCloseable {
     fun analyzeTable(tableId: Long, rowCount: Long)
 
     /**
-     * Get partition specs for a table at the given snapshot
+     * Get partition specs for a table at the given snapshot. JDBC rejects layouts with
+     * more than 4,096 active fields or transform strings over 256 UTF-16 code units.
      */
     fun getPartitionSpecs(tableId: Long, snapshotId: Long): List<DucklakePartitionSpec>
 
@@ -469,6 +473,9 @@ interface DucklakeCatalog : AutoCloseable {
      * read path to find the parquet column corresponding to a table field id when the
      * file's column names don't match the table's (e.g. case-difference, registered
      * via `add_files`). Returns an empty map for the empty input set.
+     * JDBC refuses a call exceeding 65,536 input IDs, 65,536 matching entries,
+     * 16,384 UTF-16 code units per name or 16,777,216 in total. Batch independent
+     * mappings within a read session and cap the combined plan in the caller.
      */
     fun getNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>>
 
@@ -482,6 +489,7 @@ interface DucklakeCatalog : AutoCloseable {
      * column. Mirrors DuckDB's `ducklake_add_data_files(..., hive_partitioning => true)`,
      * which records partition columns this way (not as a partition spec /
      * `ducklake_file_partition_value` rows). Returns an empty map for the empty input set.
+     * The per-call JDBC row, ID and name budgets of [getNameMaps] apply.
      */
     fun getPartitionNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>>
 
