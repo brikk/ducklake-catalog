@@ -58,6 +58,9 @@ internal class TestJdbcDucklakeCatalogScheduledFileReferencePage {
         assertThatThrownBy { stub.listScheduledFilePage(Instant.EPOCH, null, 1) }
             .isInstanceOf(UnsupportedOperationException::class.java)
             .hasMessageContaining("listScheduledFilePage")
+        assertThatThrownBy { stub.listProtectedScheduledFileReferencePage(Instant.EPOCH, null, 1) }
+            .isInstanceOf(UnsupportedOperationException::class.java)
+            .hasMessageContaining("listProtectedScheduledFileReferencePage")
     }
 
     @Nested
@@ -179,7 +182,8 @@ internal class TestJdbcDucklakeCatalogScheduledFileReferencePage {
                     enqueue(id = 2, path = "corrupt.parquet")
                     exec("UPDATE ducklake_files_scheduled_for_deletion SET $mutation WHERE data_file_id = 2")
                     assertCorrupt { catalog.listScheduledFileReferencePage(null, 1) }
-                    // Fresh readSession runs the invalidity probe even when resuming from a non-null cursor.
+                    // Both unpinned direct resumes and fresh readSessions run the corruption probe.
+                    assertCorrupt { catalog.listScheduledFileReferencePage(valid, 1) }
                     assertCorrupt {
                         catalog.readSession(Supplier { catalog.listScheduledFileReferencePage(valid, 1) })
                     }
@@ -195,6 +199,7 @@ internal class TestJdbcDucklakeCatalogScheduledFileReferencePage {
             val recording = RecordingMetadata(metadata)
             val queries = JdbcDucklakeCleanupQueries(catalog.forConnection(connection), recording)
             assertCorrupt { queries.listScheduledFileReferencePage(null, 1) }
+            assertCorrupt { queries.listScheduledFileReferencePage(DucklakeScheduledFileReference(1, max, true), 1) }
             assertCorrupt {
                 catalog.readSession(
                     Supplier {
@@ -252,14 +257,15 @@ internal class TestJdbcDucklakeCatalogScheduledFileReferencePage {
                 .containsPattern("limit 2|fetch next 2 rows only")
                 .doesNotContain("offset", "select *")
 
-            // Page 2 skips the global invalidity scan and bounds hashing to the selected ID group window.
+            // Unpinned direct page 2 always runs the corruption probe and bounds hashing to the ID group window.
             val page2 = queries.listScheduledFileReferencePage(page1.last(), 2)
             assertThat(page2).hasSize(1)
-            assertThat(recording.rowCounts).containsExactly(0, 2, 2, 2, 1)
-            assertThat(recording.sql[3])
+            assertThat(recording.rowCounts).containsExactly(0, 2, 2, 0, 2, 1)
+            assertThat(recording.sql[3]).containsPattern("limit 1|fetch next 1 rows only")
+            assertThat(recording.sql[4])
                 .containsPattern("limit 3|fetch next 3 rows only")
                 .doesNotContain("sha2", "sha256", "16385")
-            assertThat(recording.sql[4])
+            assertThat(recording.sql[5])
                 .contains("16385")
                 .containsPattern("limit 2|fetch next 2 rows only")
                 .doesNotContain("offset", "select *")
@@ -279,19 +285,19 @@ internal class TestJdbcDucklakeCatalogScheduledFileReferencePage {
                             "begin_snapshot, end_snapshot) VALUES (NULL, 20, 'null-id.parquet', true, 1, 9)",
                     )
                     assertCorrupt { catalog.listRetainedFileReferencePage(kind, null, 1) }
+                    assertCorrupt { catalog.listRetainedFileReferencePage(kind, 0, 1) }
+                    assertCorrupt { catalog.listRetainedFileReferencePage(kind, 1, 1) }
                     assertCorrupt {
                         catalog.readSession(Supplier { catalog.listRetainedFileReferencePage(kind, 0, 1) })
                     }
-                    assertCorrupt {
-                        catalog.readSession(Supplier { catalog.listRetainedFileReferencePage(kind, 1, 1) })
-                    }
 
-                    // 2. Negative file_id alongside valid rows fails closed on page 1 and fresh readSession resume.
+                    // 2. Negative file_id alongside valid rows fails closed on page 1, unpinned resume, and readSession.
                     exec("DELETE FROM ducklake_${name}_file")
                     file(kind, -1, path = "neg-id.parquet")
                     file(kind, 1)
                     file(kind, 2)
                     assertCorrupt { catalog.listRetainedFileReferencePage(kind, null, 1) }
+                    assertCorrupt { catalog.listRetainedFileReferencePage(kind, 0, 1) }
                     assertCorrupt {
                         catalog.readSession(Supplier { catalog.listRetainedFileReferencePage(kind, 0, 1) })
                     }

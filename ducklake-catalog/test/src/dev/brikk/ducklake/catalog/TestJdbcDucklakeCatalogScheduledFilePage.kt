@@ -62,6 +62,104 @@ internal class TestJdbcDucklakeCatalogScheduledFilePage {
             return all
         }
 
+        private fun drainProtectedReferences(limit: Int): List<DucklakeScheduledFileReference> {
+            val all = mutableListOf<DucklakeScheduledFileReference>()
+            var after: DucklakeScheduledFileReference? = null
+            var pages = 0
+            while (true) {
+                val page = catalog.listProtectedScheduledFileReferencePage(cutoff, after, limit)
+                if (page.isEmpty()) break
+                all.addAll(page)
+                after = page.last()
+                pages++
+                check(pages < 100) { "protected scheduled reference pagination did not terminate" }
+            }
+            return all
+        }
+
+        @Test
+        fun protectedScheduledFileReferencePagePreservesRepeatedAliasThroughIneligibleRows() {
+            val older = scheduled.minusSeconds(10)
+            val atCutoff = cutoff.atOffset(ZoneOffset.UTC)
+            val younger = scheduled.plusDays(1)
+            val shared = "p".repeat(1500) + "/"
+
+            // Real hazard: same (data_file_id, path, relative) has BOTH an older eligible row AND a
+            // younger or undated row. Subtracting eligible from all-age distinct refs would lose it.
+            enqueue(0, "eligible-only-low.parquet", older)
+            enqueue(1, "alias.parquet", older)
+            enqueue(2, "alias.parquet", younger)
+            enqueue(3, "eligible-only-mid.parquet", older)
+            enqueue(5, "same.parquet", older)
+            enqueue(5, "same.parquet", younger)
+            enqueue(5, "undated-same.parquet", older)
+            exec(
+                "INSERT INTO ducklake_files_scheduled_for_deletion (data_file_id, path, path_is_relative, " +
+                    "schedule_start) VALUES (5, 'undated-same.parquet', true, NULL), " +
+                    "(5, 'undated-only.parquet', false, NULL), (8, 'undated-tail.parquet', true, NULL)",
+            )
+            enqueue(5, "at-cutoff.parquet", atCutoff)
+            enqueue(5, "same.parquet", atCutoff, relative = false)
+            enqueue(5, "CAFE", younger)
+            enqueue(5, "cafe", younger)
+            enqueue(5, "cafe ", younger)
+            enqueue(5, shared + "z", younger)
+            enqueue(5, shared + "a", younger)
+            enqueue(6, "eligible-only-high.parquet", older)
+            enqueue(10, "eligible-only-tail.parquet", older)
+
+            val allAge = drainScheduledReferences(1024).toSet()
+            val eligibleTriples = drainScheduledPage(1024)
+                .map { DucklakeScheduledFileReference(it.dataFileId, it.path, it.pathIsRelative) }.toSet()
+            // Demonstrate why allAge - eligibleTriples is unsafe: it drops both repeated-ID protected rows!
+            assertThat(allAge - eligibleTriples)
+                .doesNotContain(
+                    DucklakeScheduledFileReference(5, "same.parquet", true),
+                    DucklakeScheduledFileReference(5, "undated-same.parquet", true),
+                )
+
+            val expectedProtected = setOf(
+                DucklakeScheduledFileReference(2, "alias.parquet", true),
+                DucklakeScheduledFileReference(5, "same.parquet", true),
+                DucklakeScheduledFileReference(5, "same.parquet", false),
+                DucklakeScheduledFileReference(5, "undated-same.parquet", true),
+                DucklakeScheduledFileReference(5, "undated-only.parquet", false),
+                DucklakeScheduledFileReference(5, "at-cutoff.parquet", true),
+                DucklakeScheduledFileReference(5, "CAFE", true),
+                DucklakeScheduledFileReference(5, "cafe", true),
+                DucklakeScheduledFileReference(5, "cafe ", true),
+                DucklakeScheduledFileReference(5, shared + "z", true),
+                DucklakeScheduledFileReference(5, shared + "a", true),
+                DucklakeScheduledFileReference(8, "undated-tail.parquet", true),
+            )
+            val byOne = drainProtectedReferences(1)
+            val byTwo = drainProtectedReferences(2)
+            val byThree = drainProtectedReferences(3)
+            assertThat(byOne).hasSize(expectedProtected.size).containsExactlyInAnyOrderElementsOf(expectedProtected)
+            assertThat(byTwo).containsExactlyElementsOf(byOne)
+            assertThat(byThree).containsExactlyElementsOf(byOne)
+            assertThat(catalog.listProtectedScheduledFileReferencePage(cutoff, byOne.last(), 1)).isEmpty()
+
+            // Exact microsecond-ceiling complement: +1ns moves at-cutoff from protected to eligible.
+            assertThat(catalog.listProtectedScheduledFileReferencePage(cutoff.plusNanos(1), null, 1024).map { it.path })
+                .doesNotContain("at-cutoff.parquet")
+                .contains("same.parquet", "undated-same.parquet", "undated-only.parquet")
+
+            // Verify both Stage 1 (group query) and Stage 2 (page query) apply the protected scope predicate.
+            val recording = RecordingMetadata(metadata)
+            val queries = JdbcDucklakeCleanupQueries(catalog.forConnection(connection), recording)
+            val p1 = queries.listProtectedScheduledFileReferencePage(cutoff, null, 2)
+            assertThat(p1).containsExactlyElementsOf(byOne.take(2))
+            assertThat(recording.sql[0]).contains("schedule_start is null").containsPattern("limit 1|fetch next 1 rows only")
+            assertThat(recording.sql[1])
+                .contains("schedule_start is null")
+                .containsPattern("limit 2|fetch next 2 rows only")
+                .doesNotContain("sha2", "sha256", "16385")
+            assertThat(recording.sql[2])
+                .contains("schedule_start is null", "16385")
+                .containsPattern("limit 2|fetch next 2 rows only")
+        }
+
         @Test
         fun continuesAcrossRepeatedTimestampsIdsPathsFlagsAndLongPrefixesWithoutStarvation() {
             val t0 = scheduled.minusSeconds(10)
@@ -158,12 +256,21 @@ internal class TestJdbcDucklakeCatalogScheduledFilePage {
             assertThat(recording.sql[3]).doesNotContain("sha2", "sha256", "16385")
             assertThat(recording.sql[5]).doesNotContain("sha2", "sha256", "16385")
 
-            // Same once-per-session behavior holds for listScheduledFileReferencePage and listRetainedFileReferencePage.
+            // Same once-per-session behavior holds for scheduled reference and protected reference pages.
             val r1 = queries.listScheduledFileReferencePage(null, 2)
             val r2 = queries.listScheduledFileReferencePage(r1.last(), 2)
             assertThat(r1.map { it.dataFileId }).containsExactly(1L, 2L)
             assertThat(r2.map { it.dataFileId }).containsExactly(3L, 4L)
             assertThat(recording.rowCounts.takeLast(5)).containsExactly(0, 2, 2, 3, 2)
+
+            enqueue(11, "protected-1.parquet", scheduled.plusDays(1))
+            enqueue(12, "protected-2.parquet", scheduled.plusDays(1))
+            enqueue(13, "protected-3.parquet", scheduled.plusDays(1))
+            val pr1 = queries.listProtectedScheduledFileReferencePage(cutoff, null, 2)
+            val pr2 = queries.listProtectedScheduledFileReferencePage(cutoff, pr1.last(), 2)
+            assertThat(pr1.map { it.dataFileId }).containsExactly(11L, 12L)
+            assertThat(pr2.map { it.dataFileId }).containsExactly(13L)
+            assertThat(recording.rowCounts.takeLast(5)).containsExactly(0, 2, 2, 2, 1)
         }
 
         @Test
@@ -176,9 +283,18 @@ internal class TestJdbcDucklakeCatalogScheduledFilePage {
                     enqueue(id = 2, path = "corrupt.parquet", time = scheduled)
                     exec("UPDATE ducklake_files_scheduled_for_deletion SET $mutation WHERE data_file_id = 2")
                     assertCorrupt { catalog.listScheduledFilePage(cutoff, null, 1) }
+                    assertCorrupt { catalog.listScheduledFilePage(cutoff, valid, 1) }
                     assertCorrupt {
                         catalog.readSession(Supplier { catalog.listScheduledFilePage(cutoff, valid, 1) })
                     }
+                    // Also verify protected-page corruption refusal on unpinned resume.
+                    exec("DELETE FROM ducklake_files_scheduled_for_deletion")
+                    enqueue(id = 1, path = "ok.parquet", time = scheduled.plusDays(1))
+                    enqueue(id = 2, path = "corrupt.parquet", time = scheduled.plusDays(1))
+                    exec("UPDATE ducklake_files_scheduled_for_deletion SET $mutation WHERE data_file_id = 2")
+                    val validRef = DucklakeScheduledFileReference(1, "ok.parquet", true)
+                    assertCorrupt { catalog.listProtectedScheduledFileReferencePage(cutoff, null, 1) }
+                    assertCorrupt { catalog.listProtectedScheduledFileReferencePage(cutoff, validRef, 1) }
                 }
 
             exec("DELETE FROM ducklake_files_scheduled_for_deletion")

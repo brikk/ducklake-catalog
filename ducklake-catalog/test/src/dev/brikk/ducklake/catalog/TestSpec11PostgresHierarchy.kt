@@ -120,6 +120,24 @@ class TestSpec11PostgresHierarchy {
                 assertThatThrownBy { c.listScheduledFilePage(Instant.EPOCH, null, 1) }
                     .isInstanceOf(DucklakeInvalidOperationException::class.java)
                     .hasMessageContaining("nested-schema")
+                assertThatThrownBy { c.listProtectedScheduledFileReferencePage(Instant.EPOCH, null, 1) }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("nested-schema")
+            }
+            // Opt-in 1.1 reader outside readSession must NOT bypass its readSession guard via implicit pinning.
+            f.reader(enableFinal11Reads = true).use { optInUnpinned ->
+                assertThatThrownBy { optInUnpinned.listRetainedFileReferencePage(DucklakeFileKind.DATA, null, 1) }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("readSession")
+                assertThatThrownBy { optInUnpinned.listScheduledFileReferencePage(null, 1) }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("readSession")
+                assertThatThrownBy { optInUnpinned.listScheduledFilePage(Instant.EPOCH, null, 1) }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("readSession")
+                assertThatThrownBy { optInUnpinned.listProtectedScheduledFileReferencePage(Instant.EPOCH, null, 1) }
+                    .isInstanceOf(DucklakeInvalidOperationException::class.java)
+                    .hasMessageContaining("readSession")
             }
             // Default (non-1.1) reader refuses stored 1.1 on all legacy cleanup traversal routes.
             f.reader(enableFinal11Reads = false).use { defaultReader ->
@@ -128,6 +146,8 @@ class TestSpec11PostgresHierarchy {
                 assertThatThrownBy { defaultReader.listScheduledFileReferencePage(null, 1) }
                     .isInstanceOf(DucklakeCatalogFormatNotAdmittedException::class.java)
                 assertThatThrownBy { defaultReader.listScheduledFilePage(Instant.EPOCH, null, 1) }
+                    .isInstanceOf(DucklakeCatalogFormatNotAdmittedException::class.java)
+                assertThatThrownBy { defaultReader.listProtectedScheduledFileReferencePage(Instant.EPOCH, null, 1) }
                     .isInstanceOf(DucklakeCatalogFormatNotAdmittedException::class.java)
             }
         }

@@ -68,6 +68,13 @@ internal class JdbcDucklakeCleanupQueries(
     ): List<DucklakeScheduledFileReference> =
         scheduledQueries.listScheduledFileReferencePage(after, limit)
 
+    fun listProtectedScheduledFileReferencePage(
+        olderThan: Instant,
+        after: DucklakeScheduledFileReference?,
+        limit: Int,
+    ): List<DucklakeScheduledFileReference> =
+        scheduledQueries.listProtectedScheduledFileReferencePage(olderThan, after, limit)
+
     fun listRetainedFileReferencePage(
         kind: DucklakeFileKind,
         afterFileId: Long?,
@@ -83,7 +90,7 @@ internal class JdbcDucklakeCleanupQueries(
             DucklakeFileKind.DATA -> DUCKLAKE_DATA_FILE.DATA_FILE_ID
             DucklakeFileKind.DELETE -> DUCKLAKE_DELETE_FILE.DELETE_FILE_ID
         }
-        CleanupCodec.runInvalidityProbe(oncePerReadSession, RetainedInvalidIdProbeKey(kind), afterFileId == null) {
+        CleanupCodec.runInvalidityProbe(oncePerReadSession, RetainedInvalidIdProbeKey(kind)) {
             val invalidIdQuery = dsl.selectOne().from(fileTable)
                 .where(id.isNull.or(id.lt(DSL.inline(0L))))
                 .limit(1)
