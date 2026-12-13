@@ -17,6 +17,12 @@ import java.time.OffsetDateTime
 
 object DucklakeCleanupLimits {
     const val MAX_BATCH_SIZE = 1024
+
+    /**
+     * Maximum path length measured in Unicode code points (scalar values), matching SQL
+     * `CHAR_LENGTH` / `SUBSTRING` and JVM `String.codePointCount` (at most 4 * 16,384 = 65,536
+     * UTF-8 bytes; unpaired UTF-16 surrogates are rejected).
+     */
     const val MAX_PATH_LENGTH = 16384
 }
 
