@@ -455,6 +455,7 @@ internal class TestJdbcDucklakeCatalogBoundedCleanup {
             catalog.readSession(
                 Supplier {
                     val batch = catalog.listScheduledFileBatch(cutoff, 1)
+                    val scheduledRefs = catalog.listScheduledFileReferencePage(null, 1)
                     val root = catalog.getCleanupDataPath()
                     assertThat(root).isEqualTo(initialRoot)
                     val data = catalog.listRetainedFileReferencePage(DucklakeFileKind.DATA, null, 1)
@@ -472,6 +473,7 @@ internal class TestJdbcDucklakeCatalogBoundedCleanup {
                     clearRoots()
                     insertRoot("changed-root/")
                     assertThat(catalog.listScheduledFileBatch(cutoff, 1)).isEqualTo(batch)
+                    assertThat(catalog.listScheduledFileReferencePage(null, 1)).isEqualTo(scheduledRefs)
                     assertThat(catalog.getCleanupDataPath()).isEqualTo(root)
                     assertThat(catalog.listRetainedFileReferencePage(DucklakeFileKind.DATA, null, 1)).isEqualTo(data)
                     assertThat(catalog.listRetainedFileReferencePage(DucklakeFileKind.DELETE, null, 1))
@@ -479,6 +481,7 @@ internal class TestJdbcDucklakeCatalogBoundedCleanup {
                 }
             )
             assertThat(catalog.listScheduledFileBatch(cutoff, 1)).isEmpty()
+            assertThat(catalog.listScheduledFileReferencePage(null, 1)).isEmpty()
             assertThat(catalog.getCleanupDataPath()).isEqualTo("changed-root/")
             DucklakeFileKind.entries.forEach {
                 assertThat(catalog.listRetainedFileReferencePage(it, null, 1)).isEmpty()
@@ -527,34 +530,36 @@ internal class TestJdbcDucklakeCatalogBoundedCleanup {
             val recording = RecordingMetadata(metadata)
             val queries = JdbcDucklakeCleanupQueries(catalog.forConnection(connection), recording)
             assertThat(queries.listRetainedFileReferencePage(DucklakeFileKind.DATA, null, 2)).hasSize(2)
-            assertThat(recording.rowCounts).containsExactly(2, 1, 1)
-            assertThat(recording.fieldCounts).containsExactly(4, 4, 3)
+            // [invalidIdProbe(0), filesWithLookahead(3), tablesForPageOnly(1), schemasForPageOnly(1)]
+            assertThat(recording.rowCounts).containsExactly(0, 3, 1, 1)
+            assertThat(recording.fieldCounts).containsExactly(1, 4, 4, 3)
+            assertThat(recording.sql[0]).containsPattern("limit 1|fetch next 1 rows only")
             if (backend == Backend.POSTGRES) {
-                assertThat(recording.sql[1])
+                assertThat(recording.sql[2])
                     .contains("lateral", "with ties", "values", "20")
                     .containsPattern("limit 2|fetch next 2 rows only")
             } else {
-                assertThat(recording.sql[1])
+                assertThat(recording.sql[2])
                     .contains("tab.table_id in (20)", "version.table_id = tab.table_id")
                     .containsPattern("limit 1|fetch next 1 rows only")
                     .containsPattern("limit 2|fetch next 2 rows only")
             }
-            assertThat(recording.sql[2])
+            assertThat(recording.sql[3])
                 .contains("sch.schema_id in (10)", "version.schema_id = sch.schema_id")
                 .containsPattern("limit 1|fetch next 1 rows only")
                 .containsPattern("limit 2|fetch next 2 rows only")
             assertThat(recording.sql.joinToString()).doesNotContain("select *", "offset", "comment")
             if (backend != Backend.POSTGRES) assertThat(recording.sql.joinToString()).doesNotContain("join")
-            recording.sql.forEach { assertThat(it).contains("16385") }
+            recording.sql.drop(1).forEach { assertThat(it).contains("16385") }
             assertThat(queries.listRetainedFileReferencePage(DucklakeFileKind.DATA, 2, 2).single().pathRef.tableId)
                 .isEqualTo(21L)
-            assertThat(recording.sql[4])
+            assertThat(recording.sql[6])
                 .contains(if (backend == Backend.POSTGRES) "cast(21 as bigint)" else "tab.table_id in (21)")
-            assertThat(recording.sql[5]).contains("sch.schema_id in (11)")
+            assertThat(recording.sql[7]).contains("sch.schema_id in (11)")
             assertThat(queries.listRetainedFileReferencePage(DucklakeFileKind.DATA, null, 3)).hasSize(3)
-            assertThat(recording.rowCounts.takeLast(3)).containsExactly(3, 2, 2)
-            assertThat(recording.sql[7]).containsPattern("limit 3|fetch next 3 rows only")
-            assertThat(recording.sql[8]).containsPattern("limit 3|fetch next 3 rows only")
+            assertThat(recording.rowCounts.takeLast(4)).containsExactly(0, 3, 2, 2)
+            assertThat(recording.sql[10]).containsPattern("limit 3|fetch next 3 rows only")
+            assertThat(recording.sql[11]).containsPattern("limit 3|fetch next 3 rows only")
         }
 
         @Test
@@ -780,6 +785,38 @@ internal class TestJdbcDucklakeCatalogBoundedCleanup {
             assertThatThrownBy(action).isInstanceOf(DucklakeCatalogCorruptionException::class.java)
         }
 
+        protected fun drainScheduledReferences(pageSize: Int): List<DucklakeScheduledFileReference> {
+            val all = mutableListOf<DucklakeScheduledFileReference>()
+            var after: DucklakeScheduledFileReference? = null
+            var pages = 0
+            while (true) {
+                val page = catalog.listScheduledFileReferencePage(after, pageSize)
+                if (page.isEmpty()) break
+                all.addAll(page)
+                after = page.last()
+                pages++
+                check(pages < 100) { "scheduled file reference pagination did not terminate" }
+            }
+            return all
+        }
+
+        protected fun withUnconstrainedFileTable(kind: DucklakeFileKind, action: () -> Unit) {
+            val name = if (kind == DucklakeFileKind.DATA) "data" else "delete"
+            val table = "ducklake_${name}_file"
+            val backup = "cleanup_original_${name}_file"
+            exec("ALTER TABLE $table RENAME TO $backup")
+            try {
+                exec("CREATE TABLE $table AS SELECT * FROM $backup")
+                if (backend == Backend.MYSQL) {
+                    exec("ALTER TABLE $table MODIFY ${name}_file_id BIGINT NULL")
+                }
+                action()
+            } finally {
+                exec("DROP TABLE $table")
+                exec("ALTER TABLE $backup RENAME TO $table")
+            }
+        }
+
         protected fun withUnconstrainedSchema(action: () -> Unit) {
             // Shipped schemas have a schema_id PK. Only these history/corruption tests need to
             // admit multiple versions/duplicates, without changing any production schema or file PK.
@@ -796,7 +833,7 @@ internal class TestJdbcDucklakeCatalogBoundedCleanup {
 
     }
 
-    private class RecordingMetadata(private val delegate: MetadataQuery) : MetadataQuery by delegate {
+    internal class RecordingMetadata(private val delegate: MetadataQuery) : MetadataQuery by delegate {
         val sql = mutableListOf<String>()
         val rowCounts = mutableListOf<Int>()
         val fieldCounts = mutableListOf<Int>()

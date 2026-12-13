@@ -105,13 +105,14 @@ class TestPostgresMetadataPlanningScale {
                 val cleanup = JdbcDucklakeCleanupQueries(ctx, recorder)
                 val page = cleanup.listRetainedFileReferencePage(DucklakeFileKind.DATA, 0, 940)
                 assertThat(page.map { it.fileId }).containsExactlyElementsOf((1L..940L).toList())
-                assertThat(recorder.rows).containsExactly(940, 24, 1)
-                recorder.queries.forEach { query ->
+                assertThat(recorder.rows).containsExactly(0, 942, 24, 1)
+                recorder.queries.drop(1).forEach { query ->
                     assertThat(query.bindValues).contains(DucklakeCleanupLimits.MAX_PATH_LENGTH + 1)
                 }
-                val filePlan = explain(conn, recorder.queries[0], "files", mode)
-                val tablePlan = explain(conn, recorder.queries[1], "tables", mode)
-                val schemaPlan = explain(conn, recorder.queries[2], "schemas", mode)
+                val invalidIdPlan = explain(conn, recorder.queries[0], "invalid_ids", mode)
+                val filePlan = explain(conn, recorder.queries[1], "files", mode)
+                val tablePlan = explain(conn, recorder.queries[2], "tables", mode)
+                val schemaPlan = explain(conn, recorder.queries[3], "schemas", mode)
                 val stats = catalog.getColumnStats(20, 10)
                 assertThat(stats).hasSize(8)
                 stats.forEach { column ->
@@ -120,7 +121,8 @@ class TestPostgresMetadataPlanningScale {
                     assertThat(column.maxValue).isEqualTo("10")
                 }
                 val statisticsPlan = explain(conn, catalog.fileColumnStatisticsQuery(ctx, 20, 10), "statistics", mode)
-                assertThat(maxLoops(filePlan)).isLessThanOrEqualTo(940.0)
+                assertThat(maxLoops(invalidIdPlan)).isLessThanOrEqualTo(1.0)
+                assertThat(maxLoops(filePlan)).isLessThanOrEqualTo(942.0)
                 assertThat(maxLoops(tablePlan))
                     .`as`("latest-parent lookup must not repeat for every historical row")
                     .isLessThanOrEqualTo(24.0)
