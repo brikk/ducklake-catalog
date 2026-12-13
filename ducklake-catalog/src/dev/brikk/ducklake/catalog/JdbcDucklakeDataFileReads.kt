@@ -38,11 +38,16 @@ internal class JdbcDucklakeDataFileReads(private val reads: JdbcDucklakeReadCont
         after: DucklakeDataFileCursor?,
         limit: Int,
     ): List<DucklakeDataFilePageEntry> {
-        reads.requireReadPage(tableId, snapshotId, limit)
+        reads.requireReadPage(tableId, snapshotId, limit, allowLegacy = true)
         require(after == null || (after.dataFileId >= 0 && (after.deleteFileId == null || after.deleteFileId >= 0))) {
             "Invalid active-file cursor"
         }
-        return fetchDataFilePageEntries(tableId, snapshotId, after, limit)
+        // One lookahead catches a repeated association key even at the page boundary.
+        val rows = fetchDataFilePageEntries(tableId, snapshotId, after, limit + 1)
+        if ((1 until rows.size).any { rows[it - 1].cursor == rows[it].cursor }) {
+            throw DucklakeCatalogCorruptionException("Duplicate active data/delete file association")
+        }
+        return rows.take(limit)
     }
 
     private fun fetchDataFilePageEntries(
@@ -55,11 +60,12 @@ internal class JdbcDucklakeDataFileReads(private val reads: JdbcDucklakeReadCont
         val afterCondition = if (after == null) DSL.trueCondition() else file.DATA_FILE_ID.gt(after.dataFileId)
             .or(file.DATA_FILE_ID.eq(after.dataFileId).and(deleteOrder.gt(after.deleteFileId ?: -1L)))
         // Multi-table JOIN: routed through `metadata` for Quack compatibility.
-        val query = dsl.select(fields.projection).from(file).leftJoin(delfile)
+        val ctx = dsl
+        val query = ctx.select(fields.projection).from(file).leftJoin(delfile)
             .on(file.DATA_FILE_ID.eq(delfile.DATA_FILE_ID)).and(activeAt(delfile, snapshotId))
             .where(file.TABLE_ID.eq(tableId)).and(activeAt(file, snapshotId)).and(afterCondition)
-            .orderBy(file.DATA_FILE_ID, deleteOrder)
-        return reads.metadata.fetch(dsl, if (limit == null) query else query.limit(limit)) { r ->
+            .orderBy(file.DATA_FILE_ID.asc().nullsFirst(), deleteOrder)
+        return reads.metadata.fetch(ctx, if (limit == null) query else query.limit(limit)) { r ->
             if (limit != null) requirePageText(r)
             fields.entry(r)
         }
@@ -81,6 +87,8 @@ internal class JdbcDucklakeDataFileReads(private val reads: JdbcDucklakeReadCont
         val deleteFilePathIsRelative = delfile.PATH_IS_RELATIVE.`as`("delete_file_path_is_relative")
         val deleteFileFooterSize = delfile.FOOTER_SIZE.`as`("delete_file_footer_size")
         val deleteFilePartialMax = delfile.PARTIAL_MAX.`as`("delete_file_partial_max")
+        val deleteTableId = delfile.TABLE_ID.`as`("delete_table_id")
+        val deleteTarget = delfile.DATA_FILE_ID.`as`("delete_target")
         val projection = listOf(
             file.DATA_FILE_ID,
             file.TABLE_ID,
@@ -103,6 +111,8 @@ internal class JdbcDucklakeDataFileReads(private val reads: JdbcDucklakeReadCont
             pageText(delfile.FORMAT, limit).`as`(delfile.FORMAT.name),
             deleteFilePartialMax,
             delfile.DELETE_FILE_ID,
+            deleteTableId,
+            deleteTarget,
         )
 
         fun entry(r: Record): DucklakeDataFilePageEntry {
@@ -141,14 +151,19 @@ internal class JdbcDucklakeDataFileReads(private val reads: JdbcDucklakeReadCont
                     r.get(file.RECORD_COUNT), r.get(file.FILE_SIZE_BYTES),
                 ),
                 optionalNonNegative = listOf(r.get(dataFileFooterSize)),
+                paged = paged,
             )
-            if (r.get(delfile.DELETE_FILE_ID) != null) {
+            if (r.get(deleteTarget) != null) {
+                if (paged && r.get(deleteTableId) != r.get(file.TABLE_ID)) {
+                    throw DucklakeCatalogCorruptionException("Active delete file belongs to a different table")
+                }
                 reads.requireReadDescriptor(
                     listOf(
                         r.get(delfile.DELETE_FILE_ID), r.get(deleteFilePath), r.get(deleteFilePathIsRelative),
                         r.get(delfile.FORMAT),
                     ),
                     optionalNonNegative = listOf(r.get(deleteFileFooterSize)),
+                    paged = paged,
                 )
             }
             if (paged) {

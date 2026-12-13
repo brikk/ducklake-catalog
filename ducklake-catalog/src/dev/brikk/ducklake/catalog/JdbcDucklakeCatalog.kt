@@ -658,7 +658,12 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     override fun getDataFiles(tableId: Long, snapshotId: Long): List<DucklakeDataFile> =
         dataFiles.getDataFiles(tableId, snapshotId)
 
-    /** SQL-limited active associations. Drain in one owned view; an empty page means the end, not a file lease. */
+    /**
+     * SQL-limited active associations for legacy and opt-in 1.1 catalogs. Drain in one
+     * [readSession] using the last returned cursor and a fixed visible snapshot. A page
+     * contains at most [limit] entries (1..1024). An empty page means the end, not a
+     * file lease. Consumers must bound the combined plan and retain physical files.
+     */
     fun getDataFilesPage(
         tableId: Long,
         snapshotId: Long,

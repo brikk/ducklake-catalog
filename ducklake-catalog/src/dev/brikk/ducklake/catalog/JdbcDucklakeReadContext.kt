@@ -117,19 +117,22 @@ internal class JdbcDucklakeReadContext(
         }
     }
 
-    fun requireReadPage(tableId: Long, snapshotId: Long, limit: Int) {
+    fun requireReadPage(tableId: Long, snapshotId: Long, limit: Int, allowLegacy: Boolean = false) {
         require(limit in 1..MAX_PAGE && tableId >= 0 && snapshotId >= 0) {
             "Read page requires limit in 1..$MAX_PAGE and nonnegative table/snapshot IDs"
         }
-        if (!readsSpec11Catalog(dsl)) {
+        if (session == null) invalidRichMetadata("SQL-paged reads require an owned readSession")
+        val ctx = dsl
+        if (readsSpec11Catalog(ctx)) {
+            requirePlanningLayout(ctx)
+        } else if (!allowLegacy) {
             invalidRichMetadata("SQL-paged reads require an owned opt-in final-1.1 session")
         }
-        requirePlanningLayout(dsl)
         if (!snapshotVisible(snapshotId)) invalidRichMetadata("Read-page snapshot is not visible in this owned view")
     }
 
-    fun requireReadDescriptor(values: List<Any?>, optionalNonNegative: List<Long?> = emptyList()) {
-        if (!strictReads) return
+    fun requireReadDescriptor(values: List<Any?>, optionalNonNegative: List<Long?> = emptyList(), paged: Boolean = false) {
+        if (!strictReads && !paged) return
         if (values.any { it == null }) {
             throw DucklakeCatalogCorruptionException(
                 "NULL required opt-in file descriptor value; cannot fabricate zero/false",
