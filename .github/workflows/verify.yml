@@ -27,8 +27,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    # The maintained suite, both Quack JVMs and full replay run serially for publication.
-    timeout-minutes: 150
+    timeout-minutes: 90
     outputs:
       verified_sha: ${{ steps.verified.outputs.sha }}
     steps:
@@ -86,13 +85,7 @@ jobs:
         run: ./gradlew :ducklake-catalog:quackPreviewTest -Pducklake.quack.java=25 -Pducklake.preview.cli=/tmp/opencode/duckdb-release/duckdb --no-configuration-cache --stacktrace
       - name: Full pristine corpus when requested
         if: inputs.full_corpus
-        env:
-          TIME24_019: ${{ inputs.publication_channel == 'release' && inputs.publication_ref == 'refs/tags/v0.19.0' }}
-        run: |
-          if [ "$TIME24_019" = true ]; then
-            echo "::warning::0.19.0 only: six known JDBC TIME 24:00 conversions may fail (duckdb-java#448). See TestIdentityControl report."
-          fi
-          ./gradlew :ducklake-test-corpus-replay:test --rerun -Dducklake.corpus.dirs=all -Dducklake.release.time24="$TIME24_019" --no-configuration-cache --stacktrace
+        run: ./gradlew :ducklake-test-corpus-replay:test --rerun -Dducklake.corpus.dirs=all --no-configuration-cache --stacktrace
       - name: Emit verified SHA only after successful checks
         id: verified
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"

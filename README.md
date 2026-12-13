@@ -21,7 +21,7 @@ Published to **Maven Central** under the `dev.brikk.ducklake` group.
 
 ## Using it as a dependency
 
-Latest release: **0.19.0**
+Latest release: **0.19.0** (`main` is `0.20.0-SNAPSHOT`)
 
 See [user documentation](docs/README.md) for compatibility, producer contracts and
 [release notes](docs/releases/RELEASE-0.19.0.md). This version adds materialization guards, bounded metadata APIs and DuckDB 2.0.1 support.

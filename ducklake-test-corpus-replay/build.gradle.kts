@@ -11,7 +11,7 @@ plugins {
     alias(libs.plugins.vanniktech.publish)
 }
 
-version = "0.19.0"
+version = "0.20.0-SNAPSHOT"
 
 // Published to Maven Central as dev.brikk.ducklake:ducklake-test-corpus-replay. This ships the
 // engine-agnostic replay FRAMEWORK only (DuckDB oracle, SLT parser/driver, ReplayReadEngine
@@ -106,8 +106,6 @@ tasks.withType<Test> {
         ?: layout.buildDirectory.dir("corpus-duckdb").get().asFile.absolutePath)
     // Directory selection: default starter set; "-Dducklake.corpus.dirs=all" for the full corpus.
     System.getProperty("ducklake.corpus.dirs")?.let { systemProperty("ducklake.corpus.dirs", it) }
-    systemProperty("ducklake.release.time24", project.version.toString() == "0.19.0" &&
-        System.getProperty("ducklake.release.time24") == "true")
     systemProperty("ducklake.read.fixtures", project(":ducklake-catalog").layout.buildDirectory.dir("read-fixtures").get().asFile.absolutePath)
 }
 

@@ -7,6 +7,23 @@ Trino 483/484 and Doris qualified the local snapshot. Verify the Central artifac
 separately before changing consumer pins. This is an adoption milestone, not a
 connector release.
 
+## Published artifact receipt
+
+Tag [`v0.19.0`](https://github.com/brikk/ducklake-catalog/releases/tag/v0.19.0),
+commit `33ecd86b450d8a835c696e2c0b5d8d2a7262354f`,
+[publication run](https://github.com/brikk/ducklake-catalog/actions/runs/49035064184).
+On 2026-12-13 the [Central repository](https://repo.maven.apache.org/maven2/dev/brikk/ducklake/)
+listed 0.19.0 for all three modules. POM and Gradle coordinates matched the
+release, and the four downloads matched both their Gradle SHA-256 entries
+and the JARs built locally from the tag:
+
+```text
+aaeda4c691e236252d4670f690a6410e4db5d266b859726198877107c4aa32ac  ducklake-catalog-0.19.0.jar
+2103160396b6e8f1f9f5db856eb29d8e0af2c933c9e70a38e8689f972be96d85  ducklake-catalog-0.19.0-test-fixtures.jar
+2b55d2ffcb0f41718f5fec5356ec106213fa622aa93922680fd64030e67d06f9  ducklake-test-corpus-replay-0.19.0.jar
+d48d254b5b422e44e64b21e90902e53f5fd372f0df9dc2da8633985776c5a3d1  slt-format-0.19.0.jar
+```
+
 ## Engine upgrade and verification
 
 DuckDB/JDBC are at `2.0.1 / 2.0.1.0`. The owner confirmed that the existing
