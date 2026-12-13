@@ -181,16 +181,34 @@ class TestJdbcDucklakeCatalogInlinedValueDecoding {
     }
 
     @Test
-    fun rawReadIsUnchangedAndChangeFeedDecodesToo() {
+    fun rawReadPreservesContractWithLosslessTimeTextAndChangeFeedDecodesToo() {
         val snapshot = pgCatalog.currentSnapshotId
         val table = pgCatalog.getTable("test_schema", "alltypes", snapshot)!!
         val cols = pgCatalog.getTableColumns(table.tableId, snapshot)
         val sv = pgCatalog.getInlinedDataInfos(table.tableId, snapshot).single().schemaVersion
         val raw = pgCatalog.readInlinedData(table.tableId, sv, snapshot, cols).single()
-        assertThat(raw[cols.indexOfFirst { it.columnName == "s" }])
+        val pgByName = cols.indices.associate { cols[it].columnName to raw[it] }
+        assertThat(pgByName["s"])
             .`as`("raw form is the backend's (BYTEA)")
             .isInstanceOf(ByteArray::class.java)
-        assertThat(raw[cols.indexOfFirst { it.columnName == "d" }]).isInstanceOf(String::class.java)
+        assertThat(pgByName["d"]).isInstanceOf(String::class.java)
+        assertThat(pgByName["t"]).isEqualTo("12:34:56.123456")
+        assertThat(pgByName["ttz"]).isEqualTo("12:34:56.123456+02")
+        assertThat(pgByName["ts"]).isInstanceOf(String::class.java)
+        assertThat(pgByName["iv"]).isNotInstanceOf(String::class.java)
+        assertThat(pgByName["st"]).isInstanceOf(String::class.java)
+
+        val duckSnapshot = duckCatalog.currentSnapshotId
+        val duckTable = duckCatalog.getTable("test_schema", "alltypes", duckSnapshot)!!
+        val duckCols = duckCatalog.getTableColumns(duckTable.tableId, duckSnapshot)
+        val duckSv = duckCatalog.getInlinedDataInfos(duckTable.tableId, duckSnapshot).single().schemaVersion
+        val duckRaw = duckCatalog.readInlinedData(duckTable.tableId, duckSv, duckSnapshot, duckCols).single()
+        val duckByName = duckCols.indices.associate { duckCols[it].columnName to duckRaw[it] }
+        assertThat(duckByName["t"]).isEqualTo("12:34:56.123456")
+        assertThat(duckByName["ttz"]).isEqualTo("12:34:56.123456+02")
+        assertThat(duckByName["ts"]).isNotInstanceOf(String::class.java)
+        assertThat(duckByName["st"]).isNotInstanceOf(String::class.java)
+        assertThat(duckByName["li"]).isNotInstanceOf(String::class.java)
 
         val changes =
             pgCatalog.getInlinedChangesBetweenDecoded(table.tableId, sv, snapshot, snapshot, cols.map { it.columnId })

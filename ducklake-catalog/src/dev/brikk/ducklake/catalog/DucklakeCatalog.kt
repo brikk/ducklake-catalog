@@ -615,22 +615,25 @@ interface DucklakeCatalog : AutoCloseable {
      * Read inlined data rows for a table at a given snapshot.
      * Queries ducklake_inlined_data_{tableId}_{schemaVersion} with snapshot filtering.
      * Returns RAW JDBC values for each row, one List per row, ordered by column — i.e. the
-     * backend's PHYSICAL representation (on PostgreSQL `varchar` arrives as `byte[]`, temporals and
-     * nested values as DuckDB text, `time` as `java.sql.Time`, …; see [InlinedValues]). Prefer
+     * backend's PHYSICAL representation (on PostgreSQL `varchar` arrives as `byte[]`, `date` /
+     * `timestamp*` and nested values as DuckDB text, …; see [InlinedValues]), except that
+     * top-level `time` / `time_ns` / `timetz` columns are projected as lossless `VARCHAR` text
+     * so JDBC drivers never truncate subseconds through `java.sql.Time` or expose packed `timetz`
+     * encodings. Nested columns and `timestamp*` columns retain their legacy backend mapping. Prefer
      * [readInlinedDataDecoded], which normalises them; this form is kept for consumers that carry
      * their own converter.
      * Ordinary legacy reads supply scalar initial defaults for requested root IDs absent from the
      * physical schema, using metadata at [snapshotId], not caller-supplied defaults/types.
      * Existing stored NULLs remain NULL. Missing-column defaults on MySQL and default types/history
      * that cannot be decoded reject explicitly. Synthesized defaults use the shared typed projection's
-     * text/byte representations; present columns retain their original raw JDBC representation.
+     * text/byte representations; present non-time columns retain their original raw JDBC representation.
      * Without final-1.1 opt-in, an empty projection returns one empty list per live row.
      * With [DucklakeCatalogConfig.enableFinal11Reads], reads require an owned [readSession] and
      * default, type-evolution or payload projections that cannot be decoded exactly are rejected, not
      * guessed as NULL.
      * In that opt-in tier, each root containing temporal leaves (including a whole nested root)
      * is returned as validated native VARCHAR text, not a JDBC temporal/container object. Raw CDC
-     * uses the same contract; unsupported infinities/TIME 24:00 still fail. Legacy raw paths are unchanged.
+     * uses the same contract; unsupported infinities/TIME 24:00 still fail. Other legacy raw paths are unchanged.
      */
     fun readInlinedData(
         tableId: Long,
