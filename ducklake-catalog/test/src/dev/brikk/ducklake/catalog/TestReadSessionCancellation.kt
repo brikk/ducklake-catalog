@@ -132,6 +132,66 @@ class TestReadSessionCancellation {
         lockedQuery(cancel = false)
     }
 
+    @Test
+    fun mysqlActiveFilePagesHonorCancellationAndDeadlineBeforeUnlockAndRecover() {
+        Spec11MySqlFixture().use { f ->
+            f.native("CREATE TABLE lake.t AS SELECT i FROM range(10000) r(i)", version = "1.0")
+            val config = f.readerConfig().apply {
+                enableFinal11Reads = false
+                maxCatalogConnections = 1
+            }
+            JdbcDucklakeCatalog(config).use { c ->
+                val snapshot = c.currentSnapshotId
+                val table = c.getTable("main", "t", snapshot)!!.tableId
+                fun page(control: DucklakeReadSessionControl) =
+                    c.readSession(control, Supplier { c.getDataFilesPage(table, snapshot, null, 1) })
+
+                val expected = page(DucklakeReadSessionControl(30))
+                assertThat(expected).hasSize(1)
+                for (cancel in listOf(true, false)) {
+                    assertBlockedMySqlRead(f, config, cancel) { page(it) }
+                    assertThat(page(DucklakeReadSessionControl(30))).isEqualTo(expected)
+                }
+            }
+        }
+    }
+
+    private fun assertBlockedMySqlRead(
+        f: Spec11MySqlFixture,
+        config: DucklakeCatalogConfig,
+        cancel: Boolean,
+        read: (DucklakeReadSessionControl) -> Unit,
+    ) {
+        val control = DucklakeReadSessionControl(if (cancel) 30 else 5)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            java.sql.DriverManager.getConnection(
+                config.catalogDatabaseUrl, config.catalogDatabaseUser, config.catalogDatabasePassword,
+            ).use { lock ->
+                lock.createStatement().use { it.execute("LOCK TABLES ducklake_data_file WRITE") }
+                val query = executor.submit { read(control) }
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+                while (!query.isDone && System.nanoTime() < deadline && !mysqlPageWaiting(f)) {
+                    TimeUnit.MILLISECONDS.sleep(25)
+                }
+                assertThat(mysqlPageWaiting(f)).isTrue()
+                if (cancel) assertThat(control.cancel()).isTrue()
+                assertThatThrownBy { query.get(10, TimeUnit.SECONDS) }
+                    .isInstanceOf(ExecutionException::class.java)
+                    .hasCauseInstanceOf(DataAccessException::class.java)
+                assertThat(mysqlPageWaiting(f)).isFalse()
+            }
+        } finally {
+            executor.shutdownNow()
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue()
+        }
+    }
+
+    private fun mysqlPageWaiting(f: Spec11MySqlFixture): Boolean = f.rows(
+        "SELECT COUNT(*) FROM information_schema.processlist WHERE id <> CONNECTION_ID() " +
+            "AND db = DATABASE() AND state LIKE 'Waiting for table%' AND info LIKE '%ducklake_data_file%'",
+    ).single().single() != "0"
+
     private fun lockedQuery(cancel: Boolean) {
         Spec11PostgresFixture().use { f ->
             f.native("CREATE TABLE lake.t(i INTEGER); INSERT INTO lake.t VALUES(7)")
