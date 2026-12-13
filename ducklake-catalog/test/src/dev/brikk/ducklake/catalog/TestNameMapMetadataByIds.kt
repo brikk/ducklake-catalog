@@ -28,6 +28,8 @@ import java.nio.file.Path
 import java.util.Locale
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.function.Supplier
 
 /**
@@ -132,6 +134,13 @@ internal class TestNameMapMetadataByIds {
                         },
                     )
                 }
+            }
+        }
+
+        @Test
+        fun legacyNonPagedLookupsRunInOneConsistentReadViewAndReuseExistingReadSession() {
+            fixture().use { f ->
+                verifyLegacyReadViewConsistencyAndSessionReuse(f::native, f::metadata, f::reader)
             }
         }
     }
@@ -1384,6 +1393,197 @@ private fun assertBoundedNameMapSql(statements: List<String>) {
 }
 
 private val BOUNDED_NAME_MAP_SQL_LIMIT = Regex("""\b(limit|fetch next)\b""", RegexOption.IGNORE_CASE)
+
+private fun verifyLegacyReadViewConsistencyAndSessionReuse(
+    native: (String) -> List<List<String?>>,
+    metadata: (String) -> Unit,
+    reader: () -> JdbcDucklakeCatalog,
+) {
+    native("CREATE TABLE lake.t(id INTEGER, region VARCHAR)")
+    val setup = reader().use { c ->
+        val s = c.currentSnapshotId
+        val t = c.getTable("main", "t", s)!!
+        val cols = c.getTableColumns(t.tableId, s).associateBy { it.columnName }
+        GuardTableSetup(s, t.tableId, cols.getValue("id").columnId, cols.getValue("region").columnId)
+    }
+    val tableId = setup.tableId
+    val idColId = setup.idColId
+    val regionColId = setup.regionColId
+
+    val headerRaceMappingId = 8101L
+    val regularPageRaceMappingId = 8102L
+    val partPageRaceMappingId = 8103L
+    val reuseSessionMappingId = 8104L
+    val multiPageRows = JdbcDucklakeNameMapByIdQueries.NONPAGED_SQL_PAGE_SIZE + 88 // 600 rows -> 2 SQL pages
+
+    metadata(
+        "INSERT INTO ducklake_column_mapping(mapping_id,table_id,type) VALUES " +
+            "($headerRaceMappingId, $tableId, 'map_by_name'), " +
+            "($regularPageRaceMappingId, $tableId, 'map_by_name'), " +
+            "($partPageRaceMappingId, $tableId, 'map_by_name'), " +
+            "($reuseSessionMappingId, $tableId, 'map_by_name')",
+    )
+    metadata(
+        "INSERT INTO ducklake_name_mapping(mapping_id,column_id,source_name,target_field_id," +
+            "parent_column,is_partition) VALUES " +
+            "($headerRaceMappingId, 1, 'SRC_ID', $idColId, NULL, false), " +
+            "($headerRaceMappingId, 2, 'src_region', $regionColId, NULL, true), " +
+            "($reuseSessionMappingId, 1, 'REUSE_ID', $idColId, NULL, false), " +
+            "($reuseSessionMappingId, 2, 'reuse_region', $regionColId, NULL, true)",
+    )
+    val regularValues = (1..multiPageRows).joinToString(",") { i ->
+        "($regularPageRaceMappingId, $i, 'reg_$i', $i, NULL, false)"
+    }
+    metadata(
+        "INSERT INTO ducklake_name_mapping(mapping_id,column_id,source_name,target_field_id," +
+            "parent_column,is_partition) VALUES $regularValues",
+    )
+    val partitionValues = (1..multiPageRows).joinToString(",") { i ->
+        "($partPageRaceMappingId, $i, 'part_$i', $i, NULL, true)"
+    }
+    metadata(
+        "INSERT INTO ducklake_name_mapping(mapping_id,column_id,source_name,target_field_id," +
+            "parent_column,is_partition) VALUES $partitionValues",
+    )
+
+    fun expireMapping(mappingId: Long) {
+        metadata("DELETE FROM ducklake_name_mapping WHERE mapping_id = $mappingId")
+        metadata("DELETE FROM ducklake_column_mapping WHERE mapping_id = $mappingId")
+    }
+
+    reader().use { c ->
+        val hook = NameMapSqlHook.attach(c)
+
+        // 1. Concurrent expiry between header (ducklake_column_mapping) and entries (ducklake_name_mapping)
+        //    must NEVER produce a phantom empty registered mapping.
+        val headerHookFired = AtomicBoolean(false)
+        hook.armOnce(
+            matches = { sql ->
+                val lower = sql.lowercase(Locale.ENGLISH)
+                lower.contains("ducklake_column_mapping") && !lower.contains("information_schema")
+            },
+            action = {
+                headerHookFired.set(true)
+                expireMapping(headerRaceMappingId)
+            },
+        )
+        val resolved = c.getNameMapsByIds(listOf(headerRaceMappingId))
+        assertThat(headerHookFired.get()).isTrue()
+        assertThat(resolved.keys).containsExactly(headerRaceMappingId)
+        assertThat(resolved.getValue(headerRaceMappingId)).isEqualTo(
+            DucklakeResolvedNameMap(
+                headerRaceMappingId,
+                tableId,
+                "map_by_name",
+                mapOf(idColId to "SRC_ID"),
+                mapOf(regionColId to "src_region"),
+            ),
+        )
+        // Subsequent call observes the committed expiry cleanly.
+        assertThat(c.getNameMapsByIds(listOf(headerRaceMappingId))).isEmpty()
+
+        // 2. Concurrent expiry between keyset pages of getNameMaps must NEVER return a partial map.
+        val regularPageHookFired = AtomicBoolean(false)
+        hook.armOnce(
+            matches = { sql ->
+                val lower = sql.lowercase(Locale.ENGLISH)
+                lower.contains("ducklake_name_mapping") && !lower.contains("information_schema")
+            },
+            action = {
+                regularPageHookFired.set(true)
+                expireMapping(regularPageRaceMappingId)
+            },
+        )
+        val regularMap = c.getNameMaps(setOf(regularPageRaceMappingId)).getValue(regularPageRaceMappingId)
+        assertThat(regularPageHookFired.get()).isTrue()
+        assertThat(regularMap).hasSize(multiPageRows)
+        assertThat(regularMap[1L]).isEqualTo("reg_1")
+        assertThat(regularMap[multiPageRows.toLong()]).isEqualTo("reg_$multiPageRows")
+        assertThat(c.getNameMaps(setOf(regularPageRaceMappingId))).isEmpty()
+
+        // 3. Concurrent expiry between keyset pages of getPartitionNameMaps must NEVER return a partial map.
+        val partPageHookFired = AtomicBoolean(false)
+        hook.armOnce(
+            matches = { sql ->
+                val lower = sql.lowercase(Locale.ENGLISH)
+                lower.contains("ducklake_name_mapping") && !lower.contains("information_schema")
+            },
+            action = {
+                partPageHookFired.set(true)
+                expireMapping(partPageRaceMappingId)
+            },
+        )
+        val partMap = c.getPartitionNameMaps(setOf(partPageRaceMappingId)).getValue(partPageRaceMappingId)
+        assertThat(partPageHookFired.get()).isTrue()
+        assertThat(partMap).hasSize(multiPageRows)
+        assertThat(partMap[1L]).isEqualTo("part_1")
+        assertThat(partMap[multiPageRows.toLong()]).isEqualTo("part_$multiPageRows")
+        assertThat(c.getPartitionNameMaps(setOf(partPageRaceMappingId))).isEmpty()
+
+        // 4. Inside an existing legacy readSession (with maxCatalogConnections = 1), all three non-paged
+        //    lookups reuse the outer session's pinned snapshot without opening a second connection.
+        c.readSession(
+            Supplier {
+                assertThat(c.getNameMapsByIds(listOf(reuseSessionMappingId)).keys)
+                    .containsExactly(reuseSessionMappingId)
+                expireMapping(reuseSessionMappingId)
+                val reused = c.getNameMapsByIds(listOf(reuseSessionMappingId)).getValue(reuseSessionMappingId)
+                assertThat(reused.columnNames).containsExactlyEntriesOf(mapOf(idColId to "REUSE_ID"))
+                assertThat(reused.partitionNames).containsExactlyEntriesOf(mapOf(regionColId to "reuse_region"))
+                assertThat(c.getNameMaps(setOf(reuseSessionMappingId)).getValue(reuseSessionMappingId))
+                    .containsExactlyEntriesOf(mapOf(idColId to "REUSE_ID"))
+                assertThat(c.getPartitionNameMaps(setOf(reuseSessionMappingId)).getValue(reuseSessionMappingId))
+                    .containsExactlyEntriesOf(mapOf(regionColId to "reuse_region"))
+            },
+        )
+        assertThat(c.getNameMapsByIds(listOf(reuseSessionMappingId))).isEmpty()
+        assertThat(c.getNameMaps(setOf(reuseSessionMappingId))).isEmpty()
+        assertThat(c.getPartitionNameMaps(setOf(reuseSessionMappingId))).isEmpty()
+    }
+}
+
+private class NameMapSqlHook {
+    private data class Armed(val matches: (String) -> Boolean, val action: () -> Unit)
+
+    private val armed = AtomicReference<Armed?>()
+
+    fun armOnce(matches: (String) -> Boolean, action: () -> Unit) {
+        armed.set(Armed(matches, action))
+    }
+
+    private fun onEnd(sql: String?) {
+        val current = armed.get() ?: return
+        if (sql != null && current.matches(sql) && armed.compareAndSet(current, null)) {
+            current.action()
+        }
+    }
+
+    companion object {
+        private val jooqConfigField =
+            JdbcDucklakeCatalog::class.java.getDeclaredField("jooqConfiguration").apply { isAccessible = true }
+        private val pooledDslField =
+            JdbcDucklakeCatalog::class.java.getDeclaredField("pooledDsl").apply { isAccessible = true }
+
+        fun attach(catalog: JdbcDucklakeCatalog): NameMapSqlHook {
+            val hook = NameMapSqlHook()
+            val provider = DefaultExecuteListenerProvider(
+                object : ExecuteListener {
+                    override fun end(ctx: ExecuteContext) {
+                        hook.onEnd(ctx.sql())
+                    }
+                },
+            )
+            appendProvider(jooqConfigField.get(catalog) as Configuration, provider)
+            appendProvider((pooledDslField.get(catalog) as DSLContext).configuration(), provider)
+            return hook
+        }
+
+        private fun appendProvider(config: Configuration, provider: DefaultExecuteListenerProvider) {
+            val existing = config.executeListenerProviders()
+            config.set(*existing, provider)
+        }
+    }
+}
 
 private class NameMapSqlTrace {
     private val statements = CopyOnWriteArrayList<String>()

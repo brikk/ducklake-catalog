@@ -1130,26 +1130,42 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
 
     override fun getNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> {
         require(mappingIds.all { it >= 0 }) { "Name-map lookup requires nonnegative mapping IDs" }
-        readSessionControl.get()?.checkActive()
-        val ctx = guardInitialized { dsl }
-        if (reads.readsSpec11Catalog(ctx)) reads.requirePlanningLayout(ctx)
-        return JdbcDucklakeNameMapByIdQueries(ctx).nameMaps(mappingIds)
+        return inNonPagedReadView { ctx -> JdbcDucklakeNameMapByIdQueries(ctx).nameMaps(mappingIds) }
     }
 
     override fun getPartitionNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> {
         require(mappingIds.all { it >= 0 }) { "Partition name-map lookup requires nonnegative mapping IDs" }
-        readSessionControl.get()?.checkActive()
-        val ctx = guardInitialized { dsl }
-        if (reads.readsSpec11Catalog(ctx)) reads.requirePlanningLayout(ctx)
-        return JdbcDucklakeNameMapByIdQueries(ctx).partitionNameMaps(mappingIds)
+        return inNonPagedReadView { ctx -> JdbcDucklakeNameMapByIdQueries(ctx).partitionNameMaps(mappingIds) }
     }
 
     override fun getNameMapsByIds(mappingIds: Collection<Long>): Map<Long, DucklakeResolvedNameMap> {
         require(mappingIds.all { it >= 0 }) { "Name-map lookup requires nonnegative mapping IDs" }
+        return inNonPagedReadView { ctx -> JdbcDucklakeNameMapByIdQueries(ctx).nameMapsByIds(mappingIds) }
+    }
+
+    /**
+     * Runs a multi-statement non-paged lookup inside one snapshot-isolated read view.
+     * - Opt-in final-1.1 (`strictReads`) is unchanged and still requires the caller's own [readSession].
+     * - Legacy callers already inside [readSession] reuse that session without opening a second connection.
+     * - Legacy callers outside [readSession] run all slices/phases in a single [readSession] so concurrent
+     *   expiry cannot split headers from entries or return partial flattened maps.
+     */
+    private fun <T> inNonPagedReadView(action: (DSLContext) -> T): T {
         readSessionControl.get()?.checkActive()
-        val ctx = guardInitialized { dsl }
-        if (reads.readsSpec11Catalog(ctx)) reads.requirePlanningLayout(ctx)
-        return JdbcDucklakeNameMapByIdQueries(ctx).nameMapsByIds(mappingIds)
+        if (reads.strictReads || reads.session != null) {
+            return guardInitialized {
+                val ctx = dsl
+                if (reads.readsSpec11Catalog(ctx)) reads.requirePlanningLayout(ctx)
+                action(ctx)
+            }
+        }
+        return readSession(
+            java.util.function.Supplier {
+                guardInitialized {
+                    action(dsl)
+                }
+            },
+        )
     }
 
     /**
