@@ -501,10 +501,11 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         JdbcDucklakeVersionHistoryQueries.requireColumnCursor(after)
         val ctx = requireVersionHistoryPage(toSnapshot)
         return JdbcDucklakeVersionHistoryQueries(ctx)
-            .columnVersionsPage(tableId, fromSnapshot, toSnapshot, after, limit)
+            .columnVersionsPage(tableId, fromSnapshot, toSnapshot, after, limit, reads.columnDefaultLayout(ctx))
     }
 
     private fun requireVersionHistoryPage(toSnapshot: Long): DSLContext {
+        readSessionControl.get()?.checkActive()
         val head = currentSnapshotId // Admission, initialization and session head in the executing read view.
         val ctx = dsl
         if (reads.readsSpec11Catalog(ctx)) {
@@ -614,11 +615,15 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         return boundedOwner(dsl, tab, tab.TABLE_ID.eq(tableId).and(activeAt(tab, snapshotId)))?.let(::toDucklakeTable)
     }
 
-    override fun getTableColumns(tableId: Long, snapshotId: Long): List<DucklakeColumn> =
-        columnReads.tableColumns(tableId, snapshotId)
+    override fun getTableColumns(tableId: Long, snapshotId: Long): List<DucklakeColumn> {
+        readSessionControl.get()?.checkActive()
+        return columnReads.tableColumns(tableId, snapshotId)
+    }
 
-    override fun getAllColumnsWithParentage(tableId: Long, snapshotId: Long): List<DucklakeColumn> =
-        columnReads.columnsWithParentage(tableId, snapshotId)
+    override fun getAllColumnsWithParentage(tableId: Long, snapshotId: Long): List<DucklakeColumn> {
+        readSessionControl.get()?.checkActive()
+        return columnReads.columnsWithParentage(tableId, snapshotId)
+    }
 
     override fun resolveSchemaVersionSnapshot(tableId: Long, schemaVersion: Long, snapshotId: Long): Long? {
         return getSnapshotIdForSchemaVersion(tableId, schemaVersion, snapshotId)

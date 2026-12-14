@@ -42,6 +42,8 @@ internal class JdbcDucklakeReadContext(
 
     private val sessionDsl: ThreadLocal<DSLContext?> = ThreadLocal()
     private val validatedSession: ThreadLocal<DSLContext?> = ThreadLocal()
+    private val validatedSessionVersion: ThreadLocal<String?> = ThreadLocal()
+    private val sessionColumnDefaultLayout: ThreadLocal<Pair<DSLContext, ColumnDefaultLayout>?> = ThreadLocal()
     private val validatedPlanning: ThreadLocal<DSLContext?> = ThreadLocal()
     private val validatedCleanup = ThreadLocal<MutableSet<Any>>()
     private val rowCounts = ThreadLocal<MutableMap<Pair<Long, Long>, Long>>()
@@ -67,7 +69,10 @@ internal class JdbcDucklakeReadContext(
                 if (dialect == SQLDialect.MYSQL) DucklakeReadBackendPolicy.requireMySqlFormat(version, strictReads)
                 formatAdmission.requireReadable(version)
                 if (strictReads) Spec11ReadCompatibility.requireReadableLayout(ctx, version)
-                if (session != null) validatedSession.set(ctx)
+                if (session != null) {
+                    validatedSession.set(ctx)
+                    validatedSessionVersion.set(version)
+                }
             }
             return ctx
         }
@@ -80,6 +85,8 @@ internal class JdbcDucklakeReadContext(
         rowCounts.remove()
         validatedCleanup.remove()
         validatedSession.remove()
+        validatedSessionVersion.remove()
+        sessionColumnDefaultLayout.remove()
         validatedPlanning.remove()
         sessionDsl.remove()
     }
@@ -160,6 +167,68 @@ internal class JdbcDucklakeReadContext(
         }
     }
 
+    /**
+     * Resolves which post-0.3 default metadata columns (`default_value_type`, `default_value_dialect`)
+     * exist on `ducklake_column`. Maintained 0.4+/1.0/1.1 catalogs always require the physical columns
+     * without probing; only admitted pre-0.4 catalogs run a single bounded metadata probe (cached per
+     * pinned [readSession], never per row or across unpinned reads).
+     */
+    fun columnDefaultLayout(ctx: DSLContext): ColumnDefaultLayout {
+        if (session === ctx) {
+            val cached = sessionColumnDefaultLayout.get()
+            if (cached != null && cached.first === ctx) return cached.second
+        }
+        val version = if (session === ctx && validatedSession.get() === ctx) {
+            validatedSessionVersion.get()
+        } else {
+            globalMetadataValue("version", ctx)
+        }
+        val layout = if (version in PRE_04_VERSIONS) {
+            probePre04ColumnDefaultLayout(ctx)
+        } else {
+            ColumnDefaultLayout.FULL
+        }
+        if (session === ctx) sessionColumnDefaultLayout.set(ctx to layout)
+        return layout
+    }
+
+    private fun probePre04ColumnDefaultLayout(ctx: DSLContext): ColumnDefaultLayout {
+        val present: Set<String> = if (dialect == SQLDialect.POSTGRES) {
+            val attr = DSL.table(DSL.sql("pg_catalog.pg_attribute"))
+            val attname = DSL.field(DSL.sql("attname"), String::class.java)
+            val query = ctx.select(attname)
+                .from(attr)
+                .where(DSL.condition("attrelid = to_regclass({0})", DSL.`val`("ducklake_column")))
+                .and(attname.`in`(OPTIONAL_COLUMN_DEFAULT_FIELDS))
+                .and(DSL.condition("NOT attisdropped"))
+                .limit(OPTIONAL_COLUMN_DEFAULT_FIELDS.size)
+            metadata.fetch(ctx, query).mapNotNull { it.value1()?.lowercase(Locale.ROOT) }.toSet()
+        } else {
+            val columns = DSL.table(DSL.sql("information_schema.columns"))
+            val tableName = DSL.field(DSL.sql("table_name"), String::class.java)
+            val columnName = DSL.field(DSL.sql("column_name"), String::class.java)
+            val schema = DSL.field(DSL.sql("table_schema"), String::class.java)
+            val namespace = if (dialect == SQLDialect.MYSQL) {
+                schema.eq(DSL.field("DATABASE()", String::class.java))
+            } else {
+                val catalog = DSL.field(DSL.sql("table_catalog"), String::class.java)
+                schema.eq(DSL.field("CURRENT_SCHEMA()", String::class.java))
+                    .and(catalog.eq(DSL.field("CURRENT_CATALOG()", String::class.java)))
+            }
+            val query = ctx.select(DSL.lower(columnName))
+                .from(columns)
+                .where(DSL.lower(tableName).eq("ducklake_column"))
+                .and(DSL.lower(columnName).`in`(OPTIONAL_COLUMN_DEFAULT_FIELDS))
+                .and(namespace)
+                .limit(OPTIONAL_COLUMN_DEFAULT_FIELDS.size)
+            metadata.fetch(ctx, query).mapNotNull { it.value1()?.lowercase(Locale.ROOT) }.toSet()
+        }
+        return ColumnDefaultLayout(
+            hasDefaultValueType = "default_value_type" in present,
+            hasDefaultValueDialect = "default_value_dialect" in present,
+        )
+    }
+
     fun dynamicTableExists(ctx: DSLContext, tableName: String): Boolean {
         if (dialect == SQLDialect.MYSQL && strictReads) return Spec11MySqlLayout.dynamicTableExists(ctx, tableName)
         if (dialect == SQLDialect.POSTGRES) {
@@ -224,6 +293,22 @@ internal class JdbcDucklakeReadContext(
         const val MAX_PAGE = 1024
         const val MAX_ROW_COUNTS = 1024
         const val MAX_CLEANUP_VALIDATIONS = 128
+        val PRE_04_VERSIONS: Set<String> = setOf("0.1", "0.2", "0.3-dev1", "0.3")
+        val OPTIONAL_COLUMN_DEFAULT_FIELDS: List<String> = listOf("default_value_type", "default_value_dialect")
+    }
+}
+
+/**
+ * Physical availability of the `ducklake_column` default metadata columns introduced in 0.4.
+ * Maintained 0.4+/1.0/1.1 layouts always use [FULL]; pre-0.4 catalogs may omit them while still
+ * carrying `default_value`.
+ */
+internal data class ColumnDefaultLayout(
+    val hasDefaultValueType: Boolean,
+    val hasDefaultValueDialect: Boolean,
+) {
+    companion object {
+        val FULL = ColumnDefaultLayout(hasDefaultValueType = true, hasDefaultValueDialect = true)
     }
 }
 

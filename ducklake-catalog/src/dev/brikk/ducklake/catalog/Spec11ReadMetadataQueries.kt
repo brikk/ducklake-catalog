@@ -354,7 +354,7 @@ internal class Spec11ReadMetadataQueries(private val ctx: DSLContext, private va
             "ducklake_column" to mapOf(
                 "table_id" to BIGINT, "column_id" to BIGINT, "parent_column" to BIGINT, "nulls_allowed" to BOOLEAN,
                 "column_name" to VARCHAR, "column_type" to VARCHAR, "initial_default" to VARCHAR,
-                "default_value_type" to VARCHAR,
+                "default_value" to VARCHAR, "default_value_type" to VARCHAR, "default_value_dialect" to VARCHAR,
             ),
         )
 

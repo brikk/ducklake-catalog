@@ -17,6 +17,7 @@ import dev.brikk.ducklake.catalog.SnapshotRange.activeAt
 import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_COLUMN
 import dev.brikk.ducklake.catalog.schema.tables.records.DucklakeColumnRecord
 import org.jooq.impl.DSL
+import org.jooq.impl.SQLDataType
 import java.util.Locale
 
 /** `ducklake_column` reads at a snapshot, as flat rows or as top-level columns with composite type strings. */
@@ -36,17 +37,9 @@ internal class JdbcDucklakeColumnReads(private val reads: JdbcDucklakeReadContex
         for (column in allColumns) {
             if (column.parentColumn == null) {
                 topLevelColumns.add(
-                    DucklakeColumn(
-                        column.columnId,
-                        column.beginSnapshot,
-                        column.endSnapshot,
-                        column.tableId,
-                        column.columnOrder,
-                        column.columnName,
-                        resolveColumnType(column, childrenByParent),
-                        column.nullsAllowed,
-                        null,
-                        column.initialDefault,
+                    column.copy(
+                        columnType = resolveColumnType(column, childrenByParent),
+                        parentColumn = null,
                     ),
                 )
             }
@@ -66,11 +59,18 @@ internal class JdbcDucklakeColumnReads(private val reads: JdbcDucklakeReadContex
     ): List<DucklakeColumn> {
         val col = DUCKLAKE_COLUMN.`as`("col")
         val ctx = reads.dsl
+        val defaultLayout = reads.columnDefaultLayout(ctx)
         val maxText = Spec11ReadMetadataQueries.MAX_TEXT
         val fields = col.fields().map { field ->
-            if (bounded && field.dataType.isString) {
-                DSL.substring(field.coerce(String::class.java), 1, maxText + 1).`as`(field.name)
-            } else field
+            when {
+                field.name == col.DEFAULT_VALUE_TYPE.name && !defaultLayout.hasDefaultValueType ->
+                    DSL.castNull(SQLDataType.VARCHAR).`as`(field.name)
+                field.name == col.DEFAULT_VALUE_DIALECT.name && !defaultLayout.hasDefaultValueDialect ->
+                    DSL.castNull(SQLDataType.VARCHAR).`as`(field.name)
+                bounded && field.dataType.isString ->
+                    DSL.substring(field.coerce(String::class.java), 1, maxText + 1).`as`(field.name)
+                else -> field
+            }
         }
         val query = ctx.select(fields).from(col)
             .where(col.TABLE_ID.eq(tableId))
