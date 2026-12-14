@@ -615,7 +615,7 @@ object InlinedValues {
         private fun readLeaf(type: InlinedTypeNode, key: Boolean = false): Any {
             skipWs()
             val quoted = peek() == '\''
-            val token = readScalarToken(stopAtEquals = key)
+            val token = readScalarToken(stopAtEquals = key, blobLeaf = type.type == "blob")
             return decodeNonNull(if (quoted) token else unwrapCastLiteral(token), type, strict)
         }
 
@@ -710,10 +710,14 @@ object InlinedValues {
         }
 
         /** A quoted (`'…'`, `\`-escaped) or bare token; bare tokens end at the structural delimiters. */
-        private fun readScalarToken(stopAtColon: Boolean = false, stopAtEquals: Boolean = false): String {
+        private fun readScalarToken(
+            stopAtColon: Boolean = false,
+            stopAtEquals: Boolean = false,
+            blobLeaf: Boolean = false,
+        ): String {
             skipWs()
             return when {
-                peek() == '\'' -> readQuoted()
+                peek() == '\'' -> if (blobLeaf) readQuotedBlob() else readQuoted()
                 text.startsWith("CAST(", pos) -> readCastExpression()
                 else -> readBare(stopAtColon, stopAtEquals)
             }
@@ -727,6 +731,47 @@ object InlinedValues {
                 if (c == '\\' && pos + 1 < text.length) {
                     sb.append(text[pos + 1])
                     pos += 2
+                }
+                else if (c == '\'') {
+                    pos++
+                    return sb.toString()
+                }
+                else {
+                    sb.append(c)
+                    pos++
+                }
+            }
+            throw IllegalArgumentException("unterminated quoted value")
+        }
+
+        /**
+         * Quoted BLOB leaf inside a nested container: only `\\` and `\'` collapse at the outer
+         * quote layer, while valid `\xHH` escapes pass through verbatim to [decodeBlobText]. Any
+         * other outer backslash escape (truncated `\x0`, bare `\x`, `\X41`, `\a`, etc.) fails
+         * instead of silently dropping the backslash.
+         */
+        private fun readQuotedBlob(): String {
+            pos++ // opening quote
+            val sb = StringBuilder()
+            while (pos < text.length) {
+                val c = text[pos]
+                if (c == '\\') {
+                    require(pos + 1 < text.length) { "unterminated quoted blob escape at $pos" }
+                    when (val next = text[pos + 1]) {
+                        '\\', '\'' -> {
+                            sb.append(next)
+                            pos += 2
+                        }
+                        'x' -> {
+                            require(pos + 3 < text.length) { "truncated quoted blob hex escape at $pos" }
+                            require(hexDigit(text[pos + 2]) >= 0 && hexDigit(text[pos + 3]) >= 0) {
+                                "invalid quoted blob hex escape '${text.substring(pos, pos + 4)}' at $pos"
+                            }
+                            sb.append(text, pos, pos + 4)
+                            pos += 4
+                        }
+                        else -> throw IllegalArgumentException("invalid quoted blob escape '\\$next' at $pos")
+                    }
                 }
                 else if (c == '\'') {
                     pos++

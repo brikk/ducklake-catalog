@@ -156,10 +156,14 @@ class TestInlinedValues {
             .containsExactly(0x61, 0x27, 0x62, 0x5c, 0x63, 0x27, 0x5c)
         assertThat(InlinedValues.decode("", blobLeaf) as ByteArray).isEmpty()
 
-        // Valid nested STRUCT / LIST / MAP blob encodings, including DuckDB's {'b': '\\x5Cx0'} for bytes 5C7830
-        // and escaped quotes/backslashes inside quoted tokens.
+        // Valid nested STRUCT / LIST / MAP blob encodings, including DuckDB's {'b': '\\x5Cx0'} for bytes 5C7830,
+        // single-layer '\xHH' preserved to the BLOB decoder, and escaped quotes/backslashes inside quoted tokens.
         val decodedStruct = InlinedValues.decode("{'b': '\\\\x5Cx0'}", structBlob) as Map<*, *>
         assertThat(decodedStruct["b"] as ByteArray).containsExactly(0x5c, 0x78, 0x30)
+        val decodedStructStrict = InlinedValues.decodeStrict("{'b': '\\\\x5Cx0'}", structBlob) as Map<*, *>
+        assertThat(decodedStructStrict["b"] as ByteArray).containsExactly(0x5c, 0x78, 0x30)
+        val decodedStructSingleHex = InlinedValues.decode("{'b': '\\x5Cx0'}", structBlob) as Map<*, *>
+        assertThat(decodedStructSingleHex["b"] as ByteArray).containsExactly(0x5c, 0x78, 0x30)
         val decodedStructHex = InlinedValues.decode("{'b': '\\\\x00\\\\x5C\\\\xFF\\\\x27'}", structBlob) as Map<*, *>
         assertThat(decodedStructHex["b"] as ByteArray).containsExactly(0x00, 0x5c, 0xff.toByte(), 0x27)
         val decodedStructEscaped = InlinedValues.decode("{'b': 'a\\'b\\\\\\\\c'}", structBlob) as Map<*, *>
@@ -206,13 +210,22 @@ class TestInlinedValues {
                 .`as`("scalar strict decode($bad)")
                 .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
 
-            val quoted = bad.replace("\\", "\\\\").replace("'", "\\'")
-            val nestedCases = listOf(
-                "{'b': '$quoted'}" to structBlob,
-                "['$quoted']" to listBlob,
-                "{'$quoted'='\\x01'}" to mapBlob,
-                "{'\\\\x01'='$quoted'}" to mapBlob,
-            )
+            val doubleEscaped = bad.replace("\\", "\\\\").replace("'", "\\'")
+            val nestedCases = buildList {
+                // Double-escaped outer quote layer (e.g. {'b': '\\x0'}): outer \\ -> \, inner rejects.
+                add("{'b': '$doubleEscaped'}" to structBlob)
+                add("['$doubleEscaped']" to listBlob)
+                add("{'$doubleEscaped'='\\\\x01'}" to mapBlob)
+                add("{'\\\\x01'='$doubleEscaped'}" to mapBlob)
+                // Single-backslash outer quote layer (e.g. {'b': '\x0'}, {'b': '\x'}, {'b': '\a'}):
+                // outer quote parser must reject instead of stripping the backslash.
+                if (!bad.endsWith("\\")) {
+                    add("{'b': '$bad'}" to structBlob)
+                    add("['$bad']" to listBlob)
+                    add("{'$bad'='\\\\x01'}" to mapBlob)
+                    add("{'\\\\x01'='$bad'}" to mapBlob)
+                }
+            }
             for ((payload, type) in nestedCases) {
                 assertThatThrownBy { InlinedValues.decode(payload, type) }
                     .`as`("nested legacy decode($payload)")
@@ -221,6 +234,25 @@ class TestInlinedValues {
                     .`as`("nested strict decode($payload)")
                     .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
             }
+        }
+        // Single-backslash truncated/unknown outer escapes in quoted BLOB leaves (exact Sol review case {'b': '\x0'}).
+        for ((payload, type) in listOf(
+            "{'b': '\\x0'}" to structBlob,
+            "{'b': '\\x'}" to structBlob,
+            "{'b': '\\x0G'}" to structBlob,
+            "{'b': '\\x+1'}" to structBlob,
+            "{'b': '\\X41'}" to structBlob,
+            "{'b': '\\a'}" to structBlob,
+            "['\\x0']" to listBlob,
+            "{'\\x0'='\\x01'}" to mapBlob,
+            "{'\\x01'='\\x0'}" to mapBlob,
+        )) {
+            assertThatThrownBy { InlinedValues.decode(payload, type) }
+                .`as`("single-backslash quoted legacy decode($payload)")
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            assertThatThrownBy { InlinedValues.decodeStrict(payload, type) }
+                .`as`("single-backslash quoted strict decode($payload)")
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
         }
         // Bare (unquoted) truncated \x0 inside nested containers also fails loud.
         for ((payload, type) in listOf(

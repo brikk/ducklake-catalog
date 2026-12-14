@@ -107,7 +107,14 @@ internal class TestInlinedNestedBlobAndFloatDecoding {
 
             // 3. Corrupted truncated/invalid BLOB escapes inside STRUCT, LIST, and MAP (key & value) must fail loud
             //    with DucklakeCatalogCorruptionException on ordinary reads, CDC, and flush-relevant history scans.
+            //    Includes both double-escaped ('\\x0') and single-backslash ('\x0', '\x', '\a', '\X41') quoted forms.
             val corruptUpdates = listOf(
+                "sb = '{''b'': ''\\x0''}'",
+                "sb = '{''b'': ''\\x''}'",
+                "sb = '{''b'': ''\\x0G''}'",
+                "sb = '{''b'': ''\\x+1''}'",
+                "sb = '{''b'': ''\\X41''}'",
+                "sb = '{''b'': ''\\a''}'",
                 "sb = '{''b'': ''\\\\x0''}'",
                 "sb = '{''b'': ''\\\\x''}'",
                 "sb = '{''b'': ''\\\\x0G''}'",
@@ -115,7 +122,10 @@ internal class TestInlinedNestedBlobAndFloatDecoding {
                 "sb = '{''b'': ''\\\\X41''}'",
                 "sb = '{''b'': ''\\\\''}'",
                 "sb = '{''b'': \\x0}'",
+                "lb = '[''\\x0'']'",
                 "lb = '[''\\\\x0'']'",
+                "mb = '{''\\x0''=''\\\\x01''}'",
+                "mb = '{''\\\\x01''=''\\x0''}'",
                 "mb = '{''\\\\x0''=''\\\\x01''}'",
                 "mb = '{''\\\\x01''=''\\\\x0''}'",
             )
@@ -153,24 +163,27 @@ internal class TestInlinedNestedBlobAndFloatDecoding {
 
             // 4. Corrupt deleted row 1 (invisible to live read, visible to flush-relevant 0..snapshot CDC scan)
             //    must still fail loud on getInlinedChangesBetweenDecoded so flush cannot persist malformed bytes.
-            f.metadata("UPDATE $physicalTable SET sb = '{''b'': ''\\\\x0''}' WHERE id = 1")
-            f.reader(enableFinal11Reads = enableFinal11Reads).use { catalog ->
-                fun checkDeletedRowFailure() {
-                    val snapshot = catalog.currentSnapshotId
-                    val columns = catalog.getTableColumns(tableId, snapshot)
-                    val ids = columns.map { it.columnId }
-                    // Live read only touches row 2 (still valid).
-                    assertThat(catalog.readInlinedDataDecoded(tableId, schemaVersion, snapshot, columns)).hasSize(1)
-                    // Flush-relevant history read includes deleted row 1 and fails loud.
-                    assertThatThrownBy {
-                        catalog.getInlinedChangesBetweenDecoded(tableId, schemaVersion, 0, snapshot, ids)
+            for (corruptDeleted in listOf("'{''b'': ''\\x0''}'", "'{''b'': ''\\\\x0''}'")) {
+                f.metadata("UPDATE $physicalTable SET sb = $corruptDeleted WHERE id = 1")
+                f.reader(enableFinal11Reads = enableFinal11Reads).use { catalog ->
+                    fun checkDeletedRowFailure() {
+                        val snapshot = catalog.currentSnapshotId
+                        val columns = catalog.getTableColumns(tableId, snapshot)
+                        val ids = columns.map { it.columnId }
+                        // Live read only touches row 2 (still valid).
+                        assertThat(catalog.readInlinedDataDecoded(tableId, schemaVersion, snapshot, columns)).hasSize(1)
+                        // Flush-relevant history read includes deleted row 1 and fails loud.
+                        assertThatThrownBy {
+                            catalog.getInlinedChangesBetweenDecoded(tableId, schemaVersion, 0, snapshot, ids)
+                        }
+                            .`as`("PG ($formatVersion) deleted-row CDC $corruptDeleted")
+                            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
                     }
-                        .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
-                }
-                if (enableFinal11Reads) {
-                    catalog.readSession(Supplier { checkDeletedRowFailure() })
-                } else {
-                    checkDeletedRowFailure()
+                    if (enableFinal11Reads) {
+                        catalog.readSession(Supplier { checkDeletedRowFailure() })
+                    } else {
+                        checkDeletedRowFailure()
+                    }
                 }
             }
         }
@@ -300,21 +313,25 @@ internal class TestInlinedNestedBlobAndFloatDecoding {
             assertThat((changes.values[1] as Map<*, *>)["b"] as ByteArray).containsExactly(0x5c, 0x78, 0x30)
             assertExactFloatRow(changes.values)
 
-            // Truncated \x0 in STRUCT fails loud with DucklakeCatalogCorruptionException on MySQL too.
-            DriverManager.getConnection(server.getJdbcUrl(), server.getUser(), server.getPassword()).use { conn ->
-                conn.prepareStatement("UPDATE `$physical` SET sb = ? WHERE id = 2").use { ps ->
-                    ps.setString(1, "{'b': '\\\\x0'}")
-                    ps.executeUpdate()
+            // Both single-backslash {'b': '\x0'} and double-backslash {'b': '\\x0'} fail loud on MySQL too.
+            for (badStruct in listOf("{'b': '\\x0'}", "{'b': '\\\\x0'}", "{'b': '\\a'}")) {
+                DriverManager.getConnection(server.getJdbcUrl(), server.getUser(), server.getPassword()).use { conn ->
+                    conn.prepareStatement("UPDATE `$physical` SET sb = ? WHERE id = 2").use { ps ->
+                        ps.setString(1, badStruct)
+                        ps.executeUpdate()
+                    }
                 }
+                assertThatThrownBy {
+                    catalog.readInlinedDataDecoded(table.tableId, schemaVersion, snapshot, tableCols)
+                }
+                    .`as`("MySQL readInlinedDataDecoded $badStruct")
+                    .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                assertThatThrownBy {
+                    catalog.getInlinedChangesBetweenDecoded(table.tableId, schemaVersion, 0, snapshot, ids)
+                }
+                    .`as`("MySQL getInlinedChangesBetweenDecoded $badStruct")
+                    .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
             }
-            assertThatThrownBy {
-                catalog.readInlinedDataDecoded(table.tableId, schemaVersion, snapshot, tableCols)
-            }
-                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
-            assertThatThrownBy {
-                catalog.getInlinedChangesBetweenDecoded(table.tableId, schemaVersion, 0, snapshot, ids)
-            }
-                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
         }
     }
 
