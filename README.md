@@ -21,10 +21,13 @@ Published to **Maven Central** under the `dev.brikk.ducklake` group.
 
 ## Using it as a dependency
 
-Latest release: **0.20.0** (`main` is `0.21.0-SNAPSHOT`)
+Latest release: **0.21.0**
 
 See [user documentation](docs/README.md) for compatibility, producer contracts and
-[release notes](docs/releases/RELEASE-0.20.0.md). This version adds bounded cleanup, active-file paging and planning limits.
+[release notes](docs/releases/RELEASE-0.21.0.md). This version exposes current
+column defaults with a pre-0.4 read fallback, validates nested BLOB escapes, and
+corrects signed `NaN` and binary32 `REAL` decoding. Kotlin consumers using
+`DucklakeColumn.copy` or constructor default arguments must recompile for 0.21.0.
 Since 0.14.0 the default reader refuses final 1.1 catalogs.
 Upgrading from 0.12.x? Read the [0.13.0 upgrade guidance](docs/SNAPSHOT-UPGRADE.md) first. Consumers upgrading from before
 0.10.0 must adopt its [nullable row-ID contract](docs/releases/RELEASE-0.10.0.md).
@@ -37,16 +40,16 @@ repositories {
 }
 
 dependencies {
-    implementation("dev.brikk.ducklake:ducklake-catalog:0.20.0")
+    implementation("dev.brikk.ducklake:ducklake-catalog:0.21.0")
 
     // Optional: shared Testcontainers-based catalog fixtures for your tests
-    testImplementation(testFixtures("dev.brikk.ducklake:ducklake-catalog:0.20.0"))
+    testImplementation(testFixtures("dev.brikk.ducklake:ducklake-catalog:0.21.0"))
 
     // Optional: the DuckLake corpus replay harness (test-only)
-    testImplementation("dev.brikk.ducklake:ducklake-test-corpus-replay:0.20.0")
+    testImplementation("dev.brikk.ducklake:ducklake-test-corpus-replay:0.21.0")
 
     // Optional: the standalone SLT (.test) format parser/model/expander (dependency-free)
-    implementation("dev.brikk.ducklake:slt-format:0.20.0")
+    implementation("dev.brikk.ducklake:slt-format:0.21.0")
 }
 ```
 
@@ -57,10 +60,10 @@ dependencies {
 
 ```groovy
 dependencies {
-    implementation 'dev.brikk.ducklake:ducklake-catalog:0.20.0'
-    testImplementation testFixtures('dev.brikk.ducklake:ducklake-catalog:0.20.0')
-    testImplementation 'dev.brikk.ducklake:ducklake-test-corpus-replay:0.20.0'
-    implementation 'dev.brikk.ducklake:slt-format:0.20.0'
+    implementation 'dev.brikk.ducklake:ducklake-catalog:0.21.0'
+    testImplementation testFixtures('dev.brikk.ducklake:ducklake-catalog:0.21.0')
+    testImplementation 'dev.brikk.ducklake:ducklake-test-corpus-replay:0.21.0'
+    implementation 'dev.brikk.ducklake:slt-format:0.21.0'
 }
 ```
 
@@ -70,14 +73,14 @@ dependencies {
 <dependency>
   <groupId>dev.brikk.ducklake</groupId>
   <artifactId>ducklake-catalog</artifactId>
-  <version>0.20.0</version>
+  <version>0.21.0</version>
 </dependency>
 
 <!-- Test fixtures (classifier) -->
 <dependency>
   <groupId>dev.brikk.ducklake</groupId>
   <artifactId>ducklake-catalog</artifactId>
-  <version>0.20.0</version>
+  <version>0.21.0</version>
   <classifier>test-fixtures</classifier>
   <scope>test</scope>
 </dependency>
@@ -86,7 +89,7 @@ dependencies {
 <dependency>
   <groupId>dev.brikk.ducklake</groupId>
   <artifactId>slt-format</artifactId>
-  <version>0.20.0</version>
+  <version>0.21.0</version>
 </dependency>
 ```
 
@@ -103,7 +106,7 @@ repositories {
         content { includeGroup("dev.brikk.ducklake") }
     }
 }
-// then depend on e.g. dev.brikk.ducklake:ducklake-catalog:0.21.0-SNAPSHOT
+// then depend on e.g. dev.brikk.ducklake:ducklake-catalog:<version>-SNAPSHOT
 ```
 
 ## Bounded Cleanup API
@@ -145,7 +148,7 @@ Update consumers to matching published artifacts before deployment.
 
 ## DuckDB catalog transports
 
-0.20.0 uses DuckDB JDBC **2.0.1.0** and a matching DuckDB **2.0.1**
+0.21.0 uses DuckDB JDBC **2.0.1.0** and a matching DuckDB **2.0.1**
 Quack server, with Java Quack JDBC **0.14.0**. The 0.19 reader contract uses Java Quack by default and rejects the
 unsupported native metadata-only `READ_ONLY` route early. An explicit native URL
 still selects the legacy 1.0 read/write path with the read opt-in flag off.
@@ -178,7 +181,7 @@ earlier full engine/corpus qualification.
 
 ## Compatibility status
 
-- **0.20.0:** DuckLake **1.0** writes,
+- **0.21.0:** DuckLake **1.0** writes,
   DuckDB/JDBC **2.0.1 / 2.0.1.0**, with Java Quack JDBC **0.14.0**.
   The unsupported native READ_ONLY path is now an
   explicit early-rejection contract rather than a supported reader. The catalog library targets Java 17;

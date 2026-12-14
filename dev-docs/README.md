@@ -18,9 +18,12 @@ live in [the user documentation](../docs/README.md).
 | [Future consumer contract](DUCKLAKE-1.1-CONSUMER-CONTRACT.md) | Richer 1.1 metadata envelope/wire design; not yet implemented |
 | [Final-1.1 read results](FINAL-1.1-READ-RESULTS.md) | Conservative direct-Java read tier and explicit unsupported cases; no writes |
 | [Scale optimization research](RESEARCH-SCALE-OPTIMIZATIONS.md) | Unscheduled in-format optimizations for very large catalogs; what the format itself fixes |
-- [Consumer notes for the next 0.19.0 snapshot](CONSUMER-NOTES-0.19.md): SQL counts, legacy history pages and statistics regression.
-- [Consumer notes for 0.18.0](CONSUMER-NOTES-0.18.md): current stable release
-  (earlier: [0.17](CONSUMER-NOTES-0.17.md), [0.16](CONSUMER-NOTES-0.16.md), [0.15](CONSUMER-NOTES-0.15.md)).
+- [Consumer notes for 0.21.0](CONSUMER-NOTES-0.21.md): current column defaults,
+  Kotlin binary compatibility, and strict inlined decoding.
+- Earlier consumer notes: [0.20](CONSUMER-NOTES-0.20.md),
+  [0.19](CONSUMER-NOTES-0.19.md), [0.18](CONSUMER-NOTES-0.18.md),
+  [0.17](CONSUMER-NOTES-0.17.md), [0.16](CONSUMER-NOTES-0.16.md),
+  [0.15](CONSUMER-NOTES-0.15.md).
 
 ## Working on the repository
 

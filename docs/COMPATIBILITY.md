@@ -2,7 +2,7 @@
 
 ## Supported lane
 
-- Latest catalog release: **0.20.0** ([notes](releases/RELEASE-0.20.0.md)); development: **0.21.0-SNAPSHOT**.
+- Latest catalog release: **0.21.0** ([notes](releases/RELEASE-0.21.0.md)).
 - Catalog format: **DuckLake 1.0**; a [limited final-1.1 reader](READING-1.1.md) is
   explicit opt-in. DuckLake 1.1 writes remain disabled.
 - Maintained engine: **DuckDB 2.0.1 / JDBC 2.0.1.0**. See the
@@ -217,6 +217,41 @@ identity-only pages.
 **Legacy CDC keeps its documented NULL-fill contract** for fields absent from a
 source schema, and empty payload projections preserve CDC identity. The final-1.1
 CDC tier retains its separate qualified initial-default behavior.
+
+In `0.21.0`, decoded inline reads, decoded CDC, and flush-history reads validate
+both outer quote escapes (`readQuotedBlob`) and byte escapes (`decodeBlobText`)
+for nested `BLOB` leaves: malformed or truncated `\xHH` escapes, uppercase `\X`,
+trailing backslashes, and unknown escapes fail loudly with
+`DucklakeCatalogCorruptionException` while preserving valid `\\`, `\'`, and
+`\xHH` sequences (including DuckDB's `\x5Cx0` encoding of literal `\x0`).
+Float32 and float64 text decoding accepts case-insensitive signed `NaN`
+spellings (`+nan`, `-nan`), and `REAL`/float32 text parses directly at IEEE
+binary32 precision without double-rounding through `Double`.
+
+## Current column defaults (0.21.0)
+
+`DucklakeColumn` exposes current INSERT default metadata (`defaultValue`,
+`defaultValueType`, `defaultValueDialect`) and `currentDefault(): DucklakeColumnDefault`
+(`NONE`, `LITERAL`, `EXPRESSION`, `UNKNOWN`), distinct from `initialDefault`
+(historical backfill for rows written before the column existed). Unrecognized
+`default_value_type` values or null expression text fail closed as `UNKNOWN`;
+expression defaults return raw SQL text and dialect without evaluating SQL.
+With literal, empty, or absent type metadata, SQL NULL and uppercase `"NULL"`
+mean `NONE`; lowercase `"null"` and empty text remain literals.
+
+Admitted pre-0.4 catalogs (`0.1`, `0.2`, `0.3-dev1`, `0.3`) perform one bounded
+metadata probe (cached per pinned `readSession`) and project NULL when
+`default_value_type` or `default_value_dialect` is absent while still reading
+`default_value`. Maintained `0.4+`, `1.0`, and `1.1` catalogs require the
+physical columns directly without probing.
+
+`DucklakeColumn` keeps its 10-argument compatibility constructor. The 0.21.0
+reader accepts older JSON, and null default fields are omitted on serialization.
+Adding three trailing `data class` properties changes the JVM signatures of
+`copy(...)`, `copy$default(...)`, and the synthetic constructor used for Kotlin
+default arguments. Recompile callers of those signatures against 0.21.0. All
+0.20.0 bounded cleanup, active-file paging, and planning limits remain in place;
+final-1.1 writes and automatic migration remain disabled.
 
 ## Replay comparison and watchdog integrity
 
