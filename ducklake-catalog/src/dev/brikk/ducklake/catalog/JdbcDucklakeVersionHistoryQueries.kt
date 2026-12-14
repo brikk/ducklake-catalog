@@ -23,6 +23,7 @@ import org.jooq.Field
 import org.jooq.Record
 import org.jooq.SQLDialect
 import org.jooq.impl.DSL
+import org.jooq.impl.SQLDataType
 import java.util.UUID
 
 /**
@@ -149,6 +150,7 @@ internal class JdbcDucklakeVersionHistoryQueries(private val ctx: DSLContext) {
         toSnapshot: Long,
         after: DucklakeColumnVersionCursor?,
         limit: Int,
+        defaultLayout: ColumnDefaultLayout = ColumnDefaultLayout.FULL,
     ): List<DucklakeColumn> {
         val c = DUCKLAKE_COLUMN.`as`("cv")
         val selected = listOf<Field<*>>(
@@ -167,11 +169,22 @@ internal class JdbcDucklakeVersionHistoryQueries(private val ctx: DSLContext) {
             c.DEFAULT_VALUE_DIALECT,
         )
         val textMaximum = textLimit(selected, limit)
+        val projected = selected.map { field ->
+            when {
+                field.name == c.DEFAULT_VALUE_TYPE.name && !defaultLayout.hasDefaultValueType ->
+                    DSL.castNull(SQLDataType.VARCHAR).`as`(field.name)
+                field.name == c.DEFAULT_VALUE_DIALECT.name && !defaultLayout.hasDefaultValueDialect ->
+                    DSL.castNull(SQLDataType.VARCHAR).`as`(field.name)
+                field.dataType.isString ->
+                    DSL.substring(field.coerce(String::class.java), 1, textMaximum + 1).`as`(field.name)
+                else -> field
+            }
+        }
         val seek = after?.let {
             c.BEGIN_SNAPSHOT.gt(it.beginSnapshot)
                 .or(c.BEGIN_SNAPSHOT.eq(it.beginSnapshot).and(c.COLUMN_ID.gt(it.columnId)))
         } ?: DSL.trueCondition()
-        val rows = ctx.select(boundedFields(selected, textMaximum))
+        val rows = ctx.select(projected)
             .from(c)
             .where(c.TABLE_ID.eq(tableId))
             .and(overlapping(c.BEGIN_SNAPSHOT, c.END_SNAPSHOT, fromSnapshot, toSnapshot))

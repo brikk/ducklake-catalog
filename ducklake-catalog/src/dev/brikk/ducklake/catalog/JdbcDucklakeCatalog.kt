@@ -501,7 +501,7 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
         JdbcDucklakeVersionHistoryQueries.requireColumnCursor(after)
         val ctx = requireVersionHistoryPage(toSnapshot)
         return JdbcDucklakeVersionHistoryQueries(ctx)
-            .columnVersionsPage(tableId, fromSnapshot, toSnapshot, after, limit)
+            .columnVersionsPage(tableId, fromSnapshot, toSnapshot, after, limit, reads.columnDefaultLayout(ctx))
     }
 
     private fun requireVersionHistoryPage(toSnapshot: Long): DSLContext {
