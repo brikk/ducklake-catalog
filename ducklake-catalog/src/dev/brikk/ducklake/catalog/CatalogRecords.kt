@@ -38,6 +38,9 @@ internal fun toDucklakeColumn(r: DucklakeColumnRecord): DucklakeColumn {
         r.nullsAllowed == true,
         r.parentColumn,
         r.initialDefault,
+        r.defaultValue,
+        r.defaultValueType,
+        r.defaultValueDialect,
     )
 }
 

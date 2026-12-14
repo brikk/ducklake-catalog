@@ -84,6 +84,7 @@ internal class Spec11PlanningMetadata(
                 id(r, c.COLUMN_ID), id(r, c.BEGIN_SNAPSHOT), optionalId(r, c.END_SNAPSHOT), id(r, c.TABLE_ID),
                 id(r, c.COLUMN_ORDER), required(r, c.COLUMN_NAME), required(r, c.COLUMN_TYPE),
                 required(r, c.NULLS_ALLOWED), optionalId(r, c.PARENT_COLUMN), r.get(c.INITIAL_DEFAULT),
+                r.get(c.DEFAULT_VALUE), r.get(c.DEFAULT_VALUE_TYPE), r.get(c.DEFAULT_VALUE_DIALECT),
             )
         }
     }

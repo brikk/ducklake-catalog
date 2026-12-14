@@ -36,17 +36,9 @@ internal class JdbcDucklakeColumnReads(private val reads: JdbcDucklakeReadContex
         for (column in allColumns) {
             if (column.parentColumn == null) {
                 topLevelColumns.add(
-                    DucklakeColumn(
-                        column.columnId,
-                        column.beginSnapshot,
-                        column.endSnapshot,
-                        column.tableId,
-                        column.columnOrder,
-                        column.columnName,
-                        resolveColumnType(column, childrenByParent),
-                        column.nullsAllowed,
-                        null,
-                        column.initialDefault,
+                    column.copy(
+                        columnType = resolveColumnType(column, childrenByParent),
+                        parentColumn = null,
                     ),
                 )
             }

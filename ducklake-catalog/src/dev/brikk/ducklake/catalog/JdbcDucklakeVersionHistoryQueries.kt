@@ -162,6 +162,9 @@ internal class JdbcDucklakeVersionHistoryQueries(private val ctx: DSLContext) {
             c.NULLS_ALLOWED,
             c.PARENT_COLUMN,
             c.INITIAL_DEFAULT,
+            c.DEFAULT_VALUE,
+            c.DEFAULT_VALUE_TYPE,
+            c.DEFAULT_VALUE_DIALECT,
         )
         val textMaximum = textLimit(selected, limit)
         val seek = after?.let {
@@ -192,6 +195,9 @@ internal class JdbcDucklakeVersionHistoryQueries(private val ctx: DSLContext) {
                 required(r, c.NULLS_ALLOWED),
                 optionalId(r, c.PARENT_COLUMN),
                 r.get(c.INITIAL_DEFAULT),
+                r.get(c.DEFAULT_VALUE),
+                r.get(c.DEFAULT_VALUE_TYPE),
+                r.get(c.DEFAULT_VALUE_DIALECT),
             )
         }
     }

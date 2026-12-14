@@ -13,6 +13,7 @@
  */
 package dev.brikk.ducklake.catalog
 
+import com.fasterxml.jackson.annotation.JsonIgnore
 import com.fasterxml.jackson.annotation.JsonInclude
 
 /**
@@ -39,4 +40,65 @@ data class DucklakeColumn(
      * `42` or `hi 'there'`). Null = no default (project SQL NULL).
      */
     val initialDefault: String? = null,
-)
+    /**
+     * `ducklake_column.default_value`: raw current INSERT default metadata for this column
+     * version, interpreted together with [defaultValueType] and [defaultValueDialect] via
+     * [currentDefault]. Distinct from [initialDefault]: `ALTER TABLE ... SET/DROP DEFAULT`
+     * evolves this value without changing [initialDefault].
+     *
+     * For literal defaults, uppercase `"NULL"` (like SQL `null`) is DuckLake's no-default
+     * sentinel; other values are plain unquoted text (including `""`, `"null"`, and strings
+     * containing quotes). For expression defaults (including DuckDB's encoding of
+     * `VARCHAR DEFAULT 'NULL'` as `"'NULL'"` with `default_value_type = "expression"`), this holds
+     * raw SQL expression text in [defaultValueDialect].
+     */
+    val defaultValue: String? = null,
+    /**
+     * `ducklake_column.default_value_type`: raw classification for [defaultValue] (typically
+     * `"literal"`, `"expression"`, `""` on composite parents, or `null` on legacy/omitted rows).
+     */
+    val defaultValueType: String? = null,
+    /**
+     * `ducklake_column.default_value_dialect`: raw SQL dialect for [defaultValue] (for example
+     * `"duckdb"`, or `null` when unspecified).
+     */
+    val defaultValueDialect: String? = null,
+) {
+    /**
+     * Backwards-compatible constructor for call sites that predate current default metadata.
+     */
+    constructor(
+        columnId: Long,
+        beginSnapshot: Long,
+        endSnapshot: Long?,
+        tableId: Long,
+        columnOrder: Long,
+        columnName: String,
+        columnType: String,
+        nullsAllowed: Boolean,
+        parentColumn: Long?,
+        initialDefault: String?,
+    ) : this(
+        columnId,
+        beginSnapshot,
+        endSnapshot,
+        tableId,
+        columnOrder,
+        columnName,
+        columnType,
+        nullsAllowed,
+        parentColumn,
+        initialDefault,
+        null,
+        null,
+        null,
+    )
+
+    /**
+     * Coherent view of this column version's current INSERT default metadata
+     * ([defaultValue], [defaultValueType], [defaultValueDialect]), independent of [initialDefault].
+     */
+    @JsonIgnore
+    fun currentDefault(): DucklakeColumnDefault =
+        DucklakeColumnDefault.fromMetadata(defaultValue, defaultValueType, defaultValueDialect)
+}
