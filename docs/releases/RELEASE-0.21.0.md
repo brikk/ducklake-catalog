@@ -67,12 +67,30 @@ optional direct Java Quack JDBC 0.14.0.
   pages, bounded by-ID name maps, and view/tag/comment/layout limits are
   retained unchanged. Read-session cancellation checks now also guard column
   and version-history reads.
-- Local release preparation does not establish a full upstream corpus pass.
-  The publication workflow still requires the full corpus and the 0.20.0
-  TIME24 exception does not apply.
 - This release does **not** claim final DuckLake 1.1 rollout readiness:
   DuckLake 1.1 writes and automatic migration remain disabled, and the opt-in
   [final-1.1 reader](../READING-1.1.md) remains limited.
+
+## Approved exact TIME24 exception
+
+The owner approved the same narrow conversion exception for this release. The
+aligned full upstream corpus passed **19,881 records** and had exactly these six
+failures, all caused by DuckDB JDBC 2.0.1.0 rejecting `TIME '24:00:00'` during
+native result conversion:
+
+- `data_inlining/data_inlining_types.test:36`
+- `data_inlining/data_inlining_types.test:46`
+- `data_inlining/data_inlining_types.test:53`
+- `types/all_types.test:32`
+- `types/all_types.test:42`
+- `types/all_types.test:49`
+
+Twelve records were skipped by existing harness rules, and no other failures
+were accepted. No corpus data or expected values were skipped or rewritten. The
+production `LocalTime` contract still rejects the endpoint; this exception does
+not claim lossless TIME24 support or provide a waiver for any other failure.
+See [duckdb-java#448](https://github.com/duckdb/duckdb-java/issues/448) for the
+upstream representation issue.
 
 See the [consumer notes](../../dev-docs/CONSUMER-NOTES-0.21.md) and
 [compatibility guide](../COMPATIBILITY.md) for adoption details.

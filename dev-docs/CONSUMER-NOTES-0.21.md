@@ -75,8 +75,12 @@ claim and no full upstream corpus claim.
   legacy active-file paging, snapshot-scoped partition pages, bounded by-ID
   name maps, and view/tag/comment/layout size limits remain unchanged; see
   [0.20 consumer notes](CONSUMER-NOTES-0.20.md).
-- The publication workflow still requires a full upstream corpus pass, with
-  no TIME24 waiver. Local release preparation does not establish that pass.
+- The aligned full upstream corpus passed 19,881 records and had exactly the
+  six owner-approved TIME24 conversion failures documented in the release notes:
+  `data_inlining/data_inlining_types.test:36,46,53` and
+  `types/all_types.test:32,42,49`. Twelve records were skipped by existing
+  harness rules, and no other failures were accepted. No values were skipped or
+  rewritten, and the production `LocalTime` endpoint contract is unchanged.
 - Final DuckLake 1.1 writes, automatic migration, and blanket 1.1 rollout
   readiness remain out of scope; the opt-in final-1.1 reader keeps its
   documented [compatibility boundaries](../docs/COMPATIBILITY.md).
