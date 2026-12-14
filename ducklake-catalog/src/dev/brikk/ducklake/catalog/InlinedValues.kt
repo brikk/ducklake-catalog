@@ -171,12 +171,13 @@ object InlinedValues {
     private val TEXT_TYPES = setOf("varchar", "json")
 
     private fun toFloat32(raw: Any, strict: Boolean): Float =
-        if (raw is Number) {
-            raw.toDouble().toFloat()
-        }
-        else {
-            val s = toText(raw, strict)
-            parseDoubleText(s).toFloat().also { requireFloatTextInRange(s, it.isInfinite(), strict) }
+        when (raw) {
+            is Float -> raw
+            is Number -> raw.toFloat()
+            else -> {
+                val s = toText(raw, strict)
+                parseFloatText(s).also { requireFloatTextInRange(s, it.isInfinite(), strict) }
+            }
         }
 
     private fun toFloat64(raw: Any, strict: Boolean): Double =
@@ -278,9 +279,17 @@ object InlinedValues {
             else -> BigInteger(toText(raw, strict).trim())
         }
 
+    private fun parseFloatText(text: String): Float =
+        when (val s = text.trim().lowercase(Locale.ROOT)) {
+            "nan", "+nan", "-nan" -> Float.NaN
+            "inf", "infinity", "+inf", "+infinity" -> Float.POSITIVE_INFINITY
+            "-inf", "-infinity" -> Float.NEGATIVE_INFINITY
+            else -> s.toFloat()
+        }
+
     private fun parseDoubleText(text: String): Double =
         when (val s = text.trim().lowercase(Locale.ROOT)) {
-            "nan" -> Double.NaN
+            "nan", "+nan", "-nan" -> Double.NaN
             "inf", "infinity", "+inf", "+infinity" -> Double.POSITIVE_INFINITY
             "-inf", "-infinity" -> Double.NEGATIVE_INFINITY
             else -> s.toDouble()
@@ -293,7 +302,7 @@ object InlinedValues {
             else -> decodeBlobText(raw.toString())
         }
 
-    /** DuckDB blob text: printable ASCII verbatim, everything else `\xHH` (a literal backslash is `\\`). */
+    /** DuckDB blob text: printable ASCII verbatim, `\xHH` hex escapes, and `\\` for a literal backslash. */
     fun decodeBlobText(text: String): ByteArray {
         val out = java.io.ByteArrayOutputStream(text.length)
         var i = 0
@@ -306,23 +315,36 @@ object InlinedValues {
     /** Appends the byte(s) encoded at [i] and returns how many characters were consumed. */
     private fun appendBlobUnit(text: String, i: Int, out: java.io.ByteArrayOutputStream): Int {
         val c = text[i]
-        val isHex = c == '\\' && i + 3 < text.length && text[i + 1] == 'x'
-        val isEscapedBackslash = c == '\\' && i + 1 < text.length && text[i + 1] == '\\'
-        return when {
-            isHex -> {
-                out.write(text.substring(i + 2, i + 4).toInt(16))
-                4
-            }
-            isEscapedBackslash -> {
-                out.write('\\'.code)
-                2
-            }
-            else -> {
-                val bytes = c.toString().toByteArray(StandardCharsets.UTF_8)
-                out.write(bytes, 0, bytes.size)
-                1
+        if (c == '\\') {
+            require(i + 1 < text.length) { "unterminated blob escape at index $i" }
+            return when (text[i + 1]) {
+                '\\' -> {
+                    out.write('\\'.code)
+                    2
+                }
+                'x' -> {
+                    require(i + 3 < text.length) { "truncated blob hex escape at index $i" }
+                    val hi = hexDigit(text[i + 2])
+                    val lo = hexDigit(text[i + 3])
+                    require(hi >= 0 && lo >= 0) {
+                        "invalid blob hex escape '${text.substring(i, i + 4)}' at index $i"
+                    }
+                    out.write((hi shl 4) or lo)
+                    4
+                }
+                else -> throw IllegalArgumentException("invalid blob escape '\\${text[i + 1]}' at index $i")
             }
         }
+        val bytes = c.toString().toByteArray(StandardCharsets.UTF_8)
+        out.write(bytes, 0, bytes.size)
+        return 1
+    }
+
+    private fun hexDigit(c: Char): Int = when (c) {
+        in '0'..'9' -> c - '0'
+        in 'a'..'f' -> c - 'a' + 10
+        in 'A'..'F' -> c - 'A' + 10
+        else -> -1
     }
 
     private fun toLocalDate(raw: Any, strict: Boolean): LocalDate =

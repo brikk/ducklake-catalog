@@ -137,6 +137,172 @@ class TestInlinedValues {
     }
 
     @Test
+    fun blobTextValidationRejectsMalformedEscapesAndPreservesValidBackslashesQuotesAndBinary() {
+        val blobLeaf = leaf("blob")
+        val structBlob = InlinedTypeNode("struct", "s", listOf(leaf("blob", "b")))
+        val listBlob = InlinedTypeNode("list", "l", listOf(leaf("blob", "element")))
+        val mapBlob = InlinedTypeNode("map", "m", listOf(leaf("blob", "key"), leaf("blob", "value")))
+
+        // Valid scalar blob text: hex escapes (lower/upper), escaped backslashes, quotes, and literal 5C7830.
+        assertThat(InlinedValues.decode("\\x00\\x0a\\xFF", blobLeaf) as ByteArray)
+            .containsExactly(0x00, 0x0a, 0xff.toByte())
+        assertThat(InlinedValues.decode("\\x5Cx0", blobLeaf) as ByteArray)
+            .containsExactly(0x5c, 0x78, 0x30)
+        assertThat(InlinedValues.decode("\\x5C\\x78\\x30", blobLeaf) as ByteArray)
+            .containsExactly(0x5c, 0x78, 0x30)
+        assertThat(InlinedValues.decode("\\\\x0", blobLeaf) as ByteArray)
+            .containsExactly(0x5c, 0x78, 0x30)
+        assertThat(InlinedValues.decode("a'b\\\\c\\x27\\x5C", blobLeaf) as ByteArray)
+            .containsExactly(0x61, 0x27, 0x62, 0x5c, 0x63, 0x27, 0x5c)
+        assertThat(InlinedValues.decode("", blobLeaf) as ByteArray).isEmpty()
+
+        // Valid nested STRUCT / LIST / MAP blob encodings, including DuckDB's {'b': '\\x5Cx0'} for bytes 5C7830
+        // and escaped quotes/backslashes inside quoted tokens.
+        val decodedStruct = InlinedValues.decode("{'b': '\\\\x5Cx0'}", structBlob) as Map<*, *>
+        assertThat(decodedStruct["b"] as ByteArray).containsExactly(0x5c, 0x78, 0x30)
+        val decodedStructHex = InlinedValues.decode("{'b': '\\\\x00\\\\x5C\\\\xFF\\\\x27'}", structBlob) as Map<*, *>
+        assertThat(decodedStructHex["b"] as ByteArray).containsExactly(0x00, 0x5c, 0xff.toByte(), 0x27)
+        val decodedStructEscaped = InlinedValues.decode("{'b': 'a\\'b\\\\\\\\c'}", structBlob) as Map<*, *>
+        assertThat(decodedStructEscaped["b"] as ByteArray).containsExactly(0x61, 0x27, 0x62, 0x5c, 0x63)
+
+        val decodedList =
+            InlinedValues.decode("['\\\\x5Cx0', '\\\\x00\\\\x5C\\\\xFF', 'a\\'b', NULL]", listBlob) as List<*>
+        assertThat(decodedList[0] as ByteArray).containsExactly(0x5c, 0x78, 0x30)
+        assertThat(decodedList[1] as ByteArray).containsExactly(0x00, 0x5c, 0xff.toByte())
+        assertThat(decodedList[2] as ByteArray).containsExactly(0x61, 0x27, 0x62)
+        assertThat(decodedList[3]).isNull()
+
+        val decodedMap =
+            InlinedValues.decode("{'\\\\x5Cx0'='\\\\x5C', '\\\\x00\\\\xFF'='a\\'b'}", mapBlob) as Map<*, *>
+        assertThat(decodedMap.entries.map { (k, v) -> (k as ByteArray).toList() to (v as ByteArray).toList() })
+            .containsExactly(
+                listOf(0x5c.toByte(), 0x78.toByte(), 0x30.toByte()) to listOf(0x5c.toByte()),
+                listOf(0x00.toByte(), 0xff.toByte()) to listOf(0x61.toByte(), 0x27.toByte(), 0x62.toByte()),
+            )
+
+        // Malformed blob escapes: truncated, odd/single-digit, non-hex, signed, uppercase X, bare trailing backslash.
+        val malformedBlobs = listOf(
+            "\\x0",
+            "\\x",
+            "\\",
+            "\\x00\\x0",
+            "\\x00\\x",
+            "\\x00\\",
+            "\\x0G",
+            "\\xG0",
+            "\\xZZ",
+            "\\x+1",
+            "\\x-1",
+            "\\x 1",
+            "\\X41",
+            "\\a",
+            "a\\nb",
+        )
+        for (bad in malformedBlobs) {
+            assertThatThrownBy { InlinedValues.decode(bad, blobLeaf) }
+                .`as`("scalar legacy decode($bad)")
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            assertThatThrownBy { InlinedValues.decodeStrict(bad, blobLeaf) }
+                .`as`("scalar strict decode($bad)")
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+
+            val quoted = bad.replace("\\", "\\\\").replace("'", "\\'")
+            val nestedCases = listOf(
+                "{'b': '$quoted'}" to structBlob,
+                "['$quoted']" to listBlob,
+                "{'$quoted'='\\x01'}" to mapBlob,
+                "{'\\\\x01'='$quoted'}" to mapBlob,
+            )
+            for ((payload, type) in nestedCases) {
+                assertThatThrownBy { InlinedValues.decode(payload, type) }
+                    .`as`("nested legacy decode($payload)")
+                    .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                assertThatThrownBy { InlinedValues.decodeStrict(payload, type) }
+                    .`as`("nested strict decode($payload)")
+                    .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            }
+        }
+        // Bare (unquoted) truncated \x0 inside nested containers also fails loud.
+        for ((payload, type) in listOf(
+            "{'b': \\x0}" to structBlob,
+            "[\\x0]" to listBlob,
+            "{\\x0=\\x01}" to mapBlob,
+            "{\\x01=\\x0}" to mapBlob,
+        )) {
+            assertThatThrownBy { InlinedValues.decode(payload, type) }
+                .`as`("bare nested legacy decode($payload)")
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            assertThatThrownBy { InlinedValues.decodeStrict(payload, type) }
+                .`as`("bare nested strict decode($payload)")
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        }
+    }
+
+    @Test
+    fun float32AndFloat64TextAcceptSignedNanAndAvoidDoubleRoundingOnReal() {
+        val floatLeaf = leaf("float32")
+        val doubleLeaf = leaf("float64")
+        val structFloat = InlinedTypeNode("struct", "s", listOf(leaf("float32", "a"), leaf("float64", "b")))
+        val listFloat = InlinedTypeNode("list", "l", listOf(leaf("float32", "element")))
+
+        // DuckDB signed/unsigned NaN spellings decode to NaN in both legacy and strict modes.
+        for (spelling in listOf("nan", "+nan", "-nan", "NaN", "+NaN", "-NaN", " -nan ")) {
+            assertThat((InlinedValues.decode(spelling, floatLeaf) as Float).isNaN())
+                .`as`("legacy float32 $spelling").isTrue()
+            assertThat((InlinedValues.decodeStrict(spelling, floatLeaf) as Float).isNaN())
+                .`as`("strict float32 $spelling").isTrue()
+            assertThat((InlinedValues.decode(spelling, doubleLeaf) as Double).isNaN())
+                .`as`("legacy float64 $spelling").isTrue()
+            assertThat((InlinedValues.decodeStrict(spelling, doubleLeaf) as Double).isNaN())
+                .`as`("strict float64 $spelling").isTrue()
+        }
+
+        // Nested STRUCT/LIST with DuckDB '-nan' spelling.
+        val structNan = InlinedValues.decode("{'a': -nan, 'b': -nan}", structFloat) as Map<*, *>
+        assertThat((structNan["a"] as Float).isNaN()).isTrue()
+        assertThat((structNan["b"] as Double).isNaN()).isTrue()
+        val strictStructNan = InlinedValues.decodeStrict("{'a': -nan, 'b': +nan}", structFloat) as Map<*, *>
+        assertThat((strictStructNan["a"] as Float).isNaN()).isTrue()
+        assertThat((strictStructNan["b"] as Double).isNaN()).isTrue()
+
+        // Binary32 direct rounding avoids double-rounding: 1.000000059604644775390625000001 rounds to 0x3f800001,
+        // whereas parsing via Double first would round to 1.0 (0x3f800000).
+        val doubleRoundingLiteral = "1.000000059604644775390625000001"
+        assertThat(java.lang.Float.floatToRawIntBits(InlinedValues.decode(doubleRoundingLiteral, floatLeaf) as Float))
+            .isEqualTo(0x3f800001)
+        assertThat(
+            java.lang.Float.floatToRawIntBits(InlinedValues.decodeStrict(doubleRoundingLiteral, floatLeaf) as Float),
+        )
+            .isEqualTo(0x3f800001)
+        val nestedReal = InlinedValues.decode("[$doubleRoundingLiteral, -nan, inf, -inf]", listFloat) as List<*>
+        assertThat(java.lang.Float.floatToRawIntBits(nestedReal[0] as Float)).isEqualTo(0x3f800001)
+        assertThat((nestedReal[1] as Float).isNaN()).isTrue()
+        assertThat(nestedReal[2]).isEqualTo(Float.POSITIVE_INFINITY)
+        assertThat(nestedReal[3]).isEqualTo(Float.NEGATIVE_INFINITY)
+
+        // DOUBLE retains exact binary64 parsing for the same literal.
+        assertThat(java.lang.Double.doubleToRawLongBits(InlinedValues.decode(doubleRoundingLiteral, doubleLeaf) as Double))
+            .isEqualTo(java.lang.Double.doubleToRawLongBits(doubleRoundingLiteral.toDouble()))
+
+        // Strict finite overflow still fails for both float32 and float64; explicit infinities remain allowed.
+        assertThatThrownBy { InlinedValues.decodeStrict("1e39", floatLeaf) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThatThrownBy { InlinedValues.decodeStrict("1e309", doubleLeaf) }
+            .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        assertThat(InlinedValues.decodeStrict("-inf", floatLeaf)).isEqualTo(Float.NEGATIVE_INFINITY)
+        assertThat(InlinedValues.decodeStrict("+infinity", floatLeaf)).isEqualTo(Float.POSITIVE_INFINITY)
+        assertThat(InlinedValues.decodeStrict("-infinity", doubleLeaf)).isEqualTo(Double.NEGATIVE_INFINITY)
+        for (invalid in listOf("snan", "qnan", "--nan", "++nan", "nana")) {
+            assertThatThrownBy { InlinedValues.decode(invalid, floatLeaf) }
+                .`as`("reject invalid float32 $invalid")
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+            assertThatThrownBy { InlinedValues.decode(invalid, doubleLeaf) }
+                .`as`("reject invalid float64 $invalid")
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+        }
+    }
+
+    @Test
     fun typeTreeFollowsParentColumnLinks() {
         fun col(id: Long, name: String, type: String, parent: Long?, order: Long) =
             DucklakeColumn(id, 1, null, 1, order, name, type, true, parent)
