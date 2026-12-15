@@ -7,6 +7,24 @@ independently of local release preparation. DuckLake 1.1 writes and automatic
 migration remain disabled; this release makes no final-1.1 rollout readiness
 claim and no full upstream corpus claim.
 
+## Maven Central receipt
+
+[Release workflow](https://github.com/brikk/ducklake-catalog/actions/runs/49426423695)
+for `v0.21.0` at `4af8374c0d7217ad16f2fde3c1ea682c4b4a3e43`.
+On 2026-12-15 all three Maven Central POMs and Gradle module descriptors
+matched the release coordinates. The four downloaded JARs matched the staged
+build byte-for-byte and their published SHA-256 entries:
+
+```text
+4f67a80b94d1405cb498d221d2f3960252a1ac4e24f7f6ed567602ae7066821d  ducklake-catalog-0.21.0.jar
+2103160396b6e8f1f9f5db856eb29d8e0af2c933c9e70a38e8689f972be96d85  ducklake-catalog-0.21.0-test-fixtures.jar
+2b55d2ffcb0f41718f5fec5356ec106213fa622aa93922680fd64030e67d06f9  ducklake-test-corpus-replay-0.21.0.jar
+d48d254b5b422e44e64b21e90902e53f5fd372f0df9dc2da8633985776c5a3d1  slt-format-0.21.0.jar
+```
+
+Focused staged compatibility checks passed on Doris (19 tests) and Trino 483
+and 484 (29 tests each). These were isolated recompilations, not deployments.
+
 ## Kotlin recompile and wire compatibility
 
 - `DucklakeColumn` adds three trailing optional properties (`defaultValue`,

@@ -21,7 +21,7 @@ Published to **Maven Central** under the `dev.brikk.ducklake` group.
 
 ## Using it as a dependency
 
-Latest release: **0.21.0**
+Latest release: **0.21.0** (`main` is `0.22.0-SNAPSHOT`)
 
 See [user documentation](docs/README.md) for compatibility, producer contracts and
 [release notes](docs/releases/RELEASE-0.21.0.md). This version exposes current

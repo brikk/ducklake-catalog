@@ -2,7 +2,7 @@ plugins {
     id("buildlogic.kotlin.library")
 }
 
-version = "0.21.0"
+version = "0.22.0-SNAPSHOT"
 
 dependencies {
     implementation(libs.jooq.codegen)
