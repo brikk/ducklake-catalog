@@ -21,12 +21,14 @@ Published to **Maven Central** under the `dev.brikk.ducklake` group.
 
 ## Using it as a dependency
 
-Latest release version: **0.22.0** (`main` is `0.23.0-SNAPSHOT`)
+Latest release version: **0.23.0**
 
 See [user documentation](docs/README.md) for compatibility, producer contracts and
-[release notes](docs/releases/RELEASE-0.22.0.md). This version preserves decoded
-map-key identity and projects native inlined timestamps independently of session
-and JVM calendars. It retains current column defaults with a pre-0.4 read fallback,
+[release notes](docs/releases/RELEASE-0.23.0.md). This version adds SQL-limited
+keyset pages for DuckLake 1.0 decoded inline CDC and positional inline deletes,
+and resolves the positional ledger in the schema that owns `ducklake_data_file`.
+It retains decoded map-key identity, exact native inlined timestamps, current
+column defaults with a pre-0.4 read fallback,
 strict nested BLOB validation, signed `NaN` support, and direct binary32 `REAL`
 decoding. Callers compiled against 0.20.0 or earlier that use `DucklakeColumn.copy`
 or Kotlin constructor default arguments must recompile.
@@ -42,16 +44,16 @@ repositories {
 }
 
 dependencies {
-    implementation("dev.brikk.ducklake:ducklake-catalog:0.22.0")
+    implementation("dev.brikk.ducklake:ducklake-catalog:0.23.0")
 
     // Optional: shared Testcontainers-based catalog fixtures for your tests
-    testImplementation(testFixtures("dev.brikk.ducklake:ducklake-catalog:0.22.0"))
+    testImplementation(testFixtures("dev.brikk.ducklake:ducklake-catalog:0.23.0"))
 
     // Optional: the DuckLake corpus replay harness (test-only)
-    testImplementation("dev.brikk.ducklake:ducklake-test-corpus-replay:0.22.0")
+    testImplementation("dev.brikk.ducklake:ducklake-test-corpus-replay:0.23.0")
 
     // Optional: the standalone SLT (.test) format parser/model/expander (dependency-free)
-    implementation("dev.brikk.ducklake:slt-format:0.22.0")
+    implementation("dev.brikk.ducklake:slt-format:0.23.0")
 }
 ```
 
@@ -62,10 +64,10 @@ dependencies {
 
 ```groovy
 dependencies {
-    implementation 'dev.brikk.ducklake:ducklake-catalog:0.22.0'
-    testImplementation testFixtures('dev.brikk.ducklake:ducklake-catalog:0.22.0')
-    testImplementation 'dev.brikk.ducklake:ducklake-test-corpus-replay:0.22.0'
-    implementation 'dev.brikk.ducklake:slt-format:0.22.0'
+    implementation 'dev.brikk.ducklake:ducklake-catalog:0.23.0'
+    testImplementation testFixtures('dev.brikk.ducklake:ducklake-catalog:0.23.0')
+    testImplementation 'dev.brikk.ducklake:ducklake-test-corpus-replay:0.23.0'
+    implementation 'dev.brikk.ducklake:slt-format:0.23.0'
 }
 ```
 
@@ -75,14 +77,14 @@ dependencies {
 <dependency>
   <groupId>dev.brikk.ducklake</groupId>
   <artifactId>ducklake-catalog</artifactId>
-  <version>0.22.0</version>
+  <version>0.23.0</version>
 </dependency>
 
 <!-- Test fixtures (classifier) -->
 <dependency>
   <groupId>dev.brikk.ducklake</groupId>
   <artifactId>ducklake-catalog</artifactId>
-  <version>0.22.0</version>
+  <version>0.23.0</version>
   <classifier>test-fixtures</classifier>
   <scope>test</scope>
 </dependency>
@@ -91,7 +93,7 @@ dependencies {
 <dependency>
   <groupId>dev.brikk.ducklake</groupId>
   <artifactId>slt-format</artifactId>
-  <version>0.22.0</version>
+  <version>0.23.0</version>
 </dependency>
 ```
 
@@ -150,7 +152,7 @@ Update consumers to matching published artifacts before deployment.
 
 ## DuckDB catalog transports
 
-0.22.0 uses DuckDB JDBC **2.0.1.0** and a matching DuckDB **2.0.1**
+0.23.0 uses DuckDB JDBC **2.0.1.0** and a matching DuckDB **2.0.1**
 Quack server, with Java Quack JDBC **0.14.0**. The 0.19 reader contract uses Java Quack by default and rejects the
 unsupported native metadata-only `READ_ONLY` route early. An explicit native URL
 still selects the legacy 1.0 read/write path with the read opt-in flag off.
@@ -183,7 +185,7 @@ earlier full engine/corpus qualification.
 
 ## Compatibility status
 
-- **0.22.0:** DuckLake **1.0** writes,
+- **0.23.0:** DuckLake **1.0** writes,
   DuckDB/JDBC **2.0.1 / 2.0.1.0**, with Java Quack JDBC **0.14.0**.
   The unsupported native READ_ONLY path is now an
   explicit early-rejection contract rather than a supported reader. The catalog library targets Java 17;
