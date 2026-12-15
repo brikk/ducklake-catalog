@@ -237,6 +237,7 @@ internal class JdbcDucklakeReadContext(
     }
 
     fun dynamicTableExists(ctx: DSLContext, tableName: String): Boolean {
+        if (dialect == SQLDialect.DUCKDB) return duckDbInlineTableExists(ctx, tableName)
         if (dialect == SQLDialect.MYSQL && strictReads) return Spec11MySqlLayout.dynamicTableExists(ctx, tableName)
         if (dialect == SQLDialect.POSTGRES) {
             // Resolve exactly as the subsequent unqualified query does, across the search_path.
@@ -248,14 +249,7 @@ internal class JdbcDucklakeReadContext(
         val tables = DSL.table(DSL.sql("information_schema.tables"))
         val name = DSL.field(DSL.sql("table_name"), String::class.java)
         val schema = DSL.field(DSL.sql("table_schema"), String::class.java)
-        val namespace = if (dialect == SQLDialect.MYSQL) {
-            schema.eq(DSL.field("DATABASE()", String::class.java))
-        }
-        else {
-            val catalog = DSL.field(DSL.sql("table_catalog"), String::class.java)
-            schema.eq(DSL.field("CURRENT_SCHEMA()", String::class.java))
-                .and(catalog.eq(DSL.field("CURRENT_CATALOG()", String::class.java)))
-        }
+        val namespace = schema.eq(DSL.field("DATABASE()", String::class.java))
         return metadata.fetchOne(
             ctx,
             ctx.selectOne().from(tables)
@@ -263,6 +257,32 @@ internal class JdbcDucklakeReadContext(
                 .and(namespace)
                 .limit(1),
         ) != null
+    }
+
+    private fun duckDbInlineTableExists(ctx: DSLContext, tableName: String): Boolean {
+        // Unqualified DuckDB reads search the configured schemas, then main. Check both names
+        // in one probe so an unrelated inline table cannot stand in for the catalog's table.
+        val query = ctx.resultQuery(
+            """
+            WITH visible AS (
+                SELECT lower(table_name) AS name,
+                       list_position(list_transform(list_append(current_schemas(false), 'main'),
+                                                    lambda s: lower(s)), lower(table_schema)) AS pos
+                FROM information_schema.tables
+                WHERE table_catalog = current_catalog()
+                  AND lower(table_name) IN ('ducklake_data_file', ?)
+            )
+            SELECT min(pos) FILTER (WHERE name = 'ducklake_data_file'), min(pos) FILTER (WHERE name = ?)
+            FROM visible
+            """.trimIndent(),
+            tableName, tableName,
+        )
+        val row = metadata.fetchOne(ctx, query) ?: return false
+        val position = row.get(1) ?: return false
+        if (position != row.get(0)) {
+            throw DucklakeCatalogCorruptionException("Inline table $tableName resolves outside the catalog schema")
+        }
+        return true
     }
 
     /**

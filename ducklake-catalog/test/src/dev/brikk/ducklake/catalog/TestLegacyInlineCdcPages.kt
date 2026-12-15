@@ -12,6 +12,36 @@ internal class TestLegacyInlineCdcPages {
     @Nested inner class Postgres : NativeContract({ LegacyWriteFixture.Postgres() })
 
     @Test
+    fun duckDbFindsInlineRowsWhenCatalogIsSecondOnSearchPath() {
+        LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB).use { f ->
+            f.native("CALL lake.set_option('data_inlining_row_limit',10); CREATE TABLE lake.t(i INTEGER); INSERT INTO lake.t VALUES (42)")
+            f.metadata("CREATE SCHEMA other")
+            f.reader().use { c ->
+                val end = c.currentSnapshotId
+                val table = c.getTable("main", "t", end)!!.tableId
+                val version = c.getInlinedDataInfos(table, end).single().schemaVersion
+                val ids = c.getTableColumns(table, end).map { it.columnId }
+                c.hikariDataSource.connection.use { connection ->
+                    connection.createStatement().use { it.execute("SET search_path='OTHER,main'") }
+                }
+                c.readSession {
+                    val page = c.getInlinedChangesBetweenDecodedPage(table, version, 0, end, ids, null, 10)
+                    assertThat(page.single().values).containsExactly(42)
+                    assertThat(c.getInlinedDataInfos(table, end).single().hasLiveRows).isTrue()
+                    assertThat(c.getInlinedChangesBetweenDecoded(table, version, 0, end, ids)).isEqualTo(page)
+                }
+                val name = InlinedDataTables.tableName(table, version)
+                c.hikariDataSource.connection.use { connection ->
+                    connection.createStatement().use { it.execute("CREATE TABLE other.$name AS FROM main.$name LIMIT 0") }
+                }
+                assertThatThrownBy {
+                    c.readSession { c.getInlinedChangesBetweenDecodedPage(table, version, 0, end, ids, null, 10) }
+                }.isInstanceOf(DucklakeCatalogCorruptionException::class.java).hasMessageContaining(name)
+            }
+        }
+    }
+
+    @Test
     fun nativeQuackPagesRealLegacyInlineCdcAndFileDeletes() {
         LegacyWriteFixture.Duck(Spec11ReadRoute.NATIVE_QUACK).use { f ->
             f.native(
