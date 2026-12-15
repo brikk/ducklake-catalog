@@ -108,7 +108,7 @@ internal class Spec11PostgresEvolution(private val ctx: DSLContext, private val 
     private fun map(origin: Spec11InlineSchema.Node, target: Spec11InlineSchema.Node): Plan {
         val (key, item) = elementPlans(origin, target)
         return Plan(key.unchanged && item.unchanged) { value, budget ->
-            (value as Map<*, *>?)?.let { evolveMap(it, key, item, budget) }
+            (value as Map<*, *>?)?.let { evolveMap(it, target.type.children[0], key, item, budget) }
         }
     }
 
@@ -121,12 +121,16 @@ internal class Spec11PostgresEvolution(private val ctx: DSLContext, private val 
     companion object {
         private const val MAX_NODES = 65536
 
-        private fun evolveMap(entries: Map<*, *>, key: Plan, item: Plan, budget: Budget): Map<Any, Any?> {
+        private fun evolveMap(
+            entries: Map<*, *>, keyType: InlinedTypeNode, key: Plan, item: Plan, budget: Budget,
+        ): Map<Any, Any?> {
             val out = linkedMapOf<Any, Any?>()
             val identities = hashSetOf<Any>()
             entries.forEach { (oldKey, oldItem) ->
                 val converted = key.nested(oldKey, budget) ?: corrupt("NULL evolved MAP key")
-                if (!identities.add(Spec11InlineValues.keyIdentity(converted))) corrupt("duplicate evolved MAP key")
+                if (!identities.add(Spec11InlineValues.keyIdentity(converted, keyType))) {
+                    corrupt("duplicate evolved MAP key")
+                }
                 out[converted] = item.nested(oldItem, budget)
             }
             return out

@@ -97,6 +97,7 @@ internal object Spec11ReadCompatibility {
         source: List<DucklakeColumn>,
         target: List<DucklakeColumn>,
         ids: List<Long>,
+        decode: Boolean = false,
     ): Map<Long, Spec11InlineProjection.Projection> =
-        Spec11InlineProjection(ctx, Spec11InlineSchema(source), Spec11InlineSchema(target)).plan(tableName, ids)
+        Spec11InlineProjection(ctx, Spec11InlineSchema(source), Spec11InlineSchema(target)).plan(tableName, ids, decode)
 }

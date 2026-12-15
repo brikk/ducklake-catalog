@@ -71,7 +71,7 @@ data class DucklakeInterval(val months: Long, val days: Long, val micros: Long)
  * | `timestamptz` | `OffsetDateTime` (UTC) |
  * | `interval` | [DucklakeInterval] |
  * | `struct` | `LinkedHashMap<String, Any?>` in field order |
- * | `list` | `List<Any?>` — `map` | `LinkedHashMap<Any?, Any?>` |
+ * | `list` | `List<Any?>` — `map` | ordered `Map<Any?, Any?>` |
  *
  * SQL `NULL` is `null` at every level. Text forms accepted: DuckDB's (`2024-02-29 12:34:56.123456`,
  * `…+02`, `[1, 2, NULL]`, `{'a': 1, 'b': 'x, y'}`, `{k=v}`, `\xHH` blobs) and ISO-8601 (`T`
@@ -425,7 +425,10 @@ object InlinedValues {
         strict: Boolean,
         budget: StrictBudget?,
     ): Any = when {
-        native is Map<*, *> && type.type == "map" -> decodeNativeMap(native, type, strict, budget)
+        native is Map<*, *> && type.type == "map" ->
+            decodeNativeMap(native.size, type, strict, budget) { native.entries.asSequence().map { it.key to it.value } }
+        native is List<*> && type.type == "map" && DucklakeTypeNames.isNested(type.children[0].type) ->
+            decodeNativeMap(native.size, type, strict, budget) { native.asSequence().map(::nativeMapEntry) }
         native is Map<*, *> && type.type == "struct" -> decodeNativeStruct(native, type, strict, budget)
         native is List<*> && type.type == "list" -> decodeNativeList(native, type, strict, budget)
         else -> {
@@ -487,24 +490,37 @@ object InlinedValues {
         }
     }
 
+    private fun nativeMapEntry(raw: Any?): Pair<Any?, Any?> {
+        val fields = when (raw) {
+            is java.sql.Struct -> return raw.attributes.let { attributes ->
+                require(attributes.size == 2) { "Invalid projected MAP entry fields" }
+                attributes[0] to attributes[1]
+            }
+            is Map<*, *> -> raw
+            else -> throw IllegalArgumentException("Invalid projected MAP entry")
+        }
+        require(fields.size == 2 && fields.containsKey("key") && fields.containsKey("value")) {
+            "Invalid projected MAP entry fields"
+        }
+        return fields["key"] to fields["value"]
+    }
+
     private fun decodeNativeMap(
-        native: Map<*, *>,
+        size: Int,
         type: InlinedTypeNode,
         strict: Boolean,
         budget: StrictBudget?,
-    ): LinkedHashMap<Any?, Any?> {
+        entries: () -> Sequence<Pair<Any?, Any?>>,
+    ): Map<Any, Any?> {
         require(type.children.size == 2) { "MAP type requires key and value children" }
-        require(native.size >= 0) { "Negative MAP size" }
-        budget?.requireRemaining(native.size.toLong() * 2L)
-        val out = LinkedHashMap<Any?, Any?>(native.size)
-        val identities = HashSet<Any>(native.size)
-        for ((rawKey, rawValue) in native) {
+        require(size >= 0) { "Negative MAP size" }
+        budget?.requireRemaining(size.toLong() * 2L)
+        val out = DecodedInlineMap(type.children[0])
+        for ((rawKey, rawValue) in entries()) {
             val key = requireNotNull(decodeValue(rawKey, type.children[0], strict, budget)) { "NULL MAP key" }
-            require(!out.containsKey(key)) { "duplicate MAP key" }
-            require(identities.add(Spec11InlineValues.keyIdentity(key))) { "duplicate normalized MAP key" }
-            out[key] = decodeValue(rawValue, type.children[1], strict, budget)
+            out.put(key) { decodeValue(rawValue, type.children[1], strict, budget) }
         }
-        return out
+        return out.build()
     }
 
     /**
@@ -669,14 +685,14 @@ object InlinedValues {
             if (strict) Spec11InlineTypes.identifierKey(declared) == Spec11InlineTypes.identifierKey(key)
             else declared == key
 
-        private fun parseMap(type: InlinedTypeNode): LinkedHashMap<Any?, Any?> {
+        private fun parseMap(type: InlinedTypeNode): Map<Any, Any?> {
             expect('{')
-            val out = LinkedHashMap<Any?, Any?>()
-            val identities = HashSet<Any>()
+            require(type.children.size == 2) { "MAP type requires key and value children" }
+            val out = DecodedInlineMap(type.children[0])
             skipWs()
             if (peek() == '}') {
                 pos++
-                return out
+                return out.build()
             }
             while (true) {
                 skipWs()
@@ -688,15 +704,13 @@ object InlinedValues {
                     readLeaf(type.children[0], key = true)
                 }
                 val nonNullKey = requireNotNull(key) { "NULL MAP key" }
-                require(!out.containsKey(nonNullKey)) { "duplicate MAP key" }
-                require(identities.add(Spec11InlineValues.keyIdentity(nonNullKey))) { "duplicate normalized MAP key" }
                 skipWs()
                 expect('=')
-                out[nonNullKey] = parseValue(type.children[1])
+                out.put(nonNullKey) { parseValue(type.children[1]) }
                 skipWs()
                 if (peek() == '}') {
                     pos++
-                    return out
+                    return out.build()
                 }
                 expect(',')
             }

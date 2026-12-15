@@ -82,19 +82,32 @@ internal object Spec11InlineValues {
         }
 
         private fun map(entries: Map<*, *>, node: InlinedTypeNode): Map<Any, Any?> {
-            val out = linkedMapOf<Any, Any?>()
-            val identities = hashSetOf<Any>()
+            val out = DecodedInlineMap(node.children[0])
             entries.forEach { (key, item) ->
                 val normalized = requireNotNull(value(key, node.children[0])) { "NULL MAP key" }
-                require(identities.add(keyIdentity(normalized))) { "duplicate normalized MAP key" }
-                out[normalized] = value(item, node.children[1])
+                out.put(normalized) { value(item, node.children[1]) }
             }
-            return out
+            return out.build()
         }
     }
 
-    /** Native scalar equality: binary content, NaN/signed-zero, numeric DECIMAL and normalized INTERVAL comparisons. */
-    fun keyIdentity(key: Any): Any = when (key) {
+    /** Compare composite components in DuckDB order, with native equality at each scalar leaf. */
+    fun keyIdentity(key: Any, type: InlinedTypeNode): Any = when (key) {
+        is List<*> -> if (type.type == "list") {
+            key.map { item -> item?.let { keyIdentity(it, type.children.single()) } }
+        } else {
+            key
+        }
+        is Map<*, *> -> when (type.type) {
+            "struct" -> type.children.map { field -> key[field.name]?.let { keyIdentity(it, field) } }
+            "map" -> {
+                val (keyType, valueType) = type.children
+                key.entries.map { (k, v) ->
+                    k?.let { keyIdentity(it, keyType) } to v?.let { keyIdentity(it, valueType) }
+                }
+            }
+            else -> key
+        }
         is ByteArray -> ByteBuffer.wrap(key).asReadOnlyBuffer()
         is Float -> if (key == 0.0f) 0.0f else key
         is Double -> if (key == 0.0) 0.0 else key

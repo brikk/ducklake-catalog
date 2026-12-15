@@ -33,8 +33,8 @@ internal class InlinedReadProjections(
      * column tree. Top-level `time` / `time_ns` / `timetz` columns are projected as `VARCHAR` text
      * in both raw and decoded legacy reads so JDBC drivers never lose subseconds through
      * `java.sql.Time` or expose packed `timetz` encodings; when decoding, `interval` is also read
-     * as text on non-DuckDB backends. Decoded native timestamps (including nested leaves) use
-     * DuckDB text to preserve their calendar fields and precision. Absent columns use a checked
+     * as text on non-DuckDB backends. Decoded native timestamps use calendar-independent projections,
+     * and composite MAP keys bypass JDBC's Java-equality maps. Absent columns use a checked
      * initial-default projection when supplied; unplanned missing fields (including legacy CDC) read as SQL NULL.
      */
     class Projection(
@@ -93,10 +93,11 @@ internal class InlinedReadProjections(
         val type = sourceColumn.columnType.trim().lowercase(Locale.ROOT)
         if (!decode) return ColumnRead(textCastIfNeeded(field, type, decode = false), null)
         val node = InlinedValues.typeTree(sourceColumn, allSourceColumns)
-        val projected = if (reads.dialect == SQLDialect.DUCKDB && NativeInlineTimestamps.containsTimestamp(node)) {
-            NativeInlineTimestamps().project(field, node)
+        val physical = textCastIfNeeded(field, node.type, decode = true)
+        val projected = if (reads.dialect == SQLDialect.DUCKDB) {
+            NativeDecodedInlineProjection(legacy = true).project(physical, node)
         } else {
-            textCastIfNeeded(field, node.type, decode = true)
+            physical
         }
         return ColumnRead(projected, node)
     }
@@ -110,6 +111,7 @@ internal class InlinedReadProjections(
     /** Spec 1.1 type-evolution projections; empty unless the opt-in reader reads a 1.1 catalog. */
     fun spec11Projections(
         tableName: String, tableId: Long, snapshotId: Long, source: List<DucklakeColumn>, ids: List<Long>,
+        decode: Boolean,
     ): Map<Long, Spec11InlineProjection.Projection> {
         val ctx = reads.dsl
         if (!reads.readsSpec11Catalog(ctx)) return emptyMap()
@@ -122,7 +124,7 @@ internal class InlinedReadProjections(
             val origin = Spec11InlineSchema(source)
             return Spec11MySqlProjection(ctx, origin, Spec11InlineSchema(allTargetColumns)).plan(tableName, ids)
         }
-        return Spec11ReadCompatibility.projections(ctx, tableName, source, allTargetColumns, ids)
+        return Spec11ReadCompatibility.projections(ctx, tableName, source, allTargetColumns, ids, decode)
     }
 
     fun requireMySqlPayloadTypes(tableId: Long, snapshot: Long, ids: List<Long>) {
@@ -135,8 +137,9 @@ internal class InlinedReadProjections(
     /** Only ordinary legacy reads fill missing roots; legacy CDC deliberately keeps NULL-fill. */
     fun ordinaryProjections(
         tableName: String, tableId: Long, snapshot: Long, source: List<DucklakeColumn>, ids: List<Long>,
+        decode: Boolean,
     ): Map<Long, Spec11InlineProjection.Projection> {
-        if (reads.readsSpec11Catalog(reads.dsl)) return spec11Projections(tableName, tableId, snapshot, source, ids)
+        if (reads.readsSpec11Catalog(reads.dsl)) return spec11Projections(tableName, tableId, snapshot, source, ids, decode)
         val roots = source.filter { it.parentColumn == null }.map { it.columnId }.toSet()
         val missing = ids.distinct().filter { it !in roots }
         if (missing.isEmpty()) return emptyMap()
@@ -145,7 +148,7 @@ internal class InlinedReadProjections(
         val origin = Spec11InlineSchema(source)
         val dialect = reads.dialect
         return when (dialect) {
-            SQLDialect.DUCKDB -> Spec11InlineProjection(reads.dsl, origin, target).plan(tableName, missing)
+            SQLDialect.DUCKDB -> Spec11InlineProjection(reads.dsl, origin, target).plan(tableName, missing, decode)
             SQLDialect.POSTGRES -> Spec11PostgresProjection(reads.dsl, origin, target).plan(tableName, missing)
             else -> {
                 val backend = if (dialect == SQLDialect.MYSQL) "MySQL" else dialect.name
@@ -163,23 +166,47 @@ internal class InlinedReadProjections(
 }
 
 /**
- * Project timestamp leaves before JDBC can reinterpret them using the JVM zone/calendar.
- * Keep the surrounding containers native so other leaves (including VARIANT) retain their values.
+ * Project timestamp leaves before JDBC/ICU can reinterpret them using a session or JVM calendar.
+ * Legacy keeps surrounding containers native so other leaves (including VARIANT) retain their values.
  */
-private class NativeInlineTimestamps {
+internal class NativeDecodedInlineProjection(private val legacy: Boolean) {
     private var variable = 0
 
     fun project(field: Field<*>, node: InlinedTypeNode): Field<*> = when {
-        node.type in DucklakeTypeNames.TIMESTAMP_UNITS -> DSL.cast(field, SQLDataType.VARCHAR)
-        !containsTimestamp(node) -> field
+        node.type in DucklakeTypeNames.ZONED_TIMESTAMP_UNITS -> utcTimestamp(field, node.type)
+        legacy && node.type in DucklakeTypeNames.LOCAL_TIMESTAMP_UNITS -> DSL.cast(field, SQLDataType.VARCHAR)
+        !needsProjection(node) -> field
         node.type == "struct" -> structure(field, node)
         node.type == "list" -> transform(field) { element -> project(element, node.children.single()) }
         node.type == "map" -> map(field, node)
         else -> field
     }
 
+    private fun needsProjection(node: InlinedTypeNode): Boolean =
+        node.type in DucklakeTypeNames.ZONED_TIMESTAMP_UNITS ||
+            (legacy && (node.type in DucklakeTypeNames.LOCAL_TIMESTAMP_UNITS || needsMapEntries(node))) ||
+            node.children.any(::needsProjection)
+
+    private fun needsMapEntries(node: InlinedTypeNode): Boolean =
+        node.type == "map" && DucklakeTypeNames.isNested(node.children[0].type)
+
+    private fun utcTimestamp(field: Field<*>, type: String): Field<*> {
+        // A zoned VARCHAR cast uses ICU's calendar. Rebuild an unzoned UTC timestamp from exact ticks
+        // before rendering; plain TIMESTAMP(_NS) formatting is independent of ICU. Epoch extraction
+        // returns NULL for infinities, whose unchanged text the decoder rejects explicitly.
+        val utc = if (type == "timestamptz_ns") {
+            DSL.field("make_timestamp_ns(epoch_ns({0}))", field)
+        } else {
+            DSL.field("make_timestamp(epoch_us({0}))", field)
+        }
+        return DSL.field(
+            "coalesce({0} || '+00', {1})",
+            DSL.cast(utc, SQLDataType.VARCHAR), DSL.cast(field, SQLDataType.VARCHAR),
+        )
+    }
+
     private fun structure(field: Field<*>, node: InlinedTypeNode): Field<*> {
-        val updates = node.children.filter(::containsTimestamp).map { child ->
+        val updates = node.children.filter(::needsProjection).map { child ->
             val value = project(extract(field, child.name), child)
             DSL.field("{0} := {1}", DSL.quotedName(child.name), value)
         }
@@ -194,7 +221,8 @@ private class NativeInlineTimestamps {
             val value = project(extract(entry, "value"), node.children[1])
             DSL.field("struct_pack(key := {0}, value := {1})", key, value)
         }
-        return DSL.field("map_from_entries({0})", entries)
+        // JDBC may fold two order-distinct MAP keys into one before the decoder sees them.
+        return if (legacy && needsMapEntries(node)) entries else DSL.field("map_from_entries({0})", entries)
     }
 
     private fun transform(field: Field<*>, body: (Field<*>) -> Field<*>): Field<*> {
@@ -204,9 +232,4 @@ private class NativeInlineTimestamps {
 
     private fun extract(field: Field<*>, name: String): Field<*> =
         DSL.field("struct_extract({0}, {1})", field, DSL.inline(name))
-
-    companion object {
-        fun containsTimestamp(node: InlinedTypeNode): Boolean =
-            node.type in DucklakeTypeNames.TIMESTAMP_UNITS || node.children.any(::containsTimestamp)
-    }
 }
