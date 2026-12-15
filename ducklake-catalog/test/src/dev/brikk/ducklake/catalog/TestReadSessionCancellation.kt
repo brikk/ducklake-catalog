@@ -133,6 +133,35 @@ class TestReadSessionCancellation {
     }
 
     @Test
+    fun postgresLegacyInlinePagesCancelBlockedStatementsAndReleaseTheirSession() {
+        Spec11PostgresFixture(formatVersion = "1.0").use { f ->
+            f.native(
+                "CALL lake.set_option('data_inlining_row_limit',0); CREATE TABLE lake.t(i INTEGER); " +
+                    "INSERT INTO lake.t VALUES(1),(2); CALL lake.set_option('data_inlining_row_limit',10); " +
+                    "INSERT INTO lake.t VALUES(3); DELETE FROM lake.t WHERE i=2"
+            )
+            f.reader(enableFinal11Reads = false, maxConnections = 1).use { c ->
+                val snapshot = c.currentSnapshotId
+                val table = c.getTable("main", "t", snapshot)!!.tableId
+                val version = c.getInlinedDataInfos(table, snapshot).single().schemaVersion
+                val ids = c.getTableColumns(table, snapshot).map { it.columnId }
+                val changes = InlinedDataTables.tableName(table, version)
+                val deletes = "ducklake_inlined_delete_$table"
+                assertBlockedRead(f, c, cancel = true, relation = changes) {
+                    c.getInlinedChangesBetweenDecodedPage(table, version, 0, snapshot, ids, null, 1)
+                }
+                assertBlockedRead(f, c, cancel = true, relation = deletes) {
+                    c.getInlinedFileDeletesBetweenPage(table, 0, snapshot, null, 1)
+                }
+                c.readSession(Supplier {
+                    assertThat(c.getInlinedChangesBetweenDecodedPage(table, version, 0, snapshot, ids, null, 1)).hasSize(1)
+                    assertThat(c.getInlinedFileDeletesBetweenPage(table, 0, snapshot, null, 1)).hasSize(1)
+                })
+            }
+        }
+    }
+
+    @Test
     fun mysqlActiveFilePagesHonorCancellationAndDeadlineBeforeUnlockAndRecover() {
         Spec11MySqlFixture().use { f ->
             f.native("CREATE TABLE lake.t AS SELECT i FROM range(10000) r(i)", version = "1.0")
@@ -206,18 +235,24 @@ class TestReadSessionCancellation {
         }
     }
 
-    private fun assertBlockedRead(f: Spec11PostgresFixture, c: JdbcDucklakeCatalog, cancel: Boolean) {
+    private fun assertBlockedRead(
+        f: Spec11PostgresFixture,
+        c: JdbcDucklakeCatalog,
+        cancel: Boolean,
+        relation: String = "ducklake_snapshot",
+        read: () -> Any = { c.currentSnapshotId },
+    ) {
         f.metadataConnection().use { lock ->
             lock.autoCommit = false
-            lock.createStatement().use { it.execute("LOCK TABLE ducklake_snapshot IN ACCESS EXCLUSIVE MODE") }
+            lock.createStatement().use { it.execute("LOCK TABLE $relation IN ACCESS EXCLUSIVE MODE") }
             val executor = Executors.newSingleThreadExecutor()
             val control = DucklakeReadSessionControl(if (cancel) 30 else 3)
             try {
-                val query = executor.submit<Long> { c.readSession(control, Supplier { c.currentSnapshotId }) }
+                val query = executor.submit<Any> { c.readSession(control, Supplier { read() }) }
                 val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
                 var waiting = false
                 while (System.nanoTime() < deadline && !waiting) {
-                    waiting = waitingQueries(f) > 0
+                    waiting = waitingQueries(f, relation) > 0
                     if (!waiting) TimeUnit.MILLISECONDS.sleep(20)
                 }
                 assertThat(waiting).isTrue()
@@ -225,7 +260,7 @@ class TestReadSessionCancellation {
                 assertThatThrownBy { query.get(6, TimeUnit.SECONDS) }.isInstanceOf(ExecutionException::class.java)
                     .hasCauseInstanceOf(DataAccessException::class.java)
                 // The lock is STILL HELD: completion must come from actual cancel/timeout, not fixture release.
-                assertThat(waitingQueries(f)).isZero()
+                assertThat(waitingQueries(f, relation)).isZero()
             } finally {
                 lock.rollback()
                 executor.shutdownNow()
@@ -234,8 +269,8 @@ class TestReadSessionCancellation {
         }
     }
 
-    private fun waitingQueries(f: Spec11PostgresFixture): Long = f.rows(
+    private fun waitingQueries(f: Spec11PostgresFixture, relation: String): Long = f.rows(
         "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() " +
-            "AND wait_event_type='Lock' AND query LIKE '%ducklake_snapshot%'",
+            "AND wait_event_type='Lock' AND query LIKE '%$relation%'",
     ).single().single()!!.toLong()
 }

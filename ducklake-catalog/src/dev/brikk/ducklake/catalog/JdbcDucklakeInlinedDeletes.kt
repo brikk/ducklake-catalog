@@ -134,7 +134,7 @@ internal class JdbcDucklakeInlinedDeletes(private val reads: JdbcDucklakeReadCon
     fun getInlinedFileDeletesBetweenPage(
         tableId: Long, startSnapshot: Long, endSnapshot: Long, after: DucklakeInlinedFileDeleteCursor?, limit: Int,
     ): List<DucklakeInlinedFileDelete> {
-        reads.requireReadPage(tableId, endSnapshot, limit)
+        val spec11 = reads.requireReadPage(tableId, endSnapshot, limit, legacyVersion = "1.0")
         require(startSnapshot in 0..endSnapshot) { "Invalid inlined file-delete window" }
         require(after == null || listOf(after.dataFileId, after.position, after.snapshotId).all { it >= 0 }) {
             "Invalid inlined file-delete cursor"
@@ -150,15 +150,22 @@ internal class JdbcDucklakeInlinedDeletes(private val reads: JdbcDucklakeReadCon
                 .or(file.eq(it.dataFileId).and(position.gt(it.position)))
                 .or(file.eq(it.dataFileId).and(position.eq(it.position)).and(snapshot.gt(it.snapshotId)))
         } ?: DSL.trueCondition()
+        // The unpaged legacy API ignores incomplete positional records; filter before LIMIT.
+        val complete = if (spec11) DSL.noCondition() else file.isNotNull.and(position.isNotNull)
         val rows = dsl.select(file, position, snapshot).from(DSL.table(DSL.quotedName(name)))
-            .where(snapshot.between(startSnapshot, endSnapshot)).and(seek)
+            .where(snapshot.between(startSnapshot, endSnapshot)).and(complete).and(seek)
             .orderBy(file, position, snapshot).limit(limit + 1)
             .fetch { r ->
-                reads.requireReadDescriptor(listOf(r.value1(), r.value2(), r.value3()))
+                reads.requireReadDescriptor(listOf(r.value1(), r.value2(), r.value3()), paged = true)
                 DucklakeInlinedFileDelete(r.value1()!!, r.value2()!!, r.value3()!!)
             }
-        if (rows.zipWithNext().any { (left, right) -> left == right }) {
-            throw DucklakeCatalogCorruptionException("Duplicate inlined file-delete cursor")
+        var previous = after
+        for (row in rows) {
+            val key = DucklakeInlinedFileDeleteCursor(row.dataFileId, row.position, row.snapshotId)
+            if (previous != null && compareValuesBy(previous, key, { it.dataFileId }, { it.position }, { it.snapshotId }) >= 0) {
+                throw DucklakeCatalogCorruptionException("Non-increasing inlined file-delete cursor")
+            }
+            previous = key
         }
         return rows.take(limit)
     }

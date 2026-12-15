@@ -14,6 +14,7 @@
 package dev.brikk.ducklake.catalog
 
 import org.jooq.Field
+import org.jooq.Record
 import org.jooq.SQLDialect
 import org.jooq.impl.DSL
 import org.jooq.impl.SQLDataType
@@ -43,6 +44,15 @@ internal class InlinedReadProjections(
         val transforms: List<((Any?, Boolean) -> Any?)?>,
         private val strict: Boolean = false,
     ) {
+        fun changeRow(row: Record, decode: Boolean): DucklakeInlinedChangeRow =
+            DucklakeInlinedChangeRow(
+                orZero(row.get(0, Long::class.java)),
+                orZero(row.get(1, Long::class.java)),
+                // Boxed so SQL NULL does not look like deletion at snapshot zero.
+                row.get(2, Long::class.javaObjectType),
+                fields.indices.map { value(it, row.get(InlinedDataTables.METADATA_COLUMN_COUNT + it), decode) },
+            )
+
         fun value(index: Int, raw: Any?, decode: Boolean): Any? {
             val transform = transforms[index]
             if (transform != null) return transform(raw, decode)
