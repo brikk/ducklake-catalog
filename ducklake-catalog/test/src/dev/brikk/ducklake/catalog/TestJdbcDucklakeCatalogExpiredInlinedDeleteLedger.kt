@@ -383,6 +383,18 @@ internal class TestJdbcDucklakeCatalogExpiredInlinedDeleteLedger {
                 pgExec("CREATE TABLE shadow_after.ducklake_inlined_delete_$tRealLedger (file_id BIGINT, row_id BIGINT, begin_snapshot BIGINT)")
                 pgExec("INSERT INTO shadow_after.ducklake_inlined_delete_$tRealLedger VALUES ($f2Id, 888, 1)")
 
+                catalog.readSession {
+                    assertThat(catalog.getInlinedFileDeletesBetweenPage(tNoLedger, 0, s3, null, 2)).isEmpty()
+                    assertThat(catalog.getInlinedFileDeletesBetweenPage(tShadowAfterOnly, 0, s3, null, 2)).isEmpty()
+                    val expected = listOf(DucklakeInlinedFileDelete(f2Id, 7, s2), DucklakeInlinedFileDelete(f3Id, 9, s3))
+                        .sortedBy { it.dataFileId }
+                    val first = catalog.getInlinedFileDeletesBetweenPage(tRealLedger, 0, s3, null, 1).single()
+                    assertThat(first).isEqualTo(expected[0])
+                    val after = DucklakeInlinedFileDeleteCursor(first.dataFileId, first.position, first.snapshotId)
+                    assertThat(catalog.getInlinedFileDeletesBetweenPage(tRealLedger, 0, s3, after, 1))
+                        .containsExactly(expected[1])
+                }
+
                 // Expire snapshots with 0 budget first, then run ExpiredObjectCollector with RecordingMetadata to inspect SQL.
                 val expirable = catalog.listExpirableSnapshots(null, null).filter { it < s3 }.toSet()
                 assertThat(catalog.expireSnapshots(expirable, 0).cleanupComplete).isFalse()

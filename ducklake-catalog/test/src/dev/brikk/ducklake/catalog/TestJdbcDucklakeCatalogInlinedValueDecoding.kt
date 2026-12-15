@@ -28,6 +28,7 @@ import java.time.OffsetDateTime
 import java.time.OffsetTime
 import java.time.ZoneOffset
 import java.util.UUID
+import java.util.function.Supplier
 
 /**
  * [DucklakeCatalog.readInlinedDataDecoded] / [InlinedValues]: one
@@ -179,6 +180,28 @@ class TestJdbcDucklakeCatalogInlinedValueDecoding {
     fun duckDbBackedRowsDecodeToTheSameCanonicalValues() {
         assertCanonical(decodedRow(duckCatalog))
     }
+
+    @Test
+    fun postgresBackedCdcPageKeepsCanonicalValues() {
+        assertCanonical(decodedCdcPage(pgCatalog))
+    }
+
+    @Test
+    fun duckDbBackedCdcPageKeepsCanonicalValues() {
+        assertCanonical(decodedCdcPage(duckCatalog))
+    }
+
+    private fun decodedCdcPage(catalog: JdbcDucklakeCatalog): Map<String, Any?> = catalog.readSession(Supplier {
+        val snapshot = catalog.currentSnapshotId
+        val table = catalog.getTable("test_schema", "alltypes", snapshot)!!
+        val columns = catalog.getTableColumns(table.tableId, snapshot)
+        val version = catalog.getInlinedDataInfos(table.tableId, snapshot).single().schemaVersion
+        val ids = columns.map { it.columnId }
+        val actual = catalog.getInlinedChangesBetweenDecodedPage(table.tableId, version, 0, snapshot, ids, null, 1).single()
+        val expected = catalog.getInlinedChangesBetweenDecoded(table.tableId, version, 0, snapshot, ids).single()
+        assertThat(actual).usingRecursiveComparison().isEqualTo(expected)
+        columns.indices.associate { columns[it].columnName to actual.values[it] }
+    })
 
     @Test
     fun rawReadPreservesContractWithLosslessTimeTextAndChangeFeedDecodesToo() {

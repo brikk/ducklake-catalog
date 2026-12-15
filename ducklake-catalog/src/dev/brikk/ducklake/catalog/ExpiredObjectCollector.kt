@@ -22,11 +22,8 @@ import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_FILE_VARIANT_ST
 import org.jooq.Condition
 import org.jooq.DSLContext
 import org.jooq.Field
-import org.jooq.SQLDialect
 import org.jooq.Table
-import org.jooq.conf.SettingsTools
 import org.jooq.impl.DSL
-import java.util.Locale
 
 /** The catalog's maintenance transactions: each commits on its own and creates no snapshot. */
 internal interface MaintenanceTransactions {
@@ -328,93 +325,17 @@ internal class ExpiredObjectCollector(
         }.filterNotNull().groupBy({ it.first }, { it.second })
         if (fileIdsByTable.isEmpty()) return
 
-        val ownerSchema = resolveDataFileOwnerSchema(ctx)
-            ?: throw DucklakeCatalogCorruptionException(
-                "Cannot resolve catalog namespace owning ducklake_data_file for inlined-delete cleanup",
-            )
-        val qualifiedCtx = DSL.using(
-            ctx.configuration().derive(SettingsTools.clone(ctx.settings()).withRenderSchema(true)),
-        )
+        val namespace = InlinedDeleteLedgerNamespace(ctx, metadata)
+        val qualifiedCtx = namespace.qualifiedContext
         val fileIdField = DSL.field(DSL.name("file_id"), Long::class.javaObjectType)
         for ((tableId, tableFileIds) in fileIdsByTable) {
-            val ledgerName = "ducklake_inlined_delete_$tableId"
-            if (!ledgerExistsInSchema(ctx, ownerSchema, ledgerName)) continue
+            val ledger = namespace.findLedger("ducklake_inlined_delete_$tableId") ?: continue
             metadata.execute(
                 qualifiedCtx,
-                qualifiedCtx.deleteFrom(DSL.table(DSL.quotedName(ownerSchema, ledgerName)))
-                    .where(fileIdField.`in`(tableFileIds)),
+                qualifiedCtx.deleteFrom(ledger).where(fileIdField.`in`(tableFileIds)),
             )
         }
     }
-
-    private fun resolveDataFileOwnerSchema(ctx: DSLContext): String? = when (ctx.dialect().family()) {
-        SQLDialect.POSTGRES -> metadata.fetchOne(
-            ctx,
-            ctx.resultQuery(
-                "SELECT n.nspname FROM pg_catalog.pg_class c " +
-                    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " +
-                    "WHERE c.oid = to_regclass('ducklake_data_file') LIMIT 1",
-            ),
-        )?.get(0, String::class.java)
-        SQLDialect.MYSQL -> metadata.fetchOne(
-            ctx,
-            ctx.resultQuery("SELECT DATABASE()"),
-        )?.get(0, String::class.java)
-        else -> metadata.fetchOne(
-            ctx,
-            ctx.resultQuery(
-                "SELECT t.table_schema FROM information_schema.tables t " +
-                    "LEFT JOIN (SELECT unnest(current_schemas(false)) AS s, " +
-                    "unnest(range(1, len(current_schemas(false)) + 1)) AS pos) sp " +
-                    "ON lower(t.table_schema) = lower(sp.s) " +
-                    "WHERE t.table_catalog = CURRENT_CATALOG() " +
-                    "AND lower(t.table_name) = 'ducklake_data_file' " +
-                    "AND (sp.pos IS NOT NULL OR lower(t.table_schema) = lower(CURRENT_SCHEMA())) " +
-                    "ORDER BY coalesce(sp.pos, 2147483647) LIMIT 1",
-            ),
-        )?.get(0, String::class.java)
-    }
-
-    private fun ledgerExistsInSchema(ctx: DSLContext, ownerSchema: String, ledgerName: String): Boolean =
-        when (ctx.dialect().family()) {
-            SQLDialect.POSTGRES -> metadata.fetchOne(
-                ctx,
-                ctx.selectOne()
-                    .from(DSL.table(DSL.sql("pg_catalog.pg_class")).`as`("c"))
-                    .join(DSL.table(DSL.sql("pg_catalog.pg_namespace")).`as`("n"))
-                    .on(DSL.condition("n.oid = c.relnamespace"))
-                    .where(DSL.field(DSL.sql("n.nspname"), String::class.java).eq(ownerSchema))
-                    .and(DSL.field(DSL.sql("c.relname"), String::class.java).eq(ledgerName))
-                    .and(DSL.condition("c.relkind IN ('r', 'p')"))
-                    .limit(1),
-            ) != null
-            SQLDialect.MYSQL -> {
-                val tables = DSL.table(DSL.sql("information_schema.tables"))
-                val name = DSL.field(DSL.sql("table_name"), String::class.java)
-                val schema = DSL.field(DSL.sql("table_schema"), String::class.java)
-                metadata.fetchOne(
-                    ctx,
-                    ctx.selectOne().from(tables)
-                        .where(schema.eq(ownerSchema))
-                        .and(DSL.lower(name).eq(ledgerName.lowercase(Locale.ROOT)))
-                        .limit(1),
-                ) != null
-            }
-            else -> {
-                val tables = DSL.table(DSL.sql("information_schema.tables"))
-                val name = DSL.field(DSL.sql("table_name"), String::class.java)
-                val schema = DSL.field(DSL.sql("table_schema"), String::class.java)
-                val catalog = DSL.field(DSL.sql("table_catalog"), String::class.java)
-                metadata.fetchOne(
-                    ctx,
-                    ctx.selectOne().from(tables)
-                        .where(catalog.eq(DSL.field("CURRENT_CATALOG()", String::class.java)))
-                        .and(DSL.lower(schema).eq(ownerSchema.lowercase(Locale.ROOT)))
-                        .and(DSL.lower(name).eq(ledgerName.lowercase(Locale.ROOT)))
-                        .limit(1),
-                ) != null
-            }
-        }
 
     private fun deleteByDataFileId(ctx: DSLContext, table: Table<*>, dataFileId: Field<Long?>, ids: List<Long>) {
         metadata.execute(ctx, ctx.deleteFrom(table).where(dataFileId.`in`(ids)))

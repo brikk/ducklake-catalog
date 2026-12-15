@@ -67,6 +67,12 @@ internal class TestDecodedInlineIntegrity {
                 val column = columns.single { it.columnName == "m" }
                 val cell = catalog.readInlinedDataDecoded(table, version, snapshot, listOf(column)).single().single()
                 assertOrderedMapKeys(cell)
+                catalog.readSession(Supplier {
+                    val page = catalog.getInlinedChangesBetweenDecodedPage(
+                        table, version, 0, snapshot, listOf(column.columnId), null, 1,
+                    )
+                    assertOrderedMapKeys(page.single().values.single())
+                })
             }
         }
     }
@@ -99,6 +105,14 @@ internal class TestDecodedInlineIntegrity {
                             table, version, 0, snapshot, columns.map { it.columnId },
                         ).single()
                         assertOrderedMapKeys(change.values.single())
+                        if (!final11) {
+                            catalog.readSession(Supplier {
+                                val page = catalog.getInlinedChangesBetweenDecodedPage(
+                                    table, version, 0, snapshot, columns.map { it.columnId }, null, 1,
+                                )
+                                assertOrderedMapKeys(page.single().values.single())
+                            })
+                        }
                     }
                 }
             }

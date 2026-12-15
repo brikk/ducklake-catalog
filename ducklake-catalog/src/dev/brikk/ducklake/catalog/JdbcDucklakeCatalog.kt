@@ -1340,13 +1340,19 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     ): List<DucklakeInlinedChangeRow> =
         inlinedRows.changesBetween(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds, decode = true)
 
-    /** SQL-paged decoded CDC row versions, including rows both inserted and deleted in the window. */
+    /**
+     * SQL-paged decoded CDC row versions in an owned [readSession], including rows both inserted and
+     * deleted in the inclusive window. Resume strictly after `(rowId, beginSnapshot)`. Format 1.0
+     * uses source-era values and NULL-fills missing columns as in [getInlinedChangesBetweenDecoded].
+     */
     fun getInlinedChangesBetweenDecodedPage(
         tableId: Long, schemaVersion: Long, startSnapshot: Long, endSnapshot: Long, columnIds: List<Long>,
         after: DucklakeInlineCursor?, limit: Int,
     ): List<DucklakeInlinedChangeRow> {
         require(startSnapshot in 0..endSnapshot) { "Invalid inline CDC snapshot window" }
+        readSessionControl.get()?.checkActive()
         return inlinedRows.decodedPage(tableId, schemaVersion, endSnapshot, startSnapshot, columnIds, after, limit)
+            .also { readSessionControl.get()?.checkActive() }
     }
 
     /** SQL-paged live rows with their identity and metadata; an empty projection reads identity only. */
@@ -1363,11 +1369,17 @@ class JdbcDucklakeCatalog(config: DucklakeCatalogConfig) : DucklakeCatalog {
     ): List<DucklakeInlinedFileDelete> =
         inlinedDeletes.getInlinedFileDeletesBetween(tableId, startSnapshot, endSnapshot)
 
-    /** SQL-limited positional metadata, not absolute row IDs or decoded CDC events. */
+    /**
+     * SQL-limited positional metadata for format 1.0 or opt-in final 1.1, in an owned [readSession].
+     * The snapshot window is inclusive; resume strictly after `(dataFileId, position, snapshotId)`.
+     */
     fun getInlinedFileDeletesBetweenPage(
         tableId: Long, startSnapshot: Long, endSnapshot: Long, after: DucklakeInlinedFileDeleteCursor?, limit: Int,
-    ): List<DucklakeInlinedFileDelete> =
-        inlinedDeletes.getInlinedFileDeletesBetweenPage(tableId, startSnapshot, endSnapshot, after, limit)
+    ): List<DucklakeInlinedFileDelete> {
+        readSessionControl.get()?.checkActive()
+        return inlinedDeletes.getInlinedFileDeletesBetweenPage(tableId, startSnapshot, endSnapshot, after, limit)
+            .also { readSessionControl.get()?.checkActive() }
+    }
 
     /**
      * Exact bounded lookup of retained file identities used by positional CDC; absence is incomplete

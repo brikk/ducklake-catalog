@@ -141,18 +141,25 @@ internal class JdbcDucklakeReadContext(
         }
     }
 
-    fun requireReadPage(tableId: Long, snapshotId: Long, limit: Int, allowLegacy: Boolean = false) {
+    /** Returns true for the final-1.1 route; a legacy route must be explicitly admitted by the caller. */
+    fun requireReadPage(
+        tableId: Long, snapshotId: Long, limit: Int, allowLegacy: Boolean = false, legacyVersion: String? = null,
+    ): Boolean {
         require(limit in 1..MAX_PAGE && tableId >= 0 && snapshotId >= 0) {
             "Read page requires limit in 1..$MAX_PAGE and nonnegative table/snapshot IDs"
         }
         if (session == null) invalidRichMetadata("SQL-paged reads require an owned readSession")
         val ctx = dsl
-        if (readsSpec11Catalog(ctx)) {
+        val version = validatedSessionVersion.get()
+        val spec11 = strictReads && version == "1.1"
+        if (spec11) {
             requirePlanningLayout(ctx)
-        } else if (!allowLegacy) {
-            invalidRichMetadata("SQL-paged reads require an owned opt-in final-1.1 session")
+        } else if (!allowLegacy && (legacyVersion == null || version != legacyVersion)) {
+            val legacy = legacyVersion?.let { "a format $it catalog or " }.orEmpty()
+            invalidRichMetadata("SQL-paged reads require ${legacy}an owned opt-in final-1.1 session")
         }
         if (!snapshotVisible(snapshotId)) invalidRichMetadata("Read-page snapshot is not visible in this owned view")
+        return spec11
     }
 
     fun requireReadDescriptor(values: List<Any?>, optionalNonNegative: List<Long?> = emptyList(), paged: Boolean = false) {

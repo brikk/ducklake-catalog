@@ -147,29 +147,43 @@ internal class JdbcDucklakeInlinedRows(
         tableId: Long, schemaVersion: Long, snapshot: Long, start: Long?, ids: List<Long>,
         after: DucklakeInlineCursor?, limit: Int,
     ): List<DucklakeInlinedChangeRow> {
-        reads.requireReadPage(tableId, snapshot, limit)
+        val spec11 = reads.requireReadPage(tableId, snapshot, limit, legacyVersion = if (start != null) "1.0" else null)
         val validIds = ids.size <= Spec11InlineTypes.MAX_NODES && ids.all { it >= 0 } && ids.distinct().size == ids.size
         require(schemaVersion >= 0 && validIds) {
             "Invalid inline schema/projection IDs"
         }
         require(after == null || (after.rowId >= 0 && after.beginSnapshot >= 0)) { "Negative inline page cursor" }
-        if (schemaVersion > Spec11ReadCompatibility.visibleSchemaVersion(dsl, snapshot)) {
+        if (spec11 && schemaVersion > Spec11ReadCompatibility.visibleSchemaVersion(dsl, snapshot)) {
             invalidRichMetadata("Inline schema version is not visible at the target snapshot")
         }
         projections.requireMySqlPayloadTypes(tableId, snapshot, ids)
         val inlined = reads.inlinedDataTable(dsl, tableId, schemaVersion)
         if (!reads.dynamicTableExists(dsl, inlined.name)) return emptyList()
         val sourceSnapshot = sourceSchemaSnapshot(inlined, tableId, schemaVersion, snapshot) ?: return emptyList()
-        val source = columns.columnsWithParentage(tableId, sourceSnapshot)
-        val projected = projections.spec11Projections(inlined.name, tableId, snapshot, source, ids, decode = true)
-        val route = requireNotNull(reads.spec11ReadRoute)
-        val page = Spec11InlinePage(ids.map { projected.getValue(it) }, Spec11InlineSchema(source), ids, route, limit)
+        val source = columns.columnsWithParentage(tableId, sourceSnapshot, bounded = true)
         val seek = after?.let {
             inlined.rowId.gt(it.rowId).or(inlined.rowId.eq(it.rowId).and(inlined.beginSnapshot.gt(it.beginSnapshot)))
         } ?: DSL.trueCondition()
         val window = if (start == null) inlined.activeAt(snapshot) else inlined.beginSnapshot.between(start, snapshot)
             .or(inlined.endSnapshot.between(start, snapshot))
-        val rows = dsl.select(listOf(inlined.rowId, inlined.beginSnapshot, inlined.endSnapshot) + page.fields)
+        val identityFields = listOf(inlined.rowId, inlined.beginSnapshot, inlined.endSnapshot)
+        if (!spec11) {
+            // Legacy CDC uses the source-era types and NULL-fills absent fields, including fields with
+            // initial defaults. Ordinary reads and final-1.1 CDC deliberately use different projections.
+            val projection = projections.projection(source, ids, decode = true, readProjections = emptyMap())
+            // A NULL identity cannot be resumed. Expose malformed keys for validation instead of
+            // letting the seek predicate silently filter them out.
+            val legacySeek = seek.or(inlined.rowId.isNull).or(inlined.beginSnapshot.isNull)
+            val candidates = dsl.select(identityFields + projection.fields)
+                .from(inlined.table).where(window).and(legacySeek)
+                .orderBy(inlined.rowId.asc().nullsFirst(), inlined.beginSnapshot.asc().nullsFirst()).limit(limit + 1)
+                .asTable("inline_candidates")
+            return LegacyInlineCdcPage(projection, after, limit).fetch(dsl, candidates)
+        }
+        val projected = projections.spec11Projections(inlined.name, tableId, snapshot, source, ids, decode = true)
+        val route = requireNotNull(reads.spec11ReadRoute)
+        val page = Spec11InlinePage(ids.map { projected.getValue(it) }, Spec11InlineSchema(source), ids, route, limit)
+        val rows = dsl.select(identityFields + page.fields)
             .from(inlined.table).where(window).and(seek)
             .orderBy(inlined.rowId, inlined.beginSnapshot).limit(limit + 1)
             .fetch()
@@ -207,20 +221,7 @@ internal class JdbcDucklakeInlinedRows(
                     .or(inlined.endSnapshot.between(startSnapshot, endSnapshot)))
                 .orderBy(rowIdField)
                 .fetch()
-                .map { rec ->
-                    val values: MutableList<Any?> = ArrayList(columnIds.size)
-                    for (i in columnIds.indices) {
-                        values.add(projection.value(i, rec.get(3 + i), decode))
-                    }
-                    DucklakeInlinedChangeRow(
-                        orZero(rec.get(0, Long::class.java)),
-                        orZero(rec.get(1, Long::class.java)),
-                        // Boxed: a primitive `long` maps SQL NULL to 0, making every live row look
-                        // deleted at snapshot zero.
-                        rec.get(2, Long::class.javaObjectType),
-                        values,
-                    )
-                }
+                .map { rec -> projection.changeRow(rec, decode) }
         }
         catch (e: DataAccessException) {
             reads.rethrowUnlessMissingTable(e, inlined.name, "read inlined changes")

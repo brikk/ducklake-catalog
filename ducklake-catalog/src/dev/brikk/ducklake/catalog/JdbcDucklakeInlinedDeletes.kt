@@ -134,14 +134,15 @@ internal class JdbcDucklakeInlinedDeletes(private val reads: JdbcDucklakeReadCon
     fun getInlinedFileDeletesBetweenPage(
         tableId: Long, startSnapshot: Long, endSnapshot: Long, after: DucklakeInlinedFileDeleteCursor?, limit: Int,
     ): List<DucklakeInlinedFileDelete> {
-        reads.requireReadPage(tableId, endSnapshot, limit)
+        val spec11 = reads.requireReadPage(tableId, endSnapshot, limit, legacyVersion = "1.0")
         require(startSnapshot in 0..endSnapshot) { "Invalid inlined file-delete window" }
         require(after == null || listOf(after.dataFileId, after.position, after.snapshotId).all { it >= 0 }) {
             "Invalid inlined file-delete cursor"
         }
-        val name = tableName(tableId)
-        if (!reads.dynamicTableExists(dsl, name)) return emptyList()
-        requirePositionDeleteLayout(name)
+        val namespace = InlinedDeleteLedgerNamespace(dsl, reads.metadata)
+        val ledger = namespace.findLedger(tableName(tableId), requireMySqlInnoDb = reads.strictReads) ?: return emptyList()
+        val ctx = namespace.qualifiedContext
+        requirePositionDeleteLayout(namespace, ledger.name)
         val file = DSL.field(DSL.quotedName("file_id"), Long::class.javaObjectType)
         val position = DSL.field(DSL.quotedName("row_id"), Long::class.javaObjectType)
         val snapshot = DSL.field(DSL.quotedName("begin_snapshot"), Long::class.javaObjectType)
@@ -150,27 +151,33 @@ internal class JdbcDucklakeInlinedDeletes(private val reads: JdbcDucklakeReadCon
                 .or(file.eq(it.dataFileId).and(position.gt(it.position)))
                 .or(file.eq(it.dataFileId).and(position.eq(it.position)).and(snapshot.gt(it.snapshotId)))
         } ?: DSL.trueCondition()
-        val rows = dsl.select(file, position, snapshot).from(DSL.table(DSL.quotedName(name)))
-            .where(snapshot.between(startSnapshot, endSnapshot)).and(seek)
+        // The unpaged legacy API ignores incomplete positional records; filter before LIMIT.
+        val complete = if (spec11) DSL.noCondition() else file.isNotNull.and(position.isNotNull)
+        val rows = ctx.select(file, position, snapshot).from(ledger)
+            .where(snapshot.between(startSnapshot, endSnapshot)).and(complete).and(seek)
             .orderBy(file, position, snapshot).limit(limit + 1)
             .fetch { r ->
-                reads.requireReadDescriptor(listOf(r.value1(), r.value2(), r.value3()))
+                reads.requireReadDescriptor(listOf(r.value1(), r.value2(), r.value3()), paged = true)
                 DucklakeInlinedFileDelete(r.value1()!!, r.value2()!!, r.value3()!!)
             }
-        if (rows.zipWithNext().any { (left, right) -> left == right }) {
-            throw DucklakeCatalogCorruptionException("Duplicate inlined file-delete cursor")
+        var previous = after
+        for (row in rows) {
+            val key = DucklakeInlinedFileDeleteCursor(row.dataFileId, row.position, row.snapshotId)
+            if (previous != null && compareValuesBy(previous, key, { it.dataFileId }, { it.position }, { it.snapshotId }) >= 0) {
+                throw DucklakeCatalogCorruptionException("Non-increasing inlined file-delete cursor")
+            }
+            previous = key
         }
         return rows.take(limit)
     }
 
-    private fun requirePositionDeleteLayout(table: String) {
+    private fun requirePositionDeleteLayout(namespace: InlinedDeleteLedgerNamespace, table: String) {
+        val ctx = namespace.qualifiedContext
         val c = DSL.table(DSL.sql("information_schema.columns")).`as`("c")
         fun text(name: String) = DSL.field(DSL.name("c", name), String::class.java)
-        val rows = dsl.select(DSL.substring(text("column_name"), 1, 129), DSL.substring(text("data_type"), 1, 129))
+        val rows = ctx.select(DSL.substring(text("column_name"), 1, 129), DSL.substring(text("data_type"), 1, 129))
             .from(c)
-            .where(text("table_catalog").eq(Spec11SqlBackend.catalog(dsl)))
-            .and(text("table_schema").eq(Spec11SqlBackend.schema(dsl)))
-            .and(text("table_name").eq(table))
+            .where(namespace.informationSchemaScope(table))
             .orderBy(text("column_name")).limit(4)
             .fetch { it.value1() to it.value2()?.uppercase(Locale.ROOT) }
         if (rows != listOf("begin_snapshot" to "BIGINT", "file_id" to "BIGINT", "row_id" to "BIGINT")) {
