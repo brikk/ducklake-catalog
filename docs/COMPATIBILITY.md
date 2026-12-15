@@ -2,7 +2,7 @@
 
 ## Supported lane
 
-- Latest catalog release: **0.21.0** ([notes](releases/RELEASE-0.21.0.md)); development: **0.22.0-SNAPSHOT**.
+- Latest catalog release version: **0.22.0** ([notes and verification scope](releases/RELEASE-0.22.0.md)).
 - Catalog format: **DuckLake 1.0**; a [limited final-1.1 reader](READING-1.1.md) is
   explicit opt-in. DuckLake 1.1 writes remain disabled.
 - Maintained engine: **DuckDB 2.0.1 / JDBC 2.0.1.0**. See the
@@ -218,7 +218,7 @@ identity-only pages.
 source schema, and empty payload projections preserve CDC identity. The final-1.1
 CDC tier retains its separate qualified initial-default behavior.
 
-In `0.21.0`, decoded inline reads, decoded CDC, and flush-history reads validate
+Since `0.21.0`, decoded inline reads, decoded CDC, and flush-history reads validate
 both outer quote escapes (`readQuotedBlob`) and byte escapes (`decodeBlobText`)
 for nested `BLOB` leaves: malformed or truncated `\xHH` escapes, uppercase `\X`,
 trailing backslashes, and unknown escapes fail loudly with
@@ -228,7 +228,23 @@ Float32 and float64 text decoding accepts case-insensitive signed `NaN`
 spellings (`+nan`, `-nan`), and `REAL`/float32 text parses directly at IEEE
 binary32 precision without double-rounding through `Double`.
 
-## Current column defaults (0.21.0)
+## Decoded inline key and timestamp integrity (0.22.0)
+
+Decoded inline rows, CDC and flush history reject null map keys and duplicate
+keys under DuckDB equality with `DucklakeCatalogCorruptionException`. Composite
+keys compare recursively: lists by position, structs by schema field, and maps
+by ordered entries. A map used as a key can therefore differ from another key
+solely in entry order, including when nested in a list or struct. Copying these
+keys into a plain Java/Kotlin map can collapse distinct entries.
+
+On native DuckDB-backed read paths, decoded timestamps preserve local
+wall-clock values and reconstruct zoned timestamps from exact UTC epoch ticks,
+bypassing JDBC and ICU calendar reinterpretation. The projection preserves
+supported microsecond and nanosecond precision in scalar and nested values.
+These changes apply to legacy and admitted opt-in 1.1 decoded reads; they do not
+expand 1.1 admission or change the legacy raw JDBC contract.
+
+## Current column defaults (since 0.21.0)
 
 `DucklakeColumn` exposes current INSERT default metadata (`defaultValue`,
 `defaultValueType`, `defaultValueDialect`) and `currentDefault(): DucklakeColumnDefault`
@@ -245,13 +261,14 @@ metadata probe (cached per pinned `readSession`) and project NULL when
 `default_value`. Maintained `0.4+`, `1.0`, and `1.1` catalogs require the
 physical columns directly without probing.
 
-`DucklakeColumn` keeps its 10-argument compatibility constructor. The 0.21.0
-reader accepts older JSON, and null default fields are omitted on serialization.
-Adding three trailing `data class` properties changes the JVM signatures of
-`copy(...)`, `copy$default(...)`, and the synthetic constructor used for Kotlin
-default arguments. Recompile callers of those signatures against 0.21.0. All
-0.20.0 bounded cleanup, active-file paging, and planning limits remain in place;
-final-1.1 writes and automatic migration remain disabled.
+`DucklakeColumn` keeps its 10-argument compatibility constructor. The reader
+accepts older JSON, and null default fields are omitted on serialization.
+The three trailing `data class` properties added in 0.21.0 changed the JVM
+signatures of `copy(...)`, `copy$default(...)`, and the synthetic constructor used
+for Kotlin default arguments. Recompile callers of those signatures built
+against 0.20.0 or earlier when adopting 0.22.0. The 0.20.0 bounded cleanup,
+active-file paging, and planning limits remain in place; final-1.1 writes and
+automatic migration remain disabled.
 
 ## Replay comparison and watchdog integrity
 
