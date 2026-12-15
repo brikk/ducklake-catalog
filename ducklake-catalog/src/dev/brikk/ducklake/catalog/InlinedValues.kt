@@ -497,15 +497,11 @@ object InlinedValues {
         require(native.size >= 0) { "Negative MAP size" }
         budget?.requireRemaining(native.size.toLong() * 2L)
         val out = LinkedHashMap<Any?, Any?>(native.size)
-        val identities = if (strict) HashSet<Any>(native.size) else null
+        val identities = HashSet<Any>(native.size)
         for ((rawKey, rawValue) in native) {
-            if (strict && rawKey == null) throw IllegalArgumentException("NULL MAP key")
-            val key = decodeValue(rawKey, type.children[0], strict, budget)
-            if (strict) {
-                val nonNullKey = requireNotNull(key) { "NULL MAP key" }
-                require(!out.containsKey(nonNullKey)) { "duplicate MAP key" }
-                require(identities!!.add(Spec11InlineValues.keyIdentity(nonNullKey))) { "duplicate normalized MAP key" }
-            }
+            val key = requireNotNull(decodeValue(rawKey, type.children[0], strict, budget)) { "NULL MAP key" }
+            require(!out.containsKey(key)) { "duplicate MAP key" }
+            require(identities.add(Spec11InlineValues.keyIdentity(key))) { "duplicate normalized MAP key" }
             out[key] = decodeValue(rawValue, type.children[1], strict, budget)
         }
         return out
@@ -557,7 +553,7 @@ object InlinedValues {
      */
     private val CAST_LITERAL = Regex("CAST\\('((?:[^']|'')*)' AS [A-Za-z_ ()0-9,]+\\)", RegexOption.IGNORE_CASE)
 
-    private val NULL_TERMINATORS = setOf(',', ']', '}', ' ')
+    private val NULL_TERMINATORS = setOf(',', ']', '}')
 
     private const val MAX_STRICT_NODES = 65536
 
@@ -676,7 +672,7 @@ object InlinedValues {
         private fun parseMap(type: InlinedTypeNode): LinkedHashMap<Any?, Any?> {
             expect('{')
             val out = LinkedHashMap<Any?, Any?>()
-            val identities = if (strict) HashSet<Any>() else null
+            val identities = HashSet<Any>()
             skipWs()
             if (peek() == '}') {
                 pos++
@@ -684,22 +680,19 @@ object InlinedValues {
             }
             while (true) {
                 skipWs()
-                val nullKey = peekBareNull() || text.startsWith("NULL=", pos)
-                if (strict && nullKey) throw IllegalArgumentException("NULL MAP key")
+                require(!peekBareNull(mapKey = true)) { "NULL MAP key" }
                 val key = if (DucklakeTypeNames.isNested(type.children[0].type)) {
                     parseValue(type.children[0])
                 } else {
                     budget?.spend()
                     readLeaf(type.children[0], key = true)
                 }
-                if (strict) {
-                    val nonNullKey = requireNotNull(key) { "NULL MAP key" }
-                    require(!out.containsKey(nonNullKey)) { "duplicate MAP key" }
-                    require(identities!!.add(Spec11InlineValues.keyIdentity(nonNullKey))) { "duplicate normalized MAP key" }
-                }
+                val nonNullKey = requireNotNull(key) { "NULL MAP key" }
+                require(!out.containsKey(nonNullKey)) { "duplicate MAP key" }
+                require(identities.add(Spec11InlineValues.keyIdentity(nonNullKey))) { "duplicate normalized MAP key" }
                 skipWs()
                 expect('=')
-                out[key] = parseValue(type.children[1])
+                out[nonNullKey] = parseValue(type.children[1])
                 skipWs()
                 if (peek() == '}') {
                     pos++
@@ -810,18 +803,22 @@ object InlinedValues {
             while (pos < text.length && !isBareDelimiter(text[pos], stopAtColon, stopAtEquals)) {
                 pos++
             }
-            return text.substring(start, pos).trimEnd()
+            // Only ASCII spaces pad DuckDB's container delimiters; other whitespace can be payload.
+            return text.substring(start, pos).trimEnd(' ')
         }
 
         private fun isBareDelimiter(c: Char, stopAtColon: Boolean, stopAtEquals: Boolean): Boolean =
             c == ',' || c == ']' || c == '}' || (stopAtColon && c == ':') || (stopAtEquals && c == '=')
 
-        private fun peekBareNull(): Boolean {
+        private fun peekBareNull(mapKey: Boolean = false): Boolean {
             if (!text.startsWith("NULL", pos)) {
                 return false
             }
-            val after = pos + "NULL".length
-            return after >= text.length || text[after] in NULL_TERMINATORS
+            // DuckDB can render a value such as "NULL x" without quotes. Only a whole
+            // token followed by a delimiter (possibly separated by spaces) is SQL NULL.
+            var after = pos + "NULL".length
+            while (after < text.length && text[after] == ' ') after++
+            return after == text.length || text[after] in NULL_TERMINATORS || (mapKey && text[after] == '=')
         }
 
         private fun peek(): Char = if (pos < text.length) text[pos] else '\u0000'

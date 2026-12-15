@@ -33,9 +33,9 @@ internal class InlinedReadProjections(
      * column tree. Top-level `time` / `time_ns` / `timetz` columns are projected as `VARCHAR` text
      * in both raw and decoded legacy reads so JDBC drivers never lose subseconds through
      * `java.sql.Time` or expose packed `timetz` encodings; when decoding, `interval` is also read
-     * as text on non-DuckDB backends. Nested containers and `timestamp*` columns retain their
-     * native legacy mapping. Absent columns use a checked initial-default projection when one is
-     * supplied; unplanned missing fields (including legacy CDC) read as SQL NULL.
+     * as text on non-DuckDB backends. Decoded native timestamps (including nested leaves) use
+     * DuckDB text to preserve their calendar fields and precision. Absent columns use a checked
+     * initial-default projection when supplied; unplanned missing fields (including legacy CDC) read as SQL NULL.
      */
     class Projection(
         val fields: List<Field<*>>,
@@ -93,7 +93,12 @@ internal class InlinedReadProjections(
         val type = sourceColumn.columnType.trim().lowercase(Locale.ROOT)
         if (!decode) return ColumnRead(textCastIfNeeded(field, type, decode = false), null)
         val node = InlinedValues.typeTree(sourceColumn, allSourceColumns)
-        return ColumnRead(textCastIfNeeded(field, node.type, decode = true), node)
+        val projected = if (reads.dialect == SQLDialect.DUCKDB && NativeInlineTimestamps.containsTimestamp(node)) {
+            NativeInlineTimestamps().project(field, node)
+        } else {
+            textCastIfNeeded(field, node.type, decode = true)
+        }
+        return ColumnRead(projected, node)
     }
 
     private fun textCastIfNeeded(field: Field<*>, type: String, decode: Boolean): Field<*> = when {
@@ -154,5 +159,54 @@ internal class InlinedReadProjections(
     private companion object {
         /** Top-level time types whose native JDBC mappings lose subseconds, offsets or text form. */
         val TIME_TEXT_TYPES: Set<String> = setOf("time", "time_ns", "timetz")
+    }
+}
+
+/**
+ * Project timestamp leaves before JDBC can reinterpret them using the JVM zone/calendar.
+ * Keep the surrounding containers native so other leaves (including VARIANT) retain their values.
+ */
+private class NativeInlineTimestamps {
+    private var variable = 0
+
+    fun project(field: Field<*>, node: InlinedTypeNode): Field<*> = when {
+        node.type in DucklakeTypeNames.TIMESTAMP_UNITS -> DSL.cast(field, SQLDataType.VARCHAR)
+        !containsTimestamp(node) -> field
+        node.type == "struct" -> structure(field, node)
+        node.type == "list" -> transform(field) { element -> project(element, node.children.single()) }
+        node.type == "map" -> map(field, node)
+        else -> field
+    }
+
+    private fun structure(field: Field<*>, node: InlinedTypeNode): Field<*> {
+        val updates = node.children.filter(::containsTimestamp).map { child ->
+            val value = project(extract(field, child.name), child)
+            DSL.field("{0} := {1}", DSL.quotedName(child.name), value)
+        }
+        val updated = DSL.field("struct_update({0}, {1})", field, DSL.list(updates))
+        // struct_update otherwise turns a NULL struct into a struct of NULLs.
+        return DSL.field("CASE WHEN {0} IS NULL THEN NULL ELSE {1} END", field, updated)
+    }
+
+    private fun map(field: Field<*>, node: InlinedTypeNode): Field<*> {
+        val entries = transform(DSL.field("map_entries({0})", field)) { entry ->
+            val key = project(extract(entry, "key"), node.children[0])
+            val value = project(extract(entry, "value"), node.children[1])
+            DSL.field("struct_pack(key := {0}, value := {1})", key, value)
+        }
+        return DSL.field("map_from_entries({0})", entries)
+    }
+
+    private fun transform(field: Field<*>, body: (Field<*>) -> Field<*>): Field<*> {
+        val name = DSL.quotedName("_catalog_timestamp_${variable++}")
+        return DSL.field("list_transform({0}, lambda {1}: {2})", field, name, body(DSL.field(name)))
+    }
+
+    private fun extract(field: Field<*>, name: String): Field<*> =
+        DSL.field("struct_extract({0}, {1})", field, DSL.inline(name))
+
+    companion object {
+        fun containsTimestamp(node: InlinedTypeNode): Boolean =
+            node.type in DucklakeTypeNames.TIMESTAMP_UNITS || node.children.any(::containsTimestamp)
     }
 }
