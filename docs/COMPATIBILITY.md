@@ -2,7 +2,7 @@
 
 ## Supported lane
 
-- Latest catalog release version: **0.22.0** ([notes and verification scope](releases/RELEASE-0.22.0.md)).
+- Latest catalog release version: **0.22.0** ([notes and verification scope](releases/RELEASE-0.22.0.md)); development: **0.23.0-SNAPSHOT**.
 - Catalog format: **DuckLake 1.0**; a [limited final-1.1 reader](READING-1.1.md) is
   explicit opt-in. DuckLake 1.1 writes remain disabled.
 - Maintained engine: **DuckDB 2.0.1 / JDBC 2.0.1.0**. See the

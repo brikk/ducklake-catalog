@@ -51,8 +51,9 @@ builds on coordinators and workers.
 
 ## Verification and rollout scope
 
-The full upstream corpus (`-Dducklake.corpus.dirs=all`) was **not run for this
-0.22.0 release preparation**; there is no full-corpus result for this revision.
+The [release workflow](https://github.com/brikk/ducklake-catalog/actions/runs/49462909598)
+passed the full upstream corpus gate (`-Dducklake.corpus.dirs=all`) on the tagged
+revision after local preparation.
 The default six-directory starter replay discovered 147 files, ran 128, and
 skipped 19 under existing harness rules. It passed 2,666 records with zero
 record failures or skips.
@@ -61,8 +62,7 @@ passes, 12 harness skips, and six native JDBC `TIME '24:00:00'` conversion
 failures is historical. The existing coordinate-and-diagnostic-specific
 [upstream watch](../../dev-docs/TODO-UPSTREAM-FOLLOWUPS-2026-10-13.md#end-of-day-time-watch)
 for [duckdb-java#448](https://github.com/duckdb/duckdb-java/issues/448) is
-unchanged. No 0.22.0-specific waiver, lossless endpoint support, or full-corpus
-qualification is claimed.
+unchanged. Passing the gate does not imply lossless endpoint support.
 
 DuckLake 1.0 remains the write format. The [limited opt-in final-1.1
 reader](../READING-1.1.md) keeps its existing admission boundaries. Final-1.1

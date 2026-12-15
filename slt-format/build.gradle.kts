@@ -7,7 +7,7 @@ plugins {
     alias(libs.plugins.vanniktech.publish)
 }
 
-version = "0.22.0"
+version = "0.23.0-SNAPSHOT"
 
 // Published to Maven Central as dev.brikk.ducklake:slt-format. A standalone, dependency-free
 // (kotlin-stdlib only) format layer for the DuckDB-dialect sqllogictest (.test) files:

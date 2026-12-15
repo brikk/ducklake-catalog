@@ -5,6 +5,21 @@ and `slt-format` together to `0.22.0`. Deploy matching catalog and connector
 builds on every coordinator and worker. See the [release notes](../docs/releases/RELEASE-0.22.0.md)
 for the supported engine versions and verification scope.
 
+## Maven Central receipt
+
+The [release workflow](https://github.com/brikk/ducklake-catalog/actions/runs/49462909598)
+verified and published tag `v0.22.0` at `1de615b0e712a377f70266fb9c424319370272eb`.
+On 2026-12-15 all three published POMs and Gradle module descriptors matched
+the release coordinates. The downloaded JARs matched the local tag build
+byte-for-byte and their published SHA-256 entries:
+
+```text
+c73761f41bd4a3fc035b3c9e18e73d21280b553eb3fb54168b3ff857d75309ab  ducklake-catalog-0.22.0.jar
+2103160396b6e8f1f9f5db856eb29d8e0af2c933c9e70a38e8689f972be96d85  ducklake-catalog-0.22.0-test-fixtures.jar
+2b55d2ffcb0f41718f5fec5356ec106213fa622aa93922680fd64030e67d06f9  ducklake-test-corpus-replay-0.22.0.jar
+d48d254b5b422e44e64b21e90902e53f5fd372f0df9dc2da8633985776c5a3d1  slt-format-0.22.0.jar
+```
+
 ## Recompile and keep current defaults separate
 
 - If upgrading from 0.20.0 or earlier, recompile Kotlin callers of
@@ -40,8 +55,7 @@ for the supported engine versions and verification scope.
 
 ## Qualification
 
-Local 0.22.0 release preparation did not run the full upstream corpus. The 0.21
-full-corpus counts are not 0.22 results and no new TIME24 waiver applies. The
+Release CI passed the full upstream corpus gate on the tagged revision. The
 bounded legacy APIs and opt-in final-1.1 read scope remain in place; final-1.1
 writes, automatic migration and final-1.1 rollout qualification remain out of
 scope.
