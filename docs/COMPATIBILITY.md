@@ -378,10 +378,9 @@ source changes are required, and no connector artifact adoption is implied.
 
 ### Measured replay coverage and failure stages
 
-These stage corrections are implemented but **not fully qualified**: strict corpus
-checks now expose six TIME24:00 conversion failures in the pinned JDBC driver. The
-owner chose to retain those failures, without new skips or fabricated values. See
-[the pending qualification report](../dev-docs/archive/FIX-HARNESS-STAGES-2026-10-29.md).
+The six known end-of-day conversion failures in the pinned JDBC driver remain
+visible in raw corpus results. They are a nonblocking [upstream watch](../dev-docs/TODO-UPSTREAM-FOLLOWUPS-2026-10-13.md#end-of-day-time-watch).
+No records are skipped or values fabricated for this limitation.
 
 `FileResult.queryCoverage` is additive, supplementary runtime evidence. It separates
 oracle/golden query passes from actual mirror attempts, passes, failures, explicit

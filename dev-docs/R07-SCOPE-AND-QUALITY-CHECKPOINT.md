@@ -17,17 +17,11 @@ checks are in [the harness repair evidence](archive/FIX-HARNESS-INTEGRITY-2026-1
 the [earlier priority repairs](archive/FIX-PRIORITY-FINDINGS-2026-10-28.md) remain archived separately.
 The active defect queue excludes completed repairs.
 
-The subsequent [H05/H09/H08 stage implementations](archive/FIX-HARNESS-STAGES-2026-10-29.md)
-are **qualification-blocked, not Complete**. Their regressions pass, but strict
-maintained corpus checks expose six TIME24:00 conversion failures, first recorded
-on JDBC2.0.0.0 and still strict after the qualified2.0.0.1 patch adoption.
-The owner selected keeping those failures visible; no new skip or synthesized value
-is authorized. They remain in the active queue pending separately scoped lossless
-support and qualification. Earlier completed repairs are not reopened by this gate.
-The later [review R04 setup repair](archive/FIX-REVIEW-R04-READ-SESSION-2026-10-29.md)
-passes all1,118 catalog tests and its actualJava17 before/after witnesses. Its full
-invocation still fails solely on the six TIME corpus records, so it also remains
-implemented/pending project qualification rather than a green full-check claim.
+The [H05/H09/H08 stage implementations](archive/FIX-HARNESS-STAGES-2026-10-29.md)
+and [R04 setup repair](archive/FIX-REVIEW-R04-READ-SESSION-2026-10-29.md)
+passed their scoped regressions. Their original full runs recorded the six
+end-of-day JDBC conversions. These are now an [upstream watch](TODO-UPSTREAM-FOLLOWUPS-2026-10-13.md#end-of-day-time-watch),
+not an active qualification blocker.
 
 ## Integration boundary
 

@@ -76,7 +76,7 @@ claim and no full upstream corpus claim.
   name maps, and view/tag/comment/layout size limits remain unchanged; see
   [0.20 consumer notes](CONSUMER-NOTES-0.20.md).
 - The aligned full upstream corpus passed 19,881 records and had exactly the
-  six owner-approved TIME24 conversion failures documented in the release notes:
+  six tracked upstream conversion cases documented in the release notes:
   `data_inlining/data_inlining_types.test:36,46,53` and
   `types/all_types.test:32,42,49`. Twelve records were skipped by existing
   harness rules, and no other failures were accepted. No values were skipped or

@@ -5,6 +5,16 @@ work use [BACKLOG.md](BACKLOG.md); consumer support lives in
 [compatibility](../docs/COMPATIBILITY.md). Completed investigations and dated
 shipping checkpoints are in [the history](archive/UPSTREAM-FOLLOWUPS-HISTORY-2026-10-28.md).
 
+## End-of-day TIME watch
+
+On each upstream check, inspect [duckdb-java#448](https://github.com/duckdb/duckdb-java/issues/448)
+and the latest published JDBC artifacts for a lossless end-of-day representation.
+When a candidate exists, run `dev-docs/probes/JdbcTime24PublicProbe.java` and the
+original `data_inlining` and `types` corpus witnesses with that driver. Verify
+`24:00:00` remains distinct from midnight before retiring the test classification.
+Record unchanged findings internally. Notify the owner only about an actionable
+fix or a changed failure. No recurring approval or separate daily report.
+
 ## Published-artifact checkpoint
 
 **November2 update:** DuckDB JDBC2.0.0.1 is now published, and its

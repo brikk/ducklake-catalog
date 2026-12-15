@@ -71,9 +71,9 @@ optional direct Java Quack JDBC 0.14.0.
   DuckLake 1.1 writes and automatic migration remain disabled, and the opt-in
   [final-1.1 reader](../READING-1.1.md) remains limited.
 
-## Approved exact TIME24 exception
+## Known upstream JDBC limitation
 
-The owner approved the same narrow conversion exception for this release. The
+The following conversion cases are tracked upstream and are nonblocking. The
 aligned full upstream corpus passed **19,881 records** and had exactly these six
 failures, all caused by DuckDB JDBC 2.0.1.0 rejecting `TIME '24:00:00'` during
 native result conversion:

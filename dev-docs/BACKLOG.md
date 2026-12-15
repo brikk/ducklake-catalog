@@ -27,15 +27,17 @@ as a driver early-close / native interrupt race, not catalog behavior. The drive
 fix is adopted as [quack-jdbc 0.12.1](archive/UPGRADE-QUACK-JDBC-0.12.1-2026-11-03.md)
 with a deterministic regression; the original failures stay recorded as history.
 
-## Implemented repairs pending qualification
+## Historical qualification evidence for implemented repairs
+
+The status descriptions below record the original runs. As of December 15,
+the known end-of-day JDBC cases are an [upstream watch](TODO-UPSTREAM-FOLLOWUPS-2026-10-13.md#end-of-day-time-watch),
+not a reason to reopen these repairs, halt qualification, or request approval.
 
 The [H05 → H09 → H08 implementations](archive/FIX-HARNESS-STAGES-2026-10-29.md)
 and [review R04 setup repair](archive/FIX-REVIEW-R04-READ-SESSION-2026-10-29.md)
-pass their scoped regressions, but are **not Complete**. H09 exposes six original
+pass their scoped regressions. H09 exposes six original
 all-types corpus queries whose native TIME24:00 values the pinned JDBC driver cannot
-represent. The owner chose to keep those failures strict, without new skips or
-fabricated values. Full qualification remains blocked; do not redo these implemented
-changes or remove their active entries until the gate is resolved and rerun.
+represent. Keep those failures visible without new skips or fabricated values.
 The [N13 required-message guard](archive/FIX-N13-COMMIT-MESSAGE-2026-10-30.md)
 also passes its scoped regressions and returns to the same strict baseline on a
 second full run; its first full run's intermittent evolution failure is preserved

@@ -15,11 +15,12 @@ publication also fetches/rechecks the tag's commit, refusing a moved tag.
 No success proof is emitted after a failed required check.
 
 The reusable workflow runs maintained `check`, the independent Java Quack reader
-on Java 17 and 25, and the requested full corpus. For `v0.20.0` and `v0.21.0`, the owner
-approved the exact six [TIME24 conversion failures](../docs/releases/RELEASE-0.21.0.md).
-The exception requires the release channel, tag, module version and full corpus.
-The runner still reports failures. No exception applies to subsequent releases,
-snapshots or ordinary development checks.
+on Java 17 and 25, and the requested full corpus. The six [known end-of-day
+conversion cases](../docs/releases/RELEASE-0.21.0.md) are a standing
+[upstream watch](TODO-UPSTREAM-FOLLOWUPS-2026-10-13.md#end-of-day-time-watch).
+`TestIdentityControl` excludes only matching source coordinates and the exact
+JDBC diagnostic from its failing assertion. Raw results still report them.
+All other failures and crashes block publication.
 Deferred native producer tasks outside the declared supported scope stay separate.
 
 The [build guide](CONTRIBUTING.md) covers full checks. Review consumer-facing

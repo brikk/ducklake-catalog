@@ -1,5 +1,14 @@
 # Agent Guide
 
+## Upstream watch: DuckDB JDBC end-of-day TIME
+
+The owner parked [duckdb-java#448](https://github.com/duckdb/duckdb-java/issues/448)
+as an upstream-only dependency. Its six known `24:00:00` conversion failures
+are nonblocking for development, snapshots and releases. Do not request a new
+waiver, propose local workarounds or repeat unchanged status to the owner.
+On every upstream review follow [the watch procedure](TODO-UPSTREAM-FOLLOWUPS-2026-10-13.md#end-of-day-time-watch).
+This supersedes earlier dated blocker notes.
+
 ## Verified Fixes
 
 - After completing and fully verifying a requested fix, commit its intended changes before reporting completion.
