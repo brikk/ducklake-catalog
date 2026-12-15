@@ -29,7 +29,7 @@ import java.util.function.Supplier
 internal class TestInlinedTimeRepresentations {
 
     @Test
-    fun legacyProjectionsCastOnlyTopLevelTimeTypesAndPreserveTimestampIntervalAndNestedMapping() {
+    fun legacyProjectionsPreserveRawMappingAndProjectDecodedTemporalValuesByDialect() {
         fun column(id: Long, name: String, type: String, parent: Long? = null) =
             DucklakeColumn(id, 0, null, 1, id, name, type, true, parent)
 
@@ -96,15 +96,27 @@ internal class TestInlinedTimeRepresentations {
                     .contains("cast(")
                     .contains(" as $expectedCastType)")
             }
-            for (index in listOf(5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17)) {
+            for (index in listOf(12, 14, 15, 16, 17)) {
                 assertThat(decodedSql[index])
-                    .`as`("decoded non-time column $index on $dialect")
+                    .`as`("decoded non-temporal column $index on $dialect")
                     .doesNotContain("cast(")
             }
             val intervalSql = decodedSql[13]
             if (dialect == SQLDialect.DUCKDB) {
+                for (index in 5..9) {
+                    assertThat(decodedSql[index])
+                        .`as`("decoded local timestamp column $index on $dialect")
+                        .contains("cast(", " as varchar)")
+                }
+                assertThat(decodedSql[10]).contains("make_timestamp(epoch_us(", "'+00'")
+                assertThat(decodedSql[11]).contains("make_timestamp_ns(epoch_ns(", "'+00'")
                 assertThat(intervalSql).doesNotContain("cast(")
             } else {
+                for (index in 5..11) {
+                    assertThat(decodedSql[index])
+                        .`as`("decoded timestamp column $index on $dialect")
+                        .doesNotContain("cast(")
+                }
                 assertThat(intervalSql).contains("cast(").contains(" as $expectedCastType)")
             }
         }
