@@ -2,9 +2,10 @@
 
 ## Supported lane
 
-- Latest catalog release version: **0.22.0** ([notes and verification scope](releases/RELEASE-0.22.0.md)); development: **0.23.0-SNAPSHOT**.
+- Latest catalog release version: **0.23.0** ([notes and verification scope](releases/RELEASE-0.23.0.md)).
 - Catalog format: **DuckLake 1.0**; a [limited final-1.1 reader](READING-1.1.md) is
-  explicit opt-in. DuckLake 1.1 writes remain disabled.
+  explicit opt-in. Final-1.1 writes and automatic migration remain disabled;
+  0.23.0 does not qualify a final-1.1 rollout.
 - Maintained engine: **DuckDB 2.0.1 / JDBC 2.0.1.0**. See the
   [upgrade record](../dev-docs/UPGRADE-DUCKDB-2.0.1.md). Published
   0.18.0 and earlier artifacts retain their original dependencies/qualification.
@@ -218,6 +219,30 @@ identity-only pages.
 source schema, and empty payload projections preserve CDC identity. The final-1.1
 CDC tier retains its separate qualified initial-default behavior.
 
+### SQL-limited legacy CDC and positional inline deletes (0.23.0)
+
+For catalogs with stored format `1.0`, call these APIs inside an owned
+`readSession` with a visible end snapshot, an inclusive snapshot window, and a
+page size from 1 to 1,024. The first call uses a null cursor. Resume strictly
+after the last returned key with the same window and projection; a short page
+ends the scan.
+
+- `getInlinedChangesBetweenDecodedPage` orders row versions by `(rowId,
+  beginSnapshot)` and includes a version when its begin or end snapshot falls
+  inside the window, including rows inserted and deleted within it. Each page
+  targets one physical inline schema version, uses source-era types, and
+  NULL-fills missing fields. An empty column list returns identities and
+  lifetimes. SQL limits candidates before fetching payload, and oversized
+  page payloads and invalid cursors fail explicitly.
+- `getInlinedFileDeletesBetweenPage` orders positional records by `(dataFileId,
+  position, snapshotId)`. Positions are file-relative. The ledger lookup,
+  layout check and read use the schema that owns the resolved
+  `ducklake_data_file`; a same-named table in another schema is ignored.
+  Legacy incomplete positional rows are filtered before the SQL limit.
+
+The existing unpaged APIs remain available. The final-1.1 page APIs retain
+their separate opt-in support and admission rules.
+
 Since `0.21.0`, decoded inline reads, decoded CDC, and flush-history reads validate
 both outer quote escapes (`readQuotedBlob`) and byte escapes (`decodeBlobText`)
 for nested `BLOB` leaves: malformed or truncated `\xHH` escapes, uppercase `\X`,
@@ -266,7 +291,7 @@ accepts older JSON, and null default fields are omitted on serialization.
 The three trailing `data class` properties added in 0.21.0 changed the JVM
 signatures of `copy(...)`, `copy$default(...)`, and the synthetic constructor used
 for Kotlin default arguments. Recompile callers of those signatures built
-against 0.20.0 or earlier when adopting 0.22.0. The 0.20.0 bounded cleanup,
+against 0.20.0 or earlier when adopting 0.23.0. The 0.20.0 bounded cleanup,
 active-file paging, and planning limits remain in place; final-1.1 writes and
 automatic migration remain disabled.
 
