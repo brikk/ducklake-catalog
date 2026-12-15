@@ -706,7 +706,7 @@ interface DucklakeCatalog : AutoCloseable {
      * type — the table in [InlinedValues] — independent of the metadata backend. `time` / `timetz` /
      * `interval` are read as text on backends whose drivers would otherwise truncate them, so
      * microseconds and zone offsets survive. Nested values are fully structured
-     * (`LinkedHashMap` / `List`) using the column tree of the row's schema version.
+     * (ordered maps and lists) using the column tree of the row's schema version.
      */
     fun readInlinedDataDecoded(
         tableId: Long,

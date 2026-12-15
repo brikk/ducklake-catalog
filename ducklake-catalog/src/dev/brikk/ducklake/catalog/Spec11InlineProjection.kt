@@ -35,10 +35,10 @@ internal class Spec11InlineProjection(
 
     private var variable = 0
 
-    fun plan(tableName: String, ids: List<Long>): Map<Long, Projection> =
-        ids.distinct().associateWith { projection(tableName, it) }
+    fun plan(tableName: String, ids: List<Long>, decode: Boolean = false): Map<Long, Projection> =
+        ids.distinct().associateWith { projection(tableName, it, decode) }
 
-    private fun projection(tableName: String, id: Long): Projection {
+    private fun projection(tableName: String, id: Long, decode: Boolean): Projection {
         val destination = target.roots[id]
             ?: throw DucklakeInvalidOperationException("Unknown final-1.1 requested column $id")
         Spec11InlineTypes.validate(destination.type)
@@ -49,8 +49,10 @@ internal class Spec11InlineProjection(
             Spec11InlineTypes.validate(origin.type)
             requirePhysical(tableName, origin)
         }
-        val field = evolve(origin, destination, origin?.let { DSL.field(DSL.quotedName(it.column.columnName)) })
-        val losslessText = Spec11InlineTypes.requiresText(destination.type)
+        val evolved = evolve(origin, destination, origin?.let { DSL.field(DSL.quotedName(it.column.columnName)) })
+        val field = if (decode) NativeDecodedInlineProjection(legacy = false).project(evolved, destination.type) else evolved
+        val losslessText = Spec11InlineTypes.requiresText(destination.type) ||
+            (decode && Spec11InlineTypes.hasCompositeMapKey(destination.type))
         val projected = if (losslessText) DSL.cast(field, SQLDataType.VARCHAR) else field
         if (ctx.render(projected).length > MAX_PROJECTION_LENGTH) {
             invalid("inline projection SQL exceeds the $MAX_PROJECTION_LENGTH-character budget")
@@ -90,7 +92,9 @@ internal class Spec11InlineProjection(
 
     private fun missing(destination: Spec11InlineSchema.Node): Field<*> {
         val value = Spec11InlineDefaults.value(ctx, destination)
-        return if (value == null) DSL.inline(null as Any?) else cast(DSL.`val`(value), destination.type)
+        // The decoded projection can apply overloaded epoch/extract functions to a missing column.
+        // Give a NULL default the destination type so those functions bind unambiguously.
+        return cast(if (value == null) DSL.inline(null as Any?) else DSL.`val`(value), destination.type)
     }
 
     private fun structure(

@@ -89,7 +89,7 @@ internal object Spec11InlineTypes {
 
     fun requiresText(type: InlinedTypeNode): Boolean = type.type in TEXT_TYPES || type.children.any(::requiresText)
 
-    /** STRUCT, LIST and MAP values have no Java equality that matches DuckDB's, so they cannot be MAP keys. */
+    /** Composite keys need DuckDB equality instead of JDBC's Java Map equality. */
     fun hasCompositeMapKey(type: InlinedTypeNode): Boolean =
         (type.type == "map" && DucklakeTypeNames.isNested(type.children[0].type)) ||
             type.children.any(::hasCompositeMapKey)

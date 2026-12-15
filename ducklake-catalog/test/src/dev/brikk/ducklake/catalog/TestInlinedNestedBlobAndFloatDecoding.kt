@@ -313,6 +313,31 @@ internal class TestInlinedNestedBlobAndFloatDecoding {
             assertThat((changes.values[1] as Map<*, *>)["b"] as ByteArray).containsExactly(0x5c, 0x78, 0x30)
             assertExactFloatRow(changes.values)
 
+            // These distinct text keys decode to identical BLOBs under DuckDB equality.
+            val corruptMap = "{A=1,\\x41=2}"
+            val savedMap = catalog.readInlinedData(table.tableId, schemaVersion, snapshot, tableCols).single()[3]
+                as String
+            fun updateMap(text: String) {
+                DriverManager.getConnection(server.getJdbcUrl(), server.getUser(), server.getPassword()).use { conn ->
+                    conn.prepareStatement("UPDATE `$physical` SET mb = ? WHERE id = 2").use { ps ->
+                        ps.setString(1, text)
+                        assertThat(ps.executeUpdate()).isEqualTo(1)
+                    }
+                }
+            }
+            updateMap(corruptMap)
+            assertThatThrownBy {
+                catalog.readInlinedDataDecoded(table.tableId, schemaVersion, snapshot, tableCols)
+            }.isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                .hasMessageContaining("duplicate normalized MAP key")
+            assertThatThrownBy {
+                catalog.getInlinedChangesBetweenDecoded(table.tableId, schemaVersion, 0, snapshot, ids)
+            }.isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                .hasMessageContaining("duplicate normalized MAP key")
+            assertThat(catalog.readInlinedData(table.tableId, schemaVersion, snapshot, tableCols).single()[3])
+                .isEqualTo(corruptMap)
+            updateMap(savedMap)
+
             // Both single-backslash {'b': '\x0'} and double-backslash {'b': '\\x0'} fail loud on MySQL too.
             for (badStruct in listOf("{'b': '\\x0'}", "{'b': '\\\\x0'}", "{'b': '\\a'}")) {
                 DriverManager.getConnection(server.getJdbcUrl(), server.getUser(), server.getPassword()).use { conn ->

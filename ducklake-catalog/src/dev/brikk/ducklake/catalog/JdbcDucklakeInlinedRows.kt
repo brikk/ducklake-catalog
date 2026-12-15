@@ -161,7 +161,7 @@ internal class JdbcDucklakeInlinedRows(
         if (!reads.dynamicTableExists(dsl, inlined.name)) return emptyList()
         val sourceSnapshot = sourceSchemaSnapshot(inlined, tableId, schemaVersion, snapshot) ?: return emptyList()
         val source = columns.columnsWithParentage(tableId, sourceSnapshot)
-        val projected = projections.spec11Projections(inlined.name, tableId, snapshot, source, ids)
+        val projected = projections.spec11Projections(inlined.name, tableId, snapshot, source, ids, decode = true)
         val route = requireNotNull(reads.spec11ReadRoute)
         val page = Spec11InlinePage(ids.map { projected.getValue(it) }, Spec11InlineSchema(source), ids, route, limit)
         val seek = after?.let {
@@ -191,7 +191,7 @@ internal class JdbcDucklakeInlinedRows(
             ?: return emptyList()
         val allSourceColumns = columns.columnsWithParentage(tableId, sourceSchemaSnapshot)
         val readProjections =
-            projections.spec11Projections(inlined.name, tableId, endSnapshot, allSourceColumns, columnIds)
+            projections.spec11Projections(inlined.name, tableId, endSnapshot, allSourceColumns, columnIds, decode)
         val rowIdField = inlined.rowId
         val projection = projections.projection(allSourceColumns, columnIds, decode, readProjections)
 
@@ -250,7 +250,7 @@ internal class JdbcDucklakeInlinedRows(
             ?: return emptyList()
 
         val allSourceColumns = columns.columnsWithParentage(tableId, sourceSchemaSnapshot)
-        val readProjections = projections.ordinaryProjections(inlined.name, tableId, snapshotId, allSourceColumns, ids)
+        val readProjections = projections.ordinaryProjections(inlined.name, tableId, snapshotId, allSourceColumns, ids, decode)
         val projection = projections.projection(allSourceColumns, ids, decode, readProjections)
 
         return try {
