@@ -11,6 +11,36 @@ internal class TestLegacyInlineCdcPages {
     @Nested inner class Local : NativeContract({ LegacyWriteFixture.Duck(Spec11ReadRoute.LOCAL_DUCKDB) })
     @Nested inner class Postgres : NativeContract({ LegacyWriteFixture.Postgres() })
 
+    @Test
+    fun nativeQuackPagesRealLegacyInlineCdcAndFileDeletes() {
+        LegacyWriteFixture.Duck(Spec11ReadRoute.NATIVE_QUACK).use { f ->
+            f.native(
+                "CALL lake.set_option('data_inlining_row_limit',0); CREATE TABLE lake.t(i INTEGER,s VARCHAR); " +
+                    "INSERT INTO lake.t VALUES(0,'file'),(-1,NULL); CALL lake.set_option('data_inlining_row_limit',10); " +
+                    "INSERT INTO lake.t VALUES(1,'héllo'),(2,NULL); DELETE FROM lake.t WHERE i IN (0,1)"
+            )
+            f.reader().use { c ->
+                c.readSession {
+                    val end = c.currentSnapshotId
+                    val table = c.getTable("main", "t", end)!!.tableId
+                    val version = c.getInlinedDataInfos(table, end).single().schemaVersion
+                    val ids = c.getTableColumns(table, end).map { it.columnId }
+                    val first = c.getInlinedChangesBetweenDecodedPage(table, version, 0, end, ids, null, 1).single()
+                    val second = c.getInlinedChangesBetweenDecodedPage(table, version, 0, end, ids, first.cursor(), 1).single()
+                    assertThat(first.values).containsExactly(1, "héllo")
+                    assertThat(first.endSnapshot).isEqualTo(end)
+                    assertThat(second.values).containsExactly(2, null)
+                    assertThat(second.endSnapshot).isNull()
+                    assertThat(c.getInlinedChangesBetweenDecodedPage(table, version, 0, end, ids, second.cursor(), 1))
+                        .isEmpty()
+                    val dataFile = c.getDataFiles(table, end).single()
+                    assertThat(c.getInlinedFileDeletesBetweenPage(table, end, end, null, 1))
+                        .containsExactly(DucklakeInlinedFileDelete(dataFile.dataFileId, 0, end))
+                }
+            }
+        }
+    }
+
     abstract class NativeContract(private val fixture: () -> LegacyWriteFixture) {
         @Test
         fun nativeRowsPageBeyond8192WithSourceTypesAndInclusiveDeletionWindow() {
